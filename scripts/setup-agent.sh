@@ -64,7 +64,7 @@ fi
 # 选择最合适的 python3 绝对路径（避免 GUI 应用默认最小 PATH 找不到 Homebrew Python）
 resolve_python3() {
   for p in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
-    if [[ -n "$p" && -x "$p" ]]; then
+    if [[ -n "$p" && -x "$p" ]] && "${p}" --version >/dev/null 2>&1; then
       echo "$p"
       return 0
     fi
@@ -74,7 +74,7 @@ resolve_python3() {
 }
 
 PYTHON_BIN="$(resolve_python3)"
-MCP_PATH_ENV="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+MCP_PATH_ENV="$(dirname "${PYTHON_BIN}"):/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 echo "=== GeminiDock 宿主 Agent 接入 ==="
 echo "Python: $PYTHON_BIN"
