@@ -49,6 +49,16 @@ bash scripts/doctor.sh
 
 Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP tools (`dispatch`, `followup`, `status` — supporting non-blocking `wait_seconds`/`background`, `status(task_id=...)`, concurrent status checks, and zero-popup `model` selection).
 
+### Optional: Zero-Popup Isolation with a Virtual Display
+
+Even with background `AXPress` slot reuse and silent dispatch (`GEMINI_APP_RUN_AUTO_RENAME=0`), macOS / SwiftUI unloads sidebar rows when an app is hidden (`⌘H`) or minimized, so `Gemini.app` needs a visible window for reliable sidebar access.
+
+If you want `Gemini.app` completely off your main screen during concurrent dispatches, `prepare-pool`, or `pool-gc`, you can pair GeminiDock with a lightweight virtual display such as the free, open-source **[GhostDisplay](https://github.com/iszhusy/GhostDisplay)** (or any macOS virtual display tool):
+
+- **Automatic silent parking**: When a matching virtual display is present (defaults to `GhostDisplay`) and you are not actively using `Gemini.app` in the foreground, GeminiDock silently moves the window onto the virtual display.
+- **Never interrupts manual use**: If `Gemini.app` is currently the frontmost app, GeminiDock leaves the window where it is.
+- **Configurable**: Set `GEMINI_APP_VIRTUAL_DISPLAY` to match a custom display name (case-insensitive substring), or set it to `0` / `off` to disable automatic parking.
+
 ### Optional: Google Colab GPU Compute Extension (`colab-mcp`)
 
 Offload heavy Python / GPU / TPU jobs (training, evaluation, data analysis, batch media processing) to interactive Google Colab notebooks via Google's official [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp) + GeminiDock's universal stdio bridge (`colab_mcp_bridge.py`, which fixes GUI `PATH`/cold-start timeouts and strict clients that don't refresh `notifications/tools/list_changed`):

@@ -99,6 +99,7 @@ struct JSONResult: Codable {
     var stopped: Bool?
     var tool_allowed: String?
     var renamed: Bool?
+    var deleted: Bool?
     var conv_title: String?
     var model_tier: String?
     var model_readable: Bool?
@@ -443,8 +444,8 @@ func ensureGeminiRunning() -> NSRunningApplication? {
         return app
     }
     guard FileManager.default.fileExists(atPath: kGeminiAppPath) else { return nil }
-    // -g 后台启动不激活，-j 隐藏启动不弹出窗口
-    _ = runProcess("/usr/bin/open", ["-g", "-j", "-a", kGeminiAppPath])
+    // -g 后台启动不激活；不加 -j 避免隐藏状态下 SwiftUI 卸载侧边栏列表行(sidebar_rows=0)
+    _ = runProcess("/usr/bin/open", ["-g", "-a", kGeminiAppPath])
     _ = waitUntil(timeoutSec: kAppLaunchTimeoutSec, intervalMs: 250) { getGeminiApp() != nil }
     usleep(800_000) // 依据: 冷启动后等待 AX 树初始化; 未验证: 极慢冷启是否需更久
     return getGeminiApp()
@@ -470,12 +471,70 @@ func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
     return windows.first { axString($0, "AXIdentifier") == "open-panel" }
 }
 
-func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
-    // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口，严禁做任何恢复/抬升动作。
-    if let mw = getMainWindow(axApp) { return mw }
+let kDefaultVirtualDisplayName = "GhostDisplay" // 依据: 默认匹配常见免费开源虚拟副屏 GhostDisplay，可通过 GEMINI_APP_VIRTUAL_DISPLAY 自定义或设 0/off 禁用
 
-    // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
-    let wasHidden = app.isHidden
+func resolveVirtualDisplayMatchName(
+    envValue: String? = ProcessInfo.processInfo.environment["GEMINI_APP_VIRTUAL_DISPLAY"]
+) -> String? {
+    guard let raw = envValue else { return kDefaultVirtualDisplayName }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return kDefaultVirtualDisplayName }
+    let lower = trimmed.lowercased()
+    if lower == "0" || lower == "false" || lower == "off" || lower == "none" {
+        return nil
+    }
+    return trimmed
+}
+
+func matchesVirtualDisplayName(_ localizedName: String, targetName: String?) -> Bool {
+    guard let target = targetName, !target.isEmpty else { return false }
+    return localizedName.localizedCaseInsensitiveContains(target)
+}
+
+/// 若存在匹配虚拟副屏（默认 GhostDisplay，可通过 GEMINI_APP_VIRTUAL_DISPLAY 配置）且用户此刻未在前台操作 Gemini.app，
+/// 则将偏离到主屏的 Gemini 窗口静默归位到虚拟副屏，实现零遮挡后台运行。
+func parkWindowOnVirtualDisplayIfPresent(_ mw: AXUIElement, app: NSRunningApplication) {
+    guard let targetDisplayName = resolveVirtualDisplayMatchName() else { return }
+    if let fm = NSWorkspace.shared.frontmostApplication,
+       fm.processIdentifier == app.processIdentifier || fm.bundleIdentifier == kGeminiBundleID {
+        return
+    }
+    var virtBounds: CGRect? = nil
+    for s in NSScreen.screens {
+        if matchesVirtualDisplayName(s.localizedName, targetName: targetDisplayName),
+           let num = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            virtBounds = CGDisplayBounds(CGDirectDisplayID(num.uint32Value))
+            break
+        }
+    }
+    guard let vb = virtBounds, vb.size.width >= 800, vb.size.height >= 600 else { return }
+    if let f = axFrame(mw) {
+        let probe = CGPoint(x: f.origin.x + 20, y: f.origin.y + 20)
+        if vb.contains(probe) { return }
+    }
+    var pos = CGPoint(x: vb.origin.x + 20, y: vb.origin.y + 30)
+    var sz = CGSize(width: min(1240, vb.size.width - 40), height: min(740, vb.size.height - 50))
+    if let pv = AXValueCreate(.cgPoint, &pos) {
+        _ = AXUIElementSetAttributeValue(mw, kAXPositionAttribute as CFString, pv)
+    }
+    if let sv = AXValueCreate(.cgSize, &sz) {
+        _ = AXUIElementSetAttributeValue(mw, kAXSizeAttribute as CFString, sv)
+    }
+    if let pv = AXValueCreate(.cgPoint, &pos) {
+        _ = AXUIElementSetAttributeValue(mw, kAXPositionAttribute as CFString, pv)
+    }
+}
+
+func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
+    // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口。
+    if let mw = getMainWindow(axApp) {
+        parkWindowOnVirtualDisplayIfPresent(mw, app: app)
+        return mw
+    }
+
+    // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即把焦点还给原先的前台应用，
+    // 不主动隐藏或最小化窗口，避免 SwiftUI 卸载侧边栏列表行导致后续派发失败。
+    let prevFront = NSWorkspace.shared.frontmostApplication
     var created = false
     if let mb = axAttr(axApp, kAXMenuBarAttribute) {
         let openTitles = Set(["打开应用", "Open App", "Open Gemini"])
@@ -489,21 +548,23 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
         created = waitUntil(timeoutSec: 8.0, intervalMs: 150) { getMainWindow(axApp) != nil }
     }
     guard let mw = getMainWindow(axApp) else { return nil }
-    if wasHidden {
-        _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
-    } else {
-        _ = AXUIElementSetAttributeValue(mw, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    parkWindowOnVirtualDisplayIfPresent(mw, app: app)
+    if let pf = prevFront, pf.processIdentifier != app.processIdentifier, pf.bundleIdentifier != kGeminiBundleID {
+        _ = restorePreviousNonGeminiApp(pf, geminiPID: app.processIdentifier)
     }
     return getMainWindow(axApp) ?? mw
 }
 
 func dismissStaleDialogs(_ axApp: AXUIElement) {
+    // 仅在窗口浅层与内容区控件层检测残留 AXMenu，绝不深入多轮消息历史 AXScrollArea
     if let mw = getMainWindow(axApp),
-       let menu = axFind(mw, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+       let menu = axFindInContentChrome(mw, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXMenu" })
+               ?? axFind(mw, maxDepth: 3, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
         axCancel(menu)
         _ = waitUntil(timeoutSec: 1.5, intervalMs: 50) {
             guard let w = getMainWindow(axApp) else { return true }
-            return axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) == nil
+            return axFindInContentChrome(w, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) == nil
+                && axFind(w, maxDepth: 3, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) == nil
         }
     }
     if let panel = getOpenPanel(axApp) {
@@ -529,18 +590,27 @@ func dismissStaleDialogs(_ axApp: AXUIElement) {
 }
 
 func findComposerTextArea(_ mw: AXUIElement) -> AXUIElement? {
-    return axFind(mw, maxDepth: 20, pred: { el in
+    let isPreferredComposer: (AXUIElement) -> Bool = { el in
         guard axString(el, kAXRoleAttribute) == "AXTextArea" else { return false }
         let desc = axString(el, kAXDescriptionAttribute)
         let help = axString(el, kAXHelpAttribute)
         return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
                desc.contains("Assign") || desc.contains("Ask") || desc.lowercased().contains("what's next") ||
                help.contains("Gemini") || !desc.isEmpty
-    }) ?? axFind(mw, maxDepth: 20, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
+    }
+    if let fast = axFindInContentChrome(mw, maxDepth: 6, enterScrollAreas: true, pred: isPreferredComposer) {
+        return fast
+    }
+    if let anyFast = axFindInContentChrome(mw, maxDepth: 6, enterScrollAreas: true, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" }) {
+        return anyFast
+    }
+    let root = findContentContainer(mw) ?? mw
+    return axFindSkippingOutline(root, maxDepth: 12, pred: isPreferredComposer)
+        ?? axFindSkippingOutline(root, maxDepth: 12, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
 }
 
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFindInContentChrome(mw, maxDepth: 6, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         return d == "文件夹" || d == "Folders" || d == "Folder"
@@ -548,7 +618,7 @@ func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
 }
 
 func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFindInContentChrome(mw, maxDepth: 6, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let h = axString(el, kAXHelpAttribute)
         let d = axString(el, kAXDescriptionAttribute)
@@ -558,7 +628,7 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
 
 func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
     guard hasRemoveFolderButton(mw) else { return false }
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFindInContentChrome(mw, maxDepth: 6, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
@@ -567,12 +637,20 @@ func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
 }
 
 func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    return axFindInContentChrome(mw, maxDepth: 6, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
         return (d == expectedName && h == expectedName) || h == "移除此选择" || h == "Remove this selection"
     }) != nil
+}
+
+func findStopButton(_ mw: AXUIElement) -> AXUIElement? {
+    return axFindInContentChrome(mw, maxDepth: 6, pred: { axString($0, "AXIdentifier") == "stop_button" })
+}
+
+func findSendButton(_ mw: AXUIElement) -> AXUIElement? {
+    return axFindInContentChrome(mw, maxDepth: 6, pred: { axString($0, "AXIdentifier") == "send_button" })
 }
 
 func isInTaskMode(_ mw: AXUIElement) -> Bool {
@@ -608,14 +686,73 @@ func findSplitGroupChildren(_ mw: AXUIElement) -> [AXUIElement] {
     return axChildren(split)
 }
 
+func findSplitGroupPanes(_ mw: AXUIElement) -> [AXUIElement] {
+    // AXSplitGroup 实测子节点为 [Sidebar AXGroup, AXSplitter, Content AXGroup]；
+    // 必须过滤掉 AXSplitter，避免把分割线误当成内容区容器。
+    return findSplitGroupChildren(mw).filter { axString($0, kAXRoleAttribute) != "AXSplitter" }
+}
+
 func findSidebarContainer(_ mw: AXUIElement) -> AXUIElement? {
-    let ch = findSplitGroupChildren(mw)
-    return ch.first
+    let panes = findSplitGroupPanes(mw)
+    if panes.count >= 2 { return panes[0] }
+    if let first = panes.first,
+       axFind(first, maxDepth: 4, pred: {
+           axString($0, kAXRoleAttribute) == "AXOutline" || axString($0, "AXIdentifier") == "sidebar_toggle"
+       }) != nil {
+        return first
+    }
+    return nil
 }
 
 func findContentContainer(_ mw: AXUIElement) -> AXUIElement? {
-    let ch = findSplitGroupChildren(mw)
-    return ch.count >= 2 ? ch[1] : nil
+    let panes = findSplitGroupPanes(mw)
+    return panes.last
+}
+
+/// 判断是否为右侧多轮聊天记录滚动区（区别于内含 AXTextArea 的输入框滚动区）。
+func isTranscriptScrollArea(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXScrollArea" else { return false }
+    let children = axChildren(el)
+    if children.contains(where: { axString($0, kAXRoleAttribute) == "AXTextArea" }) {
+        return false
+    }
+    return children.contains(where: {
+        let r = axString($0, kAXRoleAttribute)
+        return r == "AXGroup" || r == "AXScrollBar"
+    })
+}
+
+func axFindSkippingOutline(_ el: AXUIElement, maxDepth: Int = 14, depth: Int = 0, pred: (AXUIElement) -> Bool) -> AXUIElement? {
+    if pred(el) { return el }
+    if depth >= maxDepth { return nil }
+    if axString(el, kAXRoleAttribute) == "AXOutline" { return nil }
+    for c in axChildren(el) {
+        if let f = axFindSkippingOutline(c, maxDepth: maxDepth, depth: depth + 1, pred: pred) {
+            return f
+        }
+    }
+    return nil
+}
+
+/// 仅扫描内容区控件栏（自动跳过侧边栏 AXOutline 与历史消息滚动区），定位输入框/发送/停止/模型/目录芯片耗时压至 ~50ms。
+/// 默认 enterScrollAreas=false，绝不触发 SwiftUI 对巨型聊天记录 AXScrollArea 的子元素物化；仅 findComposerTextArea 需进入输入框滚动区。
+func axFindInContentChrome(_ mw: AXUIElement, maxDepth: Int = 6, enterScrollAreas: Bool = false, pred: (AXUIElement) -> Bool) -> AXUIElement? {
+    let root = findContentContainer(mw) ?? mw
+    func walk(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+        if pred(el) { return el }
+        if depth >= maxDepth { return nil }
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXOutline" { return nil }
+        if depth > 0 && role == "AXScrollArea" {
+            if !enterScrollAreas { return nil }
+            if isTranscriptScrollArea(el) { return nil }
+        }
+        for c in axChildren(el) {
+            if let f = walk(c, depth: depth + 1) { return f }
+        }
+        return nil
+    }
+    return walk(root, depth: 0)
 }
 
 func listSidebarConversations(_ mw: AXUIElement) -> [SidebarConvItem] {
@@ -660,12 +797,91 @@ func hasAnySidebarConversation(_ mw: AXUIElement) -> Bool {
     }) != nil
 }
 
+/// 唯一允许调用 unhide 的隔离函数：仅当 Gemini.app 处于隐藏态导致 SwiftUI 卸载侧边栏列表行时后台恢复可见，
+/// 并在整个等待窗口内持续用 restorePreviousNonGeminiApp 把焦点还给原非 Gemini 应用，严禁抢占前台。
+func recoverHiddenGeminiWindowInBackground(
+    _ app: NSRunningApplication,
+    axApp: AXUIElement,
+    prevFront: NSRunningApplication?
+) -> Bool {
+    guard app.isHidden else { return false }
+    let restorePrevIfNeeded: () -> Void = {
+        if let pf = prevFront,
+           pf.processIdentifier != app.processIdentifier,
+           pf.bundleIdentifier != kGeminiBundleID,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+            _ = restorePreviousNonGeminiApp(pf, geminiPID: app.processIdentifier)
+        }
+    }
+    _ = app.unhide()
+    _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+    restorePrevIfNeeded()
+    return waitUntil(timeoutSec: 1.5, intervalMs: 80) {
+        restorePrevIfNeeded()
+        guard let w = getMainWindow(axApp) else { return false }
+        return hasAnySidebarConversation(w)
+    }
+}
+
 func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
     guard let mw = getMainWindow(axApp) else { return false }
     if hasAnySidebarConversation(mw) { return true }
-    if let toggle = axFind(mw, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "sidebar_toggle" }) {
+
+    // 1. 若 Gemini.app 处于隐藏(⌘H / open -j)或最小化状态，SwiftUI 会卸载侧边栏列表行(sidebar_rows=0)。
+    //    先在后台取消隐藏/取消最小化（绝不抢前台焦点），等待列表行重新挂载后再决定是否需要按 sidebar_toggle，
+    //    避免在隐藏态盲按 sidebar_toggle 反而把原本展开的侧边栏折叠掉。
+    if let app = getGeminiApp() {
+        let prevFront = NSWorkspace.shared.frontmostApplication
+        let needRestorePrev: () -> Void = {
+            if let pf = prevFront,
+               pf.processIdentifier != app.processIdentifier,
+               pf.bundleIdentifier != kGeminiBundleID,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+                _ = restorePreviousNonGeminiApp(pf, geminiPID: app.processIdentifier)
+            }
+        }
+        if recoverHiddenGeminiWindowInBackground(app, axApp: axApp, prevFront: prevFront) {
+            return true
+        }
+        if let wNow = getMainWindow(axApp), axBool(wNow, kAXMinimizedAttribute) == true {
+            _ = AXUIElementSetAttributeValue(wNow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            needRestorePrev()
+            let recovered = waitUntil(timeoutSec: 1.2, intervalMs: 80) {
+                needRestorePrev()
+                guard let w = getMainWindow(axApp) else { return false }
+                return hasAnySidebarConversation(w)
+            }
+            if recovered { return true }
+        }
+    }
+
+    // 2. 若窗口意外切入 Antigravity Code Mode（顶栏存在 codeModeExitButton 且无侧边栏），自动退出 Code Mode 恢复侧边栏
+    if let mwCode = getMainWindow(axApp),
+       let exitCodeBtn = axFind(mwCode, maxDepth: 4, pred: { axString($0, "AXIdentifier") == "codeModeExitButton" }) {
+        _ = axPress(exitCodeBtn)
+        let exited = waitUntil(timeoutSec: 2.0, intervalMs: 80) {
+            guard let w = getMainWindow(axApp) else { return false }
+            return hasAnySidebarConversation(w)
+        }
+        if exited { return true }
+    }
+
+    // 3. 窗口可见但侧边栏确实折叠：浅层定位 sidebar_toggle 展开（跳过聊天记录滚动区）
+    guard let mw2 = getMainWindow(axApp) else { return false }
+    if hasAnySidebarConversation(mw2) { return true }
+    func findSidebarToggle(_ root: AXUIElement, maxDepth: Int, depth: Int = 0) -> AXUIElement? {
+        if axString(root, "AXIdentifier") == "sidebar_toggle" { return root }
+        if depth >= maxDepth { return nil }
+        let r = axString(root, kAXRoleAttribute)
+        if r == "AXOutline" || isTranscriptScrollArea(root) { return nil }
+        for c in axChildren(root) {
+            if let f = findSidebarToggle(c, maxDepth: maxDepth, depth: depth + 1) { return f }
+        }
+        return nil
+    }
+    if let toggle = findSidebarToggle(mw2, maxDepth: 6) ?? findSidebarToggle(mw2, maxDepth: 10) {
         axPress(toggle)
-        return waitUntil(timeoutSec: kSidebarToggleTimeoutSec, intervalMs: 80) {
+        return waitUntil(timeoutSec: max(kSidebarToggleTimeoutSec, 2.0), intervalMs: 80) {
             guard let w = getMainWindow(axApp) else { return false }
             return hasAnySidebarConversation(w)
         }
@@ -774,7 +990,7 @@ func conversationBodyHasMountPath(_ mw: AXUIElement, mountCanonical: String) -> 
 
 func isConversationIdleAndReady(_ mw: AXUIElement) -> Bool {
     // 若正在生成（存在 stop_button），绝不复用，防止串话
-    if axFind(mw, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+    if findStopButton(mw) != nil {
         return false
     }
     if findBackupLimitContinueButton(mw) != nil {
@@ -977,7 +1193,8 @@ func selectReusableMountedConversation(
     _ axApp: AXUIElement,
     mountCanonical: String,
     preferredConvIds: [String],
-    excludedConvIds: Set<String>
+    excludedConvIds: Set<String>,
+    allowBlindScan: Bool = true
 ) -> ReuseSelectionOutcome {
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         return ReuseSelectionOutcome(
@@ -1017,30 +1234,30 @@ func selectReusableMountedConversation(
         seen.insert(cid)
     }
 
-    // 2. 其次扫描侧边栏其他未排除的空闲自动化会话（仅限最多 kMaxReuseScanCandidates 条）
-    var extraCount = 0
-    for it in allItems {
-        if seen.contains(it.id) { continue }
-        if excludedConvIds.contains(it.id) {
-            continue
+    // 2. 其次扫描侧边栏其他未排除的空闲自动化会话（仅限最多 kMaxReuseScanCandidates 条；
+    //    当调用方传 --no-blind-scan 且本挂载目录已有忙槽时，绝不盲扫其他会话正文，直接快速返回等待租约释放）
+    if allowBlindScan {
+        var extraCount = 0
+        for it in allItems {
+            if seen.contains(it.id) { continue }
+            if excludedConvIds.contains(it.id) {
+                continue
+            }
+            if isSidebarItemBusyOrNeedsAttention(it.desc) {
+                skippedBusy += 1
+                continue
+            }
+            orderedCandidates.append((it, false))
+            seen.insert(it.id)
+            extraCount += 1
+            if extraCount >= kMaxReuseScanCandidates { break }
         }
-        if isSidebarItemBusyOrNeedsAttention(it.desc) {
-            skippedBusy += 1
-            continue
-        }
-        orderedCandidates.append((it, false))
-        seen.insert(it.id)
-        extraCount += 1
-        if extraCount >= kMaxReuseScanCandidates { break }
     }
 
     for cand in orderedCandidates {
-        // 每次点击前重新定位该按钮，防止列表重排导致句柄失效
+        // 每次点击前重新定位该按钮，防止列表重排导致句柄失效（仅在侧栏容器内查找）
         guard let wNow = getMainWindow(axApp),
-              let btnNow = axFind(wNow, maxDepth: 16, pred: {
-                  axString($0, kAXRoleAttribute) == "AXButton" &&
-                  axString($0, "AXIdentifier") == cand.item.id
-              }) else {
+              let btnNow = findSidebarConversationById(wNow, convId: cand.item.id)?.element else {
             continue
         }
         if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
@@ -1181,12 +1398,12 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
 // MARK: - Model Selector Helpers (Zero-Popup via AXMenuBar Next Model)
 
 func findModelSelectorButton(_ window: AXUIElement) -> AXUIElement? {
-    if let exact = axFind(window, maxDepth: 18, pred: { el in
+    if let exact = axFindInContentChrome(window, maxDepth: 6, pred: { el in
         axString(el, "AXIdentifier") == "tab_stop_model_selector"
     }) {
         return exact
     }
-    return axFind(window, maxDepth: 18, pred: { el in
+    return axFindInContentChrome(window, maxDepth: 6, pred: { el in
         let role = axString(el, kAXRoleAttribute)
         guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
         let desc = axString(el, kAXDescriptionAttribute).lowercased()
@@ -1688,11 +1905,56 @@ func isBackupLimitCardGroup(_ el: AXUIElement) -> Bool {
 }
 
 func findBackupLimitContinueButton(_ mw: AXUIElement) -> AXUIElement? {
-    var cards: [AXUIElement] = []
-    axFindAll(mw, maxDepth: kDefaultMaxAXDepth, pred: { isBackupLimitCardGroup($0) }, out: &cards)
-    for card in cards {
-        if let btn = axFind(card, maxDepth: 3, pred: { isContinueActionButton($0) }) {
-            return btn
+    // 单遍 O(N) 定位「继续」按钮后向上核验父容器是否为备份上限卡片，
+    // 且仅检查内容区控件层 + 聊天记录尾部最近 4 个块（绝不遍历侧边栏与几十轮历史正文），
+    // 将单次检测耗时从 7~14s 压至 ~30ms。
+    func isInsideBackupLimitCard(_ btn: AXUIElement) -> Bool {
+        var cur: AXUIElement? = btn
+        for _ in 0..<4 {
+            guard let p = cur.flatMap({ axParent($0) }) else { break }
+            if isBackupLimitCardGroup(p) { return true }
+            let r = axString(p, kAXRoleAttribute)
+            if r == "AXScrollArea" || r == "AXSplitGroup" || r == "AXWindow" { break }
+            cur = p
+        }
+        return false
+    }
+
+    func scanSubtree(_ root: AXUIElement, maxDepth: Int, depth: Int = 0, skipTranscript: Bool) -> AXUIElement? {
+        if isContinueActionButton(root) && isInsideBackupLimitCard(root) {
+            return root
+        }
+        if depth >= maxDepth { return nil }
+        let role = axString(root, kAXRoleAttribute)
+        if role == "AXOutline" { return nil }
+        if skipTranscript && depth > 0 && isTranscriptScrollArea(root) { return nil }
+        for c in axChildren(root) {
+            if let hit = scanSubtree(c, maxDepth: maxDepth, depth: depth + 1, skipTranscript: skipTranscript) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    let content = findContentContainer(mw) ?? mw
+    // 1. 先查内容区非历史正文层（浮层/底部横幅/Sheet）
+    if let hit = scanSubtree(content, maxDepth: 6, skipTranscript: true) {
+        return hit
+    }
+    // 2. 再查聊天记录滚动区末尾最近 4 个消息块（倒序，命中当前最新一轮的备份上限卡片）
+    for child in axChildren(content).reversed() {
+        if isTranscriptScrollArea(child) {
+            for inner in axChildren(child) {
+                if axString(inner, kAXRoleAttribute) == "AXGroup" {
+                    let blocks = axChildren(inner)
+                    for blk in blocks.suffix(4).reversed() {
+                        if let hit = scanSubtree(blk, maxDepth: 8, skipTranscript: false) {
+                            return hit
+                        }
+                    }
+                }
+            }
+            break
         }
     }
     return nil
@@ -1748,7 +2010,7 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     let hasSend = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 60) {
         guard let w = getMainWindow(axApp),
-              let sb = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+              let sb = findSendButton(w) else {
             return false
         }
         return axBool(sb, kAXEnabledAttribute) ?? false
@@ -1756,14 +2018,14 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     guard hasSend,
           let w = getMainWindow(axApp),
-          let sendBtn = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+          let sendBtn = findSendButton(w) else {
         return (false, false, "未找到可用的发送按钮(send_button)")
     }
 
     func verifySubmitted(timeout: Double) -> Bool {
         return waitUntil(timeoutSec: timeout, intervalMs: 100) {
             guard let w2 = getMainWindow(axApp) else { return false }
-            if axFind(w2, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+            if findStopButton(w2) != nil {
                 return true
             }
             if let ta2 = findComposerTextArea(w2) {
@@ -1792,7 +2054,7 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
     if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
         backupSkipped = true
     } else if let wOnb = getMainWindow(axApp),
-              let contBtn = axFind(wOnb, maxDepth: 15, pred: { el in
+              let contBtn = axFindInContentChrome(wOnb, maxDepth: 6, pred: { el in
                   guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
                   let id = axString(el, "AXIdentifier")
                   let d = axString(el, kAXDescriptionAttribute)
@@ -1851,7 +2113,34 @@ guard let cmd = args.first else {
     emitAndExit(JSONResult(
         ok: false,
         code: 2,
-        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv|delete-conv|read-model> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+    ))
+}
+
+if cmd == "self-test-virtual-display" {
+    var envProvided = false
+    var envVal = ""
+    var screenName = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--env", i + 1 < args.count {
+            envProvided = true
+            envVal = args[i + 1]
+            i += 2
+        } else if args[i] == "--screen", i + 1 < args.count {
+            screenName = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let resolved = resolveVirtualDisplayMatchName(envValue: envProvided ? envVal : nil)
+    let matched = matchesVirtualDisplayName(screenName, targetName: resolved)
+    emitAndExit(JSONResult(
+        ok: matched,
+        code: 0,
+        message: resolved ?? "disabled",
+        window_title: screenName
     ))
 }
 
@@ -2362,6 +2651,16 @@ if cmd == "prepare-pool-slot" {
 }
 
 if cmd == "dismiss-backup-prompt" {
+    var targetConvId = ""
+    var di = 1
+    while di < args.count {
+        if args[di] == "--conv-id", di + 1 < args.count {
+            targetConvId = args[di + 1]
+            di += 2
+        } else {
+            di += 1
+        }
+    }
     guard let app = getGeminiApp() else {
         emitAndExit(JSONResult(
             ok: true,
@@ -2381,7 +2680,46 @@ if cmd == "dismiss-backup-prompt" {
             backup_skipped: false
         ))
     }
-    let skipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0)
+    var shouldCheckActiveContent = targetConvId.isEmpty
+    var waitSecForBackup = 0.0
+    if !targetConvId.isEmpty, ensureSidebarVisible(axApp) {
+        let srch = findSidebarConversationWithScroll(axApp, convId: targetConvId)
+        if let it = srch.item {
+            let needsAttn = isSidebarItemNeedsAttention(it.desc)
+            let isBusy = isSidebarItemBusy(it.desc)
+            let sel = isElementOrRowSelected(it.element)
+            let isSel = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
+            if needsAttn {
+                shouldCheckActiveContent = true
+                waitSecForBackup = 0.3
+                if !isSel {
+                    axPress(it.element)
+                    _ = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
+                        guard let w = getMainWindow(axApp),
+                              let cur = findSidebarConversationById(w, convId: targetConvId) else { return false }
+                        let st = isElementOrRowSelected(cur.element)
+                        return st.btnSelected || st.btnValueSelected || st.parentRowSelected
+                    }
+                    usleep(200_000)
+                }
+            } else if isBusy || !isSel {
+                // 目标会话正在正常进行中（非「需要注意」）或非当前展示会话：直接快返，不扫描流式聊天正文
+                _ = restoreSidebarScrollPosition(axApp, scrollBefore: srch.scrollBefore, didScroll: srch.scrolled)
+                emitAndExit(JSONResult(
+                    ok: true,
+                    code: 0,
+                    message: isBusy ? "目标会话正常进行中（非需要注意），跳过备份提示扫描" : "目标会话非需要注意且非当前展示，跳过备份提示扫描",
+                    gemini_running: true,
+                    backup_skipped: false
+                ))
+            } else {
+                shouldCheckActiveContent = true
+                waitSecForBackup = 0.0
+            }
+        }
+        _ = restoreSidebarScrollPosition(axApp, scrollBefore: srch.scrollBefore, didScroll: srch.scrolled)
+    }
+    let skipped = shouldCheckActiveContent ? dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: waitSecForBackup) : false
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
@@ -2398,6 +2736,7 @@ if cmd == "dispatch" {
     var targetModel = ""
     var allowFolderMenu = false
     var skipPostWait = false
+    var allowBlindScan = true
     var preferredConvIds: [String] = []
     var excludedConvIds: Set<String> = []
     var i = 1
@@ -2425,6 +2764,9 @@ if cmd == "dispatch" {
             i += 1
         } else if args[i] == "--skip-post-wait" {
             skipPostWait = true
+            i += 1
+        } else if args[i] == "--no-blind-scan" {
+            allowBlindScan = false
             i += 1
         } else if args[i] == "--allow-open-panel" {
             // 兼容旧 CLI 参数：不再走前台 open-panel
@@ -2479,7 +2821,8 @@ if cmd == "dispatch" {
         axApp,
         mountCanonical: resolvedMount,
         preferredConvIds: preferredConvIds,
-        excludedConvIds: excludedConvIds
+        excludedConvIds: excludedConvIds,
+        allowBlindScan: allowBlindScan
     )
     if reuse.ok, let cid = reuse.convId {
         selectedConvId = cid
@@ -2822,9 +3165,7 @@ if cmd == "conv-status" {
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
     let mwNow = getMainWindow(axApp)
-    let stopRoot = mwNow.flatMap { findContentContainer($0) } ?? mwNow
-    let stopDepth = (mwNow != nil && stopRoot === mwNow!) ? 18 : 14
-    let hasStop = (isSelected && stopRoot != nil) ? (axFind(stopRoot!, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil) : false
+    let hasStop = (isSelected && mwNow != nil) ? (findStopButton(mwNow!) != nil) : false
     let stopCheckMs = round((CFAbsoluteTimeGetCurrent() - tStop0) * 10000.0) / 10.0
     let inProgress = sidebarBusy || hasStop
     let tRestore0 = CFAbsoluteTimeGetCurrent()
@@ -3001,7 +3342,7 @@ if cmd == "continue-conv" {
     }
 
     // 切入本件会话后二次核对正文 stop_button，防止侧边栏文案滞后导致向仍在跑的会话发续跑
-    if axFind(wCheck, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+    if findStopButton(wCheck) != nil {
         finishContinue(JSONResult(
             ok: true,
             code: 0,
@@ -3198,9 +3539,7 @@ if cmd == "stop-conv" || cmd == "click-stop" {
     guard let mw = getMainWindow(axApp) else {
         finishStop(JSONResult(ok: false, code: 11, error: "切换会话后主窗口句柄失效", conv_id: convId, conv_found: true, stopped: false))
     }
-    // 依据: stop_button 深度上限 18，与 conv-status / continue-conv 现有扫描深度一致。
-    let stopDepth = 18
-    let stopBtn = axFind(mw, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" })
+    let stopBtn = findStopButton(mw)
     let descBefore = axString(btnNow, kAXDescriptionAttribute)
     if stopBtn == nil && !isSidebarItemBusy(descBefore) {
         finishStop(JSONResult(
@@ -3234,7 +3573,7 @@ if cmd == "stop-conv" || cmd == "click-stop" {
     // 依据: 每 200ms 轮询一次 stop_button 与侧边栏忙态，确认会话真正停下。
     let stoppedOk = waitUntil(timeoutSec: waitSec, intervalMs: 200) {
         guard let wNow = getMainWindow(axApp) else { return false }
-        let hasStopNow = axFind(wNow, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
+        let hasStopNow = findStopButton(wNow) != nil
         let descNow = axString(btnNow, kAXDescriptionAttribute)
         return !hasStopNow && !isSidebarItemBusy(descNow)
     }
@@ -3610,6 +3949,195 @@ if cmd == "read-model" {
         emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: name, model_readable: true))
     }
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
+}
+
+if cmd == "delete-conv" {
+    var convId = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--conv-id", i + 1 < args.count {
+            convId = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if convId.isEmpty || !convId.hasPrefix("sidebar.conversation.") {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "delete-conv 需要合法的 --conv-id（sidebar.conversation.*）", deleted: false))
+    }
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法删除会话", conv_id: convId, deleted: false))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    guard ensureSidebarVisible(axApp), let mwInit = getMainWindow(axApp) else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法删除会话", conv_id: convId, deleted: false))
+    }
+    dismissStaleDialogs(axApp)
+    let delSnapshot = captureDesktopSnapshot(app: app, axApp: axApp, mw: mwInit)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    func finishDelete(_ res: JSONResult) -> Never {
+        var out = res
+        let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
+        if let prevApp = delSnapshot.prevNonGeminiApp {
+            _ = restorePreviousNonGeminiApp(prevApp, geminiPID: app.processIdentifier)
+        }
+        out.sidebar_scrolled = search.scrolled
+        out.sidebar_scroll_before = search.scrollBefore
+        out.sidebar_scroll_after = scrollAfter
+        emitAndExit(out)
+    }
+    guard let foundItem = search.item else {
+        finishDelete(JSONResult(
+            ok: true,
+            code: 0,
+            message: "侧边栏已不存在该会话，无需删除",
+            conv_id: convId,
+            conv_found: false,
+            deleted: false
+        ))
+    }
+    let descBefore = axString(foundItem.element, kAXDescriptionAttribute)
+    if isSidebarItemBusy(descBefore) {
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "安全拦截：会话 \(convId) 正在进行中，拒绝删除",
+            conv_id: convId,
+            conv_found: true,
+            in_progress: true,
+            sidebar_desc: descBefore,
+            deleted: false
+        ))
+    }
+
+    _ = AXUIElementPerformAction(foundItem.element, "AXScrollToVisible" as CFString)
+    usleep(150_000)
+    let sel0 = isElementOrRowSelected(foundItem.element)
+    if !(sel0.btnSelected || sel0.btnValueSelected || sel0.parentRowSelected) {
+        _ = axPress(foundItem.element)
+        _ = waitUntil(timeoutSec: 3.0, intervalMs: 100) {
+            guard let w = getMainWindow(axApp),
+                  let cur = findSidebarConversationById(w, convId: convId) else { return false }
+            let st = isElementOrRowSelected(cur.element)
+            return st.btnSelected || st.btnValueSelected || st.parentRowSelected
+        }
+    }
+    guard let mwSel = getMainWindow(axApp),
+          let verifyItem = findSidebarConversationById(mwSel, convId: convId) else {
+        finishDelete(JSONResult(ok: false, code: 14, error: "选中后侧边栏找不到目标会话 \(convId)，中止删除", conv_id: convId, conv_found: false, deleted: false))
+    }
+    let stVerify = isElementOrRowSelected(verifyItem.element)
+    guard stVerify.btnSelected || stVerify.btnValueSelected || stVerify.parentRowSelected else {
+        finishDelete(JSONResult(ok: false, code: 14, error: "安全拦截：未能确认选中目标会话 \(convId)，拒绝点击删除", conv_id: convId, conv_found: true, sidebar_desc: descBefore, deleted: false))
+    }
+    // 严格核对：除目标 convId 外无其他会话被同时选中，且当前正文无 stop_button
+    let otherSelected = listSidebarConversations(mwSel).contains { it in
+        if it.id == convId { return false }
+        let st = isElementOrRowSelected(it.element)
+        return st.btnSelected || st.btnValueSelected || st.parentRowSelected
+    }
+    if otherSelected || findStopButton(mwSel) != nil {
+        finishDelete(JSONResult(ok: false, code: 14, error: "安全拦截：检测到其他会话选中或正在生成(stop_button)，中止删除", conv_id: convId, conv_found: true, sidebar_desc: descBefore, deleted: false))
+    }
+
+    // 定位顶栏 more_button（仅查 AXToolbar 浅层）
+    var moreBtn: AXUIElement? = nil
+    for c in axChildren(mwSel) {
+        if axString(c, kAXRoleAttribute) == "AXToolbar" {
+            for b in axChildren(c) {
+                if axString(b, "AXIdentifier") == "more_button" {
+                    moreBtn = b
+                    break
+                }
+            }
+        }
+        if moreBtn != nil { break }
+    }
+    guard let mBtn = moreBtn else {
+        finishDelete(JSONResult(ok: false, code: 14, error: "未找到顶栏更多操作按钮(more_button)", conv_id: convId, conv_found: true, sidebar_desc: descBefore, deleted: false))
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInteractive).async {
+        AXUIElementSetMessagingTimeout(mBtn, 1.5)
+        _ = AXUIElementPerformAction(mBtn, kAXPressAction as CFString)
+        sem.signal()
+    }
+    var delMenuItem: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: 1.5, intervalMs: 40) {
+        var menus: [AXUIElement] = []
+        for c in axChildren(mBtn) { if axString(c, kAXRoleAttribute) == "AXMenu" { menus.append(c) } }
+        if let w = getMainWindow(axApp) {
+            for c in axChildren(w) {
+                let r = axString(c, kAXRoleAttribute)
+                if r == "AXMenu" { menus.append(c) }
+                if r == "AXToolbar" {
+                    for b in axChildren(c) {
+                        for sc in axChildren(b) { if axString(sc, kAXRoleAttribute) == "AXMenu" { menus.append(sc) } }
+                    }
+                }
+            }
+        }
+        for c in axChildren(axApp) { if axString(c, kAXRoleAttribute) == "AXMenu" { menus.append(c) } }
+        for m in menus {
+            for mi in axChildren(m) {
+                let t = axString(mi, kAXTitleAttribute)
+                if t == "删除" || t == "Delete" {
+                    delMenuItem = mi
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    guard let di = delMenuItem else {
+        _ = sem.wait(timeout: .now() + 0.5)
+        dismissStaleDialogs(axApp)
+        finishDelete(JSONResult(ok: false, code: 14, error: "顶栏更多操作菜单未出现「删除/Delete」项", conv_id: convId, conv_found: true, sidebar_desc: descBefore, deleted: false))
+    }
+    _ = axPress(di)
+    _ = sem.wait(timeout: .now() + 0.8)
+
+    var confirmed = false
+    _ = waitUntil(timeoutSec: 2.0, intervalMs: 50) {
+        guard let w = getMainWindow(axApp) else { return false }
+        for c in axChildren(w) {
+            let r = axString(c, kAXRoleAttribute)
+            if r == "AXSheet" || r == "AXDialog" {
+                if let cbtn = axFind(c, maxDepth: 6, pred: {
+                    axString($0, kAXRoleAttribute) == "AXButton" &&
+                    (axString($0, kAXDescriptionAttribute) == "删除" || axString($0, kAXTitleAttribute) == "删除" ||
+                     axString($0, kAXDescriptionAttribute) == "Delete" || axString($0, kAXTitleAttribute) == "Delete")
+                }) {
+                    _ = axPress(cbtn)
+                    confirmed = true
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    guard confirmed else {
+        dismissStaleDialogs(axApp)
+        finishDelete(JSONResult(ok: false, code: 14, error: "点击删除后未出现二次确认弹窗，已中止", conv_id: convId, conv_found: true, sidebar_desc: descBefore, deleted: false))
+    }
+
+    let gone = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
+        _ = ensureSidebarVisible(axApp)
+        guard let w = getMainWindow(axApp) else { return false }
+        return findSidebarConversationById(w, convId: convId) == nil
+    }
+    _ = mwInit
+    finishDelete(JSONResult(
+        ok: gone,
+        code: gone ? 0 : 14,
+        message: gone ? "已从侧边栏安全删除会话 \(convId)" : nil,
+        error: gone ? nil : "已确认删除但等待 3s 后侧边栏仍可见 \(convId)",
+        conv_id: convId,
+        conv_found: !gone,
+        sidebar_desc: descBefore,
+        deleted: gone
+    ))
 }
 
 emitAndExit(JSONResult(ok: false, code: 2, error: "未知子命令：\(cmd)"))

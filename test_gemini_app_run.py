@@ -102,6 +102,7 @@ if cmd == "dispatch":
     mount = arg_val("--mount-dir")
     allow_open = "--allow-open-panel" in args
     allow_folder_menu = "--allow-folder-menu" in args
+    no_blind_scan = "--no-blind-scan" in args
     preferred_convs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--preferred-conv"]
     excluded_convs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--exclude-conv"]
     rec = {
@@ -112,6 +113,7 @@ if cmd == "dispatch":
         "model": arg_val("--model"),
         "allow_open_panel": allow_open,
         "allow_folder_menu": allow_folder_menu,
+        "no_blind_scan": no_blind_scan,
         "preferred_convs": preferred_convs,
         "excluded_convs": excluded_convs,
         "t0": t0,
@@ -277,7 +279,7 @@ if cmd == "dismiss-backup-prompt":
     hit_on = int(os.environ.get("FAKE_DISMISS_HIT_ON_CALL", "0"))
     skipped = (hit_on > 0 and cnt == hit_on)
     with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"cmd": cmd, "call": cnt, "backup_skipped": skipped, "t": time.time()}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"cmd": cmd, "call": cnt, "conv_id": arg_val("--conv-id"), "backup_skipped": skipped, "t": time.time()}, ensure_ascii=False) + "\n")
     if skipped and os.environ.get("FAKE_DISMISS_UNBLOCK_DIR"):
         task_root = Path(os.environ["FAKE_DISMISS_UNBLOCK_DIR"]) / ".gemini-task"
         if task_root.is_dir():
@@ -524,6 +526,43 @@ if cmd == "rename-conv":
         "renamed": True,
         "conv_title": title,
         "sidebar_desc": title,
+    }, ensure_ascii=False))
+    sys.exit(0)
+
+if cmd == "delete-conv":
+    cid = arg_val("--conv-id")
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"cmd": "delete-conv", "conv_id": cid, "t": time.time()}, ensure_ascii=False) + "\n")
+    busy_ids = set(json.loads(os.environ.get("FAKE_DELETE_BUSY_IDS", "[]")))
+    fail_ids = set(json.loads(os.environ.get("FAKE_DELETE_FAIL_IDS", "[]")))
+    if cid in busy_ids:
+        print(json.dumps({
+            "ok": False,
+            "code": 14,
+            "error": f"安全拦截：会话 {cid} 正在进行中，拒绝删除",
+            "conv_id": cid,
+            "conv_found": True,
+            "in_progress": True,
+            "deleted": False,
+        }, ensure_ascii=False))
+        sys.exit(14)
+    if cid in fail_ids:
+        print(json.dumps({
+            "ok": False,
+            "code": 14,
+            "error": f"模拟删除失败 {cid}",
+            "conv_id": cid,
+            "conv_found": True,
+            "deleted": False,
+        }, ensure_ascii=False))
+        sys.exit(14)
+    print(json.dumps({
+        "ok": True,
+        "code": 0,
+        "message": f"已从侧边栏安全删除会话 {cid}",
+        "conv_id": cid,
+        "conv_found": False,
+        "deleted": True,
     }, ensure_ascii=False))
     sys.exit(0)
 
@@ -1311,17 +1350,32 @@ function run(argv) {
         self.assertAlmostEqual(st.get("restore_sec"), 0.05, places=3)
 
     def test_ax_helper_static_safety_invariants(self):
-        """静态护栏：ax_helper.swift 与 gemini-app-run 禁止对 Gemini 调用 AXRaise/activate/unhide/NSApp.activate/不带 -g 的 open；仅允许隔离函数 restorePreviousNonGeminiApp 在排除 Gemini 后切回原非 Gemini 应用。"""
+        """静态护栏：ax_helper.swift 与 gemini-app-run 禁止 AXRaise/NSApp.activate/不带 -g 的 open；仅允许隔离函数 restorePreviousNonGeminiApp 切回非 Gemini 应用、recoverHiddenGeminiWindowInBackground 在隐藏态侧栏卸载时后台恢复并立刻还焦点。"""
         src = HELPER_SRC.read_text(encoding="utf-8")
         cli_src = CLI_BIN.read_text(encoding="utf-8")
         code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src.splitlines())
         cli_code_only = "\n".join(re.sub(r"#.*", "", ln) for ln in cli_src.splitlines())
         combined = code_only + "\n" + cli_code_only
 
-        # 严格禁止窗口抬升/取消隐藏/NSApp.activate
+        # 严格禁止窗口抬升/NSApp.activate
         self.assertIsNone(re.search(r"AXRaise", combined, re.IGNORECASE), "禁止出现 AXRaise / kAXRaiseAction")
-        self.assertIsNone(re.search(r"unhide", combined, re.IGNORECASE), "禁止出现 unhide")
         self.assertIsNone(re.search(r"NSApp\s*\.\s*activate|NSApp\s+activate", combined, re.IGNORECASE), "禁止出现 NSApp activate")
+
+        # 校验唯一允许 unhide 的隔离函数 recoverHiddenGeminiWindowInBackground 必须守卫 app.isHidden 并调用 restorePreviousNonGeminiApp
+        unhide_fn_match = re.search(
+            r"func\s+recoverHiddenGeminiWindowInBackground\b[^{]*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}",
+            code_only,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(unhide_fn_match, "缺少隔离函数 recoverHiddenGeminiWindowInBackground")
+        unhide_fn_body = unhide_fn_match.group(0)
+        self.assertIn("guard app.isHidden", unhide_fn_body, "recoverHiddenGeminiWindowInBackground 必须守卫 app.isHidden")
+        self.assertIn("restorePreviousNonGeminiApp", unhide_fn_body, "recoverHiddenGeminiWindowInBackground 必须立即归还非 Gemini 焦点")
+        code_without_unhide_fn = code_only[:unhide_fn_match.start()] + code_only[unhide_fn_match.end():]
+        self.assertIsNone(
+            re.search(r"unhide", code_without_unhide_fn + "\n" + cli_code_only, re.IGNORECASE),
+            "除 recoverHiddenGeminiWindowInBackground 外，严禁在任何其他位置出现 unhide",
+        )
 
         # 校验唯一允许 activate 的隔离函数 restorePreviousNonGeminiApp 必须显式排除 Gemini，其余任何位置严禁出现 activate
         helper_fn_match = re.search(
@@ -1356,6 +1410,10 @@ function run(argv) {
         self.assertIn("selectReusableMountedConversation", code_only, "ax_helper.swift 需支持零弹窗复用已挂载会话")
         self.assertIn("captureDesktopSnapshot", code_only, "ax_helper.swift 需在文件夹菜单建槽前拍摄桌面快照")
         self.assertIn("restoreDesktopAfterFolderMenu", code_only, "ax_helper.swift 需在文件夹菜单建槽后恢复桌面")
+        self.assertIn("findSplitGroupPanes", code_only, "ax_helper.swift 需过滤 AXSplitter 定位内容容器")
+        self.assertIn("axFindInContentChrome", code_only, "ax_helper.swift 需跳过侧栏与历史消息滚动区定位控件")
+        self.assertIn("delete-conv", code_only, "ax_helper.swift 需提供安全的 delete-conv 子命令")
+        self.assertIn("GhostDisplay", code_only, "虚拟副屏默认应匹配 GhostDisplay")
 
         # 校验顶层常量旁带 依据: / 实测: / 未验证: 标注
         const_lines = [
@@ -2405,12 +2463,12 @@ function run(argv) {
         self.assertEqual(sorted(b_idle), ["sidebar.conversation.c_b_idle_03", "sidebar.conversation.c_b_idle_04", "sidebar.conversation.c_b_idle_05"])
 
     def test_dispatch_calls_rename_conv_and_reuse_renames_again(self):
-        """派发拿到 conv_id 后调 rename-conv 改名，复用对话时同样改成新名字，且标题不超过 28 字。"""
+        """显式开启 GEMINI_APP_RUN_AUTO_RENAME=1 时，派发与复用均调 rename-conv 改名，且标题不超过 28 字。"""
         cid = "sidebar.conversation.c_ren001"
         title1 = "AI-Harness·改名测试·#a1b2"
         env1 = self._base_env(
             connected=[self.parent_a],
-            extra={"FAKE_CONV_ID": cid, "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            extra={"FAKE_CONV_ID": cid, "GEMINI_APP_RUN_RESERVE_SEC": "0", "GEMINI_APP_RUN_AUTO_RENAME": "1"},
         )
         p1 = subprocess.run(
             [
@@ -2451,12 +2509,12 @@ function run(argv) {
         self.assertEqual(pool["conversations"][cid]["app_tag"], "c3d4")
 
     def test_rename_conv_failure_warns_without_failing_task(self):
-        """rename-conv 失败时只记警告与 rename_error，不影响派活与结果产出。"""
+        """开启 GEMINI_APP_RUN_AUTO_RENAME=1 且 rename-conv 失败时只记警告与 rename_error，不影响派活与结果产出。"""
         cid = "sidebar.conversation.c_ren_fail"
         title = "AI-Harness·改名失败·#e5f6"
         env = self._base_env(
             connected=[self.parent_a],
-            extra={"FAKE_CONV_ID": cid, "FAKE_RENAME_FAIL": "1"},
+            extra={"FAKE_CONV_ID": cid, "FAKE_RENAME_FAIL": "1", "GEMINI_APP_RUN_AUTO_RENAME": "1"},
         )
         p = subprocess.run(
             [
@@ -3736,6 +3794,493 @@ function run(argv) {
         entry = pool_after["conversations"][bad_cid]
         self.assertIs(entry.get("last_done"), False, entry)
         self.assertEqual(entry.get("last_outcome"), "mount_mismatch", entry)
+
+    def test_auto_rename_disabled_by_default_records_metadata_without_calling_helper(self):
+        """默认 GEMINI_APP_RUN_AUTO_RENAME=0 静默派发：不调 rename-conv 避免浮窗，但仍记录 conv_title 元数据；显式 rename-conv 子命令不受影响。"""
+        cid = "sidebar.conversation.c_silent_ren01"
+        title = "AI-Harness·静默派发·#9a8b"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_CONV_ID": cid, "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+        )
+        env.pop("GEMINI_APP_RUN_AUTO_RENAME", None)
+        p = subprocess.run(
+            [
+                str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                "--line", "AI-Harness", "--app-tag", "9a8b", "--conv-title", title,
+                "--timeout", "1", "--poll", "0.2",
+            ],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
+        self.assertEqual(rename_logs, [], f"默认不应自动调用 rename-conv：{rename_logs}")
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("conv_title"), title)
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        self.assertEqual(pool["conversations"][cid].get("conv_title"), title)
+
+        # 显式 rename-conv 子命令仍正常工作
+        p_explicit = subprocess.run(
+            [str(CLI_BIN), "rename-conv", "--conv-id", cid, "--title", title],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_explicit.returncode, 0, (p_explicit.stdout, p_explicit.stderr))
+        self.assertTrue(json.loads(p_explicit.stdout.strip()).get("renamed"))
+
+    def test_max_turns_auto_retires_slot_and_env_override_and_disable(self):
+        """单槽达到 MAX_TURNS_PER_POOL_CONV 自动标 retired 并排除默认复用；设 GEMINI_APP_RUN_MAX_TURNS_PER_CONV=0 可禁用退休。"""
+        cid_old = "sidebar.conversation.c_retire_old"
+        cid_fresh = "sidebar.conversation.c_retire_fresh"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount_a = str(self.parent_a.resolve())
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid_old: {
+                    "mount_dir": mount_a,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 1,
+                    "last_used_ts": 100.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                },
+                cid_fresh: {
+                    "mount_dir": mount_a,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 0,
+                    "last_used_ts": 200.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 设上限=2，先在 cid_old 上跑满第 2 轮 -> 释放租约时自动标记 retired=True
+        env_cap2 = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": cid_old,
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid_old: "idle", cid_fresh: "idle"}),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_TURNS_PER_CONV": "2",
+            },
+        )
+        p1 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_cap2, capture_output=True, text=True,
+        )
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        pool1 = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
+        self.assertEqual(pool1[cid_old]["turns"], 2)
+        self.assertIs(pool1[cid_old].get("retired"), True, pool1[cid_old])
+
+        # 下一件在上限=2 下应把 cid_old 排除、只优先 cid_fresh
+        env_cap2_next = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid_old: "idle", cid_fresh: "idle"}),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_TURNS_PER_CONV": "2",
+            },
+        )
+        p2 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_cap2_next, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertIn(cid_old, dispatches[-1]["excluded_convs"])
+        self.assertEqual(dispatches[-1]["preferred_convs"], [cid_fresh])
+
+        # 设 GEMINI_APP_RUN_MAX_TURNS_PER_CONV=0 禁用退休（清除显式 retired 标志后，turns=15 仍可复用）
+        pool_now = json.loads(pool_file.read_text(encoding="utf-8"))
+        pool_now["conversations"][cid_old]["retired"] = False
+        pool_now["conversations"][cid_old]["turns"] = 15
+        pool_now["conversations"].pop(cid_fresh, None)
+        pool_file.write_text(json.dumps(pool_now, ensure_ascii=False), encoding="utf-8")
+        env_disable = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid_old: "idle"}),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_TURNS_PER_CONV": "0",
+            },
+        )
+        p3 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_disable, capture_output=True, text=True,
+        )
+        self.assertEqual(p3.returncode, 0, (p3.stdout, p3.stderr))
+        dispatches3 = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(dispatches3[-1]["preferred_convs"], [cid_old])
+
+    def test_no_auto_slot_falls_back_to_retired_slot_to_avoid_starvation(self):
+        """池内仅剩已退休槽位且调用方显式 --no-auto-slot 时，应将退休槽位降级兜底复用，不饿死退 13。"""
+        cid_ret = "sidebar.conversation.c_only_retired"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount_a = str(self.parent_a.resolve())
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid_ret: {
+                    "mount_dir": mount_a,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 12,
+                    "retired": True,
+                    "last_used_ts": time.time() - 600.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid_ret: "idle"}),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        # 默认不传 --no-auto-slot：退休槽位被排除，无新槽权限应退 13
+        p_default = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_default.returncode, 13, (p_default.stdout, p_default.stderr))
+
+        # 重新写回退休槽位后传 --no-auto-slot：应降级兜底命中 cid_ret 成功跑完
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid_ret: {
+                    "mount_dir": mount_a,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 12,
+                    "retired": True,
+                    "last_used_ts": time.time() - 600.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        p_fallback = subprocess.run(
+            [
+                str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
+                "--no-auto-slot", "--timeout", "1", "--poll", "0.2",
+            ],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_fallback.returncode, 0, (p_fallback.stdout, p_fallback.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(dispatches[-1]["preferred_convs"], [cid_ret])
+
+    def test_pool_gc_dry_run_pool_only_force_and_safety_filters(self):
+        """pool-gc 仅回收池内已退休/坏死槽位，保护 busy/reserved/recent/healthy 槽位，且处理 delete-conv 忙态拦截与各开关。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        mount_a = str(self.parent_a.resolve())
+        pool_file = self.state_dir / "conv_pool.json"
+        seed = {
+            "conversations": {
+                "sidebar.conversation.c_gc_retired": {
+                    "mount_dir": mount_a, "status": "idle", "busy_pid": 0,
+                    "turns": 12, "retired": True, "last_used_ts": now - 120.0,
+                    "last_done": True, "last_outcome": "done",
+                },
+                "sidebar.conversation.c_gc_dead": {
+                    "mount_dir": mount_a, "status": "idle", "busy_pid": 0,
+                    "turns": 2, "last_used_ts": now - 120.0,
+                    "last_done": False, "last_outcome": "mount_mismatch",
+                },
+                "sidebar.conversation.c_gc_recent": {
+                    "mount_dir": mount_a, "status": "idle", "busy_pid": 0,
+                    "turns": 13, "retired": True, "last_used_ts": now - 5.0,
+                    "last_done": True, "last_outcome": "done",
+                },
+                "sidebar.conversation.c_gc_busy": {
+                    "mount_dir": mount_a, "status": "busy", "busy_pid": os.getpid(),
+                    "turns": 15, "retired": True, "last_used_ts": now - 600.0,
+                    "last_done": False, "last_outcome": "running",
+                },
+                "sidebar.conversation.c_gc_reserved": {
+                    "mount_dir": mount_a, "status": "idle", "busy_pid": 0,
+                    "turns": 12, "retired": True, "last_used_ts": now - 120.0,
+                    "reserved_until": now + 600.0, "last_done": True, "last_outcome": "done",
+                },
+                "sidebar.conversation.c_gc_healthy": {
+                    "mount_dir": mount_a, "status": "idle", "busy_pid": 0,
+                    "turns": 3, "last_used_ts": now - 600.0,
+                    "last_done": True, "last_outcome": "done",
+                },
+                "non_sidebar_key": {
+                    "mount_dir": mount_a, "status": "idle", "busy_pid": 0,
+                    "turns": 99, "retired": True, "last_used_ts": now - 600.0,
+                    "last_done": False, "last_outcome": "failed",
+                },
+            }
+        }
+        pool_file.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(connected=[self.parent_a], extra={"GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "10"})
+
+        # 1) --dry-run --json：仅预览 retired + dead，不动池文件、不调 delete-conv
+        p_dry = subprocess.run(
+            [str(CLI_BIN), "pool-gc", "--dry-run", "--json"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_dry.returncode, 0, (p_dry.stdout, p_dry.stderr))
+        res_dry = json.loads(p_dry.stdout)
+        self.assertTrue(res_dry["dry_run"])
+        self.assertEqual(
+            sorted(it["conv_id"] for it in res_dry["removed"]),
+            ["sidebar.conversation.c_gc_dead", "sidebar.conversation.c_gc_retired"],
+        )
+        self.assertEqual([r for r in self._read_logs() if r["cmd"] == "delete-conv"], [])
+        self.assertEqual(len(json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]), 7)
+
+        # 2) 默认执行且 c_gc_dead 触发 delete-conv 忙态拦截：只删 c_gc_retired，跳过 c_gc_dead
+        env_busy_del = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "10",
+                "FAKE_DELETE_BUSY_IDS": json.dumps(["sidebar.conversation.c_gc_dead"]),
+            },
+        )
+        p_del = subprocess.run(
+            [str(CLI_BIN), "pool-gc", "--json"],
+            env=env_busy_del, capture_output=True, text=True,
+        )
+        self.assertEqual(p_del.returncode, 0, (p_del.stdout, p_del.stderr))
+        res_del = json.loads(p_del.stdout)
+        self.assertEqual([it["conv_id"] for it in res_del["removed"]], ["sidebar.conversation.c_gc_retired"])
+        self.assertTrue(res_del["removed"][0]["sidebar_deleted"])
+        self.assertEqual([it["conv_id"] for it in res_del["skipped"]], ["sidebar.conversation.c_gc_dead"])
+        pool_mid = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
+        self.assertNotIn("sidebar.conversation.c_gc_retired", pool_mid)
+        self.assertIn("sidebar.conversation.c_gc_dead", pool_mid)
+        self.assertIn("sidebar.conversation.c_gc_recent", pool_mid)
+
+        # 3) --pool-only --force：跳过 60s 冷却直接摘除 c_gc_dead 与 c_gc_recent，不调 delete-conv
+        del_calls_before = len([r for r in self._read_logs() if r["cmd"] == "delete-conv"])
+        p_po = subprocess.run(
+            [str(CLI_BIN), "pool-gc", "--pool-only", "--force", "--json"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_po.returncode, 0, (p_po.stdout, p_po.stderr))
+        res_po = json.loads(p_po.stdout)
+        self.assertEqual(
+            sorted(it["conv_id"] for it in res_po["removed"]),
+            ["sidebar.conversation.c_gc_dead", "sidebar.conversation.c_gc_recent"],
+        )
+        del_calls_after = len([r for r in self._read_logs() if r["cmd"] == "delete-conv"])
+        self.assertEqual(del_calls_after, del_calls_before, "--pool-only 不应调用 delete-conv")
+        pool_end = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
+        self.assertEqual(
+            sorted(pool_end.keys()),
+            [
+                "non_sidebar_key",
+                "sidebar.conversation.c_gc_busy",
+                "sidebar.conversation.c_gc_healthy",
+                "sidebar.conversation.c_gc_reserved",
+            ],
+        )
+
+    def test_full_slot_fast_wait_avoids_blind_scan_until_busy_lease_released(self):
+        """当前挂载目录满槽（有存活忙槽且无空闲候选槽）时，Python 层纯等租约释放，0 次调用 dispatch 盲扫；释放后立刻接管成功。"""
+        cid_busy = "sidebar.conversation.c_fastwait01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount_a = str(self.parent_a.resolve())
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid_busy: {
+                    "mount_dir": mount_a,
+                    "status": "busy",
+                    "busy_pid": os.getpid(),
+                    "task_id": "t_busy_holder",
+                    "turns": 1,
+                    "last_used_ts": time.time(),
+                    "last_done": False,
+                    "last_outcome": "running",
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid_busy: "idle"}),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        proc = subprocess.Popen(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            # 等待 0.7s（多轮 fast-wait），确认期间零 dispatch 调用
+            time.sleep(0.7)
+            self.assertIsNone(proc.poll(), "忙槽未释放前子进程应在纯 Python 快等")
+            dispatches_during_wait = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+            self.assertEqual(dispatches_during_wait, [], f"满槽快等期间不应调用 helper 盲扫：{dispatches_during_wait}")
+
+            # 释放该槽位 -> 进程立刻拿到 cid_busy 完成派发
+            pool_file.write_text(json.dumps({
+                "conversations": {
+                    cid_busy: {
+                        "mount_dir": mount_a,
+                        "status": "idle",
+                        "busy_pid": 0,
+                        "task_id": "",
+                        "turns": 1,
+                        "last_used_ts": time.time() - 10.0,
+                        "last_done": True,
+                        "last_outcome": "done",
+                    }
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+            stdout, stderr = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, (stdout, stderr))
+            dispatches_after = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+            self.assertEqual(len(dispatches_after), 1, dispatches_after)
+            self.assertEqual(dispatches_after[0]["preferred_convs"], [cid_busy])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_dispatch_passes_no_blind_scan_when_mount_has_live_busy_slot(self):
+        """当前挂载目录同时存在存活忙槽与空闲候选槽时，dispatch 透传 --no-blind-scan 防止竞态盲扫侧边栏。"""
+        cid_busy = "sidebar.conversation.c_mix_busy"
+        cid_idle = "sidebar.conversation.c_mix_idle"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount_a = str(self.parent_a.resolve())
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid_busy: {
+                    "mount_dir": mount_a,
+                    "status": "busy",
+                    "busy_pid": os.getpid(),
+                    "task_id": "t_live",
+                    "turns": 1,
+                    "last_used_ts": time.time(),
+                    "last_done": False,
+                    "last_outcome": "running",
+                },
+                cid_idle: {
+                    "mount_dir": mount_a,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 1,
+                    "last_used_ts": time.time() - 30.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid_idle: "idle"}),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertTrue(dispatches[0].get("no_blind_scan"), dispatches[0])
+        self.assertEqual(dispatches[0]["preferred_convs"], [cid_idle])
+
+    def test_dismiss_backup_prompt_forwards_conv_id_and_default_interval_12s(self):
+        """等待期巡检应向 dismiss-backup-prompt 透传 --conv-id，且默认巡检间隔为 12.0s。"""
+        cli_src = CLI_BIN.read_text(encoding="utf-8")
+        self.assertIn("BACKUP_CHECK_INTERVAL_SEC = 12.0", cli_src)
+        cid = "sidebar.conversation.c_backup_cid01"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": cid,
+                "FAKE_WAIT_FOR_BACKUP_DISMISS": "1",
+                "FAKE_DISMISS_HIT_ON_CALL": "1",
+                "FAKE_DISMISS_UNBLOCK_DIR": str(self.child_a),
+                "GEMINI_APP_RUN_BACKUP_CHECK_SEC": "0.25",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dismiss_calls = [r for r in self._read_logs() if r["cmd"] == "dismiss-backup-prompt"]
+        self.assertGreaterEqual(len(dismiss_calls), 1, dismiss_calls)
+        self.assertEqual(dismiss_calls[0].get("conv_id"), cid)
+
+    def test_virtual_display_config_and_delete_conv_arg_validation_native(self):
+        """原生 Swift helper 离线验证：虚拟副屏默认匹配 GhostDisplay、支持环境变量自定义与禁用，以及 delete-conv 合法前缀校验。"""
+        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+
+        # 默认匹配 GhostDisplay（大小写不敏感）
+        p_def = subprocess.run(
+            [str(helper_bin), "self-test-virtual-display", "--screen", "GhostDisplay 1920x1080"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_def.returncode, 0, p_def.stderr)
+        d_def = json.loads(p_def.stdout.strip())
+        self.assertTrue(d_def["ok"], d_def)
+        self.assertEqual(d_def["message"], "GhostDisplay")
+
+        # 不匹配的内置屏幕返回 ok=false
+        p_nomatch = subprocess.run(
+            [str(helper_bin), "self-test-virtual-display", "--screen", "Built-in Retina Display"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_nomatch.returncode, 0, p_nomatch.stderr)
+        self.assertFalse(json.loads(p_nomatch.stdout.strip())["ok"])
+
+        # 环境变量自定义副屏名
+        p_custom = subprocess.run(
+            [str(helper_bin), "self-test-virtual-display", "--env", "DeskVirtual", "--screen", "DeskVirtual 4K"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_custom.returncode, 0, p_custom.stderr)
+        d_custom = json.loads(p_custom.stdout.strip())
+        self.assertTrue(d_custom["ok"], d_custom)
+        self.assertEqual(d_custom["message"], "DeskVirtual")
+
+        # 设 0 / off / false / none 禁用自动归位
+        for off_val in ("0", "off", "false", "none"):
+            p_off = subprocess.run(
+                [str(helper_bin), "self-test-virtual-display", "--env", off_val, "--screen", "GhostDisplay"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_off.returncode, 0, p_off.stderr)
+            d_off = json.loads(p_off.stdout.strip())
+            self.assertFalse(d_off["ok"], (off_val, d_off))
+            self.assertEqual(d_off["message"], "disabled")
+
+        # delete-conv 非法 conv-id 直接在参数层拒绝（不触碰 Gemini.app）
+        for bad_args in (["delete-conv"], ["delete-conv", "--conv-id", "not-a-sidebar-id"]):
+            p_bad = subprocess.run([str(helper_bin)] + bad_args, capture_output=True, text=True)
+            self.assertEqual(p_bad.returncode, 2, (bad_args, p_bad.stdout, p_bad.stderr))
+            d_bad = json.loads(p_bad.stdout.strip())
+            self.assertFalse(d_bad.get("ok"))
+            self.assertFalse(d_bad.get("deleted"))
 
 
 if __name__ == "__main__":

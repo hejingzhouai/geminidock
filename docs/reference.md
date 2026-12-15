@@ -17,6 +17,7 @@ gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--m
 gemini-app-run prepare-pool --dir <父目录> [--count 2]
 gemini-app-run pool-status
 gemini-app-run pool-free --dir <项目目录> [--json]
+gemini-app-run pool-gc [--dry-run] [--pool-only] [--force] [--json]
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
@@ -95,6 +96,9 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
+| `GEMINI_APP_RUN_MAX_TURNS_PER_CONV` | `12` | 单复用槽位最大轮次，达到上限自动标记退休换新槽（设为 `0` 禁用；传 `--no-auto-slot` 时退休槽仍可降级兜底） |
+| `GEMINI_APP_RUN_AUTO_RENAME` | `0` | 设为 `1` 开启派发后自动重命名侧栏会话（默认关闭以避免弹菜单/弹窗；显式 `rename-conv` 不受影响） |
+| `GEMINI_APP_VIRTUAL_DISPLAY` | `GhostDisplay` | 可选虚拟副屏匹配名（大小写不敏感子串）；存在该副屏且用户未在前台操作 Gemini 时自动静默归位，设 `0` / `off` 禁用 |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
 | `GEMINIDOCK_COLAB_MCP_BIN` | `~/.local/share/geminidock/colab-mcp/.venv/bin/colab-mcp` | 覆盖 `colab_mcp_bridge.py` 启动的上游 `colab-mcp` 可执行文件路径 |

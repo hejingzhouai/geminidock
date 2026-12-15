@@ -163,12 +163,25 @@ geminidock --dir ~/projects/my-app --brief examples/brief-template.md --timeout 
 # 2. 在同一对话里追问
 geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
 
-# 3. 查状态 / 查槽位 / 查挂载 / 环境自检
+# 3. 查状态 / 查槽位 / 回收退休与坏死槽位 / 查挂载 / 环境自检
 geminidock status --all
 geminidock pool-status
+geminidock pool-gc --dry-run
 geminidock resolve-mount --dir ~/projects/my-app
 geminidock check
 ```
+
+---
+
+## 配合虚拟副屏实现彻底零浮窗（可选）
+
+虽然 GeminiDock 默认走纯后台 `AXPress` 会话复用（不抢焦点、不弹目录菜单、默认关闭自动重命名浮窗），但 macOS / SwiftUI 在应用处于隐藏（`⌘H`）或最小化态时会卸载侧边栏列表行，导致后台需要短暂恢复窗口可见才能读取会话列表。
+
+如果你希望在高频并发派发、`prepare-pool` 建槽或 `pool-gc` 清理时，主屏幕始终 **100% 不出现 Gemini.app 窗口**，可以配合一个轻量虚拟显示器使用——例如免费开源的 **[GhostDisplay](https://github.com/iszhusy/GhostDisplay)**（或任意 macOS 虚拟副屏工具）：
+
+- **自动静默归位**：当检测到名称匹配的虚拟副屏（默认匹配 `GhostDisplay`），且你此刻未在前台主动操作 `Gemini.app` 时，GeminiDock 会在需要访问窗口前自动将其静默移至虚拟副屏；
+- **不干扰手动使用**：当你主动切到前台查看或操作 `Gemini.app` 时，不会强行拉走窗口；
+- **自定义与开关**：可通过环境变量 `GEMINI_APP_VIRTUAL_DISPLAY` 指定你的虚拟副屏名称（大小写不敏感子串匹配），设为 `0` / `off` 可禁用自动归位。
 
 ---
 
