@@ -3737,6 +3737,47 @@ function run(argv) {
         self.assertIs(entry.get("last_done"), False, entry)
         self.assertEqual(entry.get("last_outcome"), "mount_mismatch", entry)
 
+    def test_check_reports_screen_locked_and_display_asleep(self):
+        """cmd_check 应在屏幕锁屏或显示器息屏时明确提示对应状态。"""
+        import io
+        from contextlib import redirect_stdout
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("gemini_app_run_cov_check", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        orig = mod.run_helper_json
+        try:
+            mod.run_helper_json = lambda _args: (0, {
+                "ok": True,
+                "message": "锁屏提示",
+                "gemini_running": True,
+                "connected_folders": [],
+                "screen_locked": True,
+                "display_asleep": False,
+            })
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.cmd_check(None)
+            self.assertEqual(rc, 0)
+            self.assertIn("已锁屏", buf.getvalue())
+
+            mod.run_helper_json = lambda _args: (0, {
+                "ok": True,
+                "message": "息屏提示",
+                "gemini_running": True,
+                "connected_folders": [],
+                "screen_locked": False,
+                "display_asleep": True,
+            })
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = mod.cmd_check(None)
+            self.assertEqual(rc2, 0)
+            self.assertIn("显示器息屏", buf2.getvalue())
+        finally:
+            mod.run_helper_json = orig
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

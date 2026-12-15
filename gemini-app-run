@@ -1817,6 +1817,10 @@ def cmd_check(_args) -> int:
             print(f"  当前账号: {active_user}")
         connected = data.get("connected_folders") or []
         print(f"  已连接目录数: {len(connected)}")
+        if data.get("screen_locked"):
+            print("  屏幕状态: 已锁屏（锁屏状态下 WindowServer 不暴露主窗口，派发将返回退出码 11）")
+        elif data.get("display_asleep"):
+            print("  屏幕状态: 显示器息屏（派发前将尝试自动唤醒）")
         rec = data.get("recommended_roots") or {}
         if rec:
             parts = [f"{k}({'已连' if v else '未连'})" for k, v in sorted(rec.items())]

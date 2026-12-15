@@ -110,6 +110,8 @@ struct JSONResult: Codable {
     var composer_draft_text: String?
     var slot_idle_ready: Bool?
     var step_timings_ms: [String: Double]?
+    var screen_locked: Bool?
+    var display_asleep: Bool?
 }
 
 func emitAndExit(_ res: JSONResult) -> Never {
@@ -470,9 +472,47 @@ func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
     return windows.first { axString($0, "AXIdentifier") == "open-panel" }
 }
 
+func isScreenLocked() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+    if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber { return num.boolValue }
+    return false
+}
+
+func isDisplayAsleep() -> Bool {
+    return CGDisplayIsAsleep(CGMainDisplayID()) != 0
+}
+
+func wakeDisplayIfAsleep() {
+    guard !isScreenLocked(), isDisplayAsleep() else { return }
+    _ = runProcess("/usr/bin/caffeinate", ["-u", "-t", "2"])
+}
+
+func mainWindowUnavailableError(_ fallback: String) -> String {
+    if isScreenLocked() {
+        return "\(fallback)（macOS 当前处于锁屏状态，WindowServer 不会向 AXUIElement 暴露主窗口；请解锁屏幕，或在使用远程桌面如 UU 远程时关闭锁屏/后台保持唤醒后重试）"
+    }
+    if isDisplayAsleep() {
+        return "\(fallback)（macOS 显示器当前处于休眠/息屏状态，请唤醒屏幕或运行 caffeinate -dimsu 后重试）"
+    }
+    return fallback
+}
+
 func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
     // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口，严禁做任何恢复/抬升动作。
     if let mw = getMainWindow(axApp) { return mw }
+
+    // 锁屏状态下 macOS WindowServer 不会向 AXUIElement 暴露任何标准窗口，避免盲目 open googlegemini://newchat 产生空草稿并白等超时。
+    if isScreenLocked() { return nil }
+
+    // 若仅是显示器息屏（未锁屏，例如远程桌面切后台或空闲熄屏），先尝试轻量唤醒显示器并等待 WindowServer 恢复窗口句柄。
+    if isDisplayAsleep() {
+        wakeDisplayIfAsleep()
+        let woke = waitUntil(timeoutSec: 2.0, intervalMs: 100) { getMainWindow(axApp) != nil }
+        if woke {
+            return getMainWindow(axApp)
+        }
+    }
 
     // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
     let wasHidden = app.isHidden
@@ -1139,7 +1179,8 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
 
     let ready = waitUntil(timeoutSec: kWindowAppearTimeoutSec, intervalMs: 80) {
         guard let curWin = getMainWindow(axApp) else { return false }
-        return axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
+        return isInTaskMode(curWin) ||
+               axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
     }
     if !ready { return false }
 
@@ -2099,6 +2140,8 @@ let trusted = AXIsProcessTrusted()
 if cmd == "check" {
     let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
     let running = getGeminiApp() != nil
+    let locked = isScreenLocked()
+    let asleep = isDisplayAsleep()
     let activeUserAlias = resolveActiveUserAlias()
     let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     let recStatus = recommendedRootsStatus(connected: connected)
@@ -2112,20 +2155,30 @@ if cmd == "check" {
             gemini_installed: installed,
             connected_folders: connected,
             active_user_alias: activeUserAlias,
-            recommended_roots: recStatus
+            recommended_roots: recStatus,
+            screen_locked: locked,
+            display_asleep: asleep
         ))
     }
+    let checkMsg: String = {
+        if !installed { return "未找到 /Applications/Gemini.app" }
+        if locked { return "辅助功能权限正常，但当前 macOS 处于锁屏状态（WindowServer 暂不暴露主窗口，派发将返回退出码 11）" }
+        if asleep { return "辅助功能权限正常，但显示器当前处于息屏状态（派发前将尝试唤醒）" }
+        return "辅助功能权限与 Gemini.app 状态正常（纯后台零弹窗复用派发就绪）"
+    }()
     emitAndExit(JSONResult(
         ok: installed,
         code: installed ? 0 : 11,
-        message: installed ? "辅助功能权限与 Gemini.app 状态正常（纯后台零弹窗复用派发就绪）" : "未找到 /Applications/Gemini.app",
+        message: checkMsg,
         error: installed ? nil : "未安装 /Applications/Gemini.app",
         trusted: true,
         gemini_running: running,
         gemini_installed: installed,
         connected_folders: connected,
         active_user_alias: activeUserAlias,
-        recommended_roots: recStatus
+        recommended_roots: recStatus,
+        screen_locked: locked,
+        display_asleep: asleep
     ))
 }
 
@@ -2156,11 +2209,13 @@ if cmd == "composer-ready" {
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
-            error: "未找到 Gemini 主窗口",
+            error: mainWindowUnavailableError("未找到 Gemini 主窗口"),
             gemini_running: true,
             composer_ready: false,
             composer_has_draft: false,
-            composer_draft_len: 0
+            composer_draft_len: 0,
+            screen_locked: isScreenLocked(),
+            display_asleep: isDisplayAsleep()
         ))
     }
     let contentRoot = findContentContainer(mw) ?? mw
@@ -2275,7 +2330,13 @@ if cmd == "prepare-pool-slot" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     guard let mw = ensureMainWindow(axApp, app: app) else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 已运行但未能获取主窗口"))
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口"),
+            screen_locked: isScreenLocked(),
+            display_asleep: isDisplayAsleep()
+        ))
     }
     dismissStaleDialogs(axApp)
     let beforeIds = Set(listSidebarConversations(mw).map { $0.id })
@@ -2465,7 +2526,13 @@ if cmd == "dispatch" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     guard let mw = ensureMainWindow(axApp, app: app) else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 已运行但未能获取主窗口"))
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口"),
+            screen_locked: isScreenLocked(),
+            display_asleep: isDisplayAsleep()
+        ))
     }
 
     dismissStaleDialogs(axApp)
