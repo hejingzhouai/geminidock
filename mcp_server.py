@@ -100,6 +100,15 @@ TOOLS = [
                     "type": "string",
                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
                 },
+                "title": {
+                    "type": "string",
+                    "description": "可选：派发后将 Gemini 侧边栏会话重命名为此标题（≤28 字）",
+                },
+                "new_conv": {
+                    "type": "boolean",
+                    "description": "可选：设为 true 时强制新建独立空白会话（不复用旧槽位，会短暂触发一次目录菜单）",
+                    "default": False,
+                },
                 "background": {
                     "type": "boolean",
                     "description": "是否异步后台派发（仅短检不阻塞），默认 false",
@@ -134,6 +143,10 @@ TOOLS = [
                 "model": {
                     "type": "string",
                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "可选：顺带将 Gemini 侧边栏会话重命名为此标题（≤28 字）",
                 },
                 "background": {
                     "type": "boolean",
@@ -243,6 +256,8 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
+    title: str = "",
+    new_conv: bool = False,
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -262,6 +277,10 @@ def _run_dispatch(
         cmd.extend(["--conv-id", conv_id])
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
+    if (title or "").strip():
+        cmd.extend(["--conv-title", title.strip()])
+    if new_conv and not conv_id:
+        cmd.append("--new-conv")
 
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
@@ -439,6 +458,8 @@ def handle_request(req: dict) -> dict | None:
                 background=bool(args.get("background", False)),
                 wait_seconds=float(args.get("wait_seconds", DEFAULT_WAIT_SECONDS)),
                 model=str(args.get("model") or ""),
+                title=str(args.get("title") or ""),
+                new_conv=bool(args.get("new_conv", False)),
             )
         elif name == "followup":
             res = _run_dispatch(
@@ -449,6 +470,7 @@ def handle_request(req: dict) -> dict | None:
                 background=bool(args.get("background", False)),
                 wait_seconds=float(args.get("wait_seconds", DEFAULT_WAIT_SECONDS)),
                 model=str(args.get("model") or ""),
+                title=str(args.get("title") or ""),
             )
         elif name == "status":
             res = _run_status(

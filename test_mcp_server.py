@@ -45,6 +45,8 @@ if "FAIL_FAST" in brief_text:
 
 model_val = arg_val("--model")
 timeout_val = arg_val("--timeout")
+title_val = arg_val("--conv-title")
+new_conv_val = "--new-conv" in args
 
 task_id = f"T-{os.getpid()}"
 task_path = state_dir / "tasks" / f"{task_id}-{os.getpid()}.json"
@@ -67,7 +69,7 @@ if "SLOW" in brief_text:
 if "NOISY_STDERR" in brief_text:
     sys.stderr.write("[gemini-app-run] 模拟尾部 stderr 日志\\n")
 
-res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
+res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\ntitle={title_val}\\nnew_conv={new_conv_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
 meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
@@ -183,6 +185,54 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("model=Neon", data["result"])
         self.assertIn("timeout=22.0", data["result"])
         self.assertIn("Mock OK", data["result"])
+
+    def test_title_and_new_conv_forwarded(self) -> None:
+        resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch",
+                    "arguments": {
+                        "dir": str(self.tmp),
+                        "brief_text": "FAST_TASK",
+                        "title": "[AGY] 测试标题",
+                        "new_conv": True,
+                        "wait_seconds": 5,
+                    },
+                },
+            }
+        )
+        res = resp["result"]
+        self.assertFalse(res.get("isError"), res)
+        data = json.loads(res["content"][0]["text"])
+        self.assertEqual(data["status"], "done")
+        self.assertIn("title=[AGY] 测试标题", data["result"])
+        self.assertIn("new_conv=True", data["result"])
+
+        followup_resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "followup",
+                    "arguments": {
+                        "conv_id": "conv.mock.123",
+                        "dir": str(self.tmp),
+                        "text": "FAST_FOLLOWUP",
+                        "title": "[AGY] 追问改名",
+                        "wait_seconds": 5,
+                    },
+                },
+            }
+        )
+        f_res = followup_resp["result"]
+        self.assertFalse(f_res.get("isError"), f_res)
+        f_data = json.loads(f_res["content"][0]["text"])
+        self.assertIn("title=[AGY] 追问改名", f_data["result"])
+        self.assertIn("new_conv=False", f_data["result"])
 
     def test_same_second_background_dispatches_do_not_clobber_files(self) -> None:
         mcp_server.BACKGROUND_PROBE_SECONDS = 0.2
