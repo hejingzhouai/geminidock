@@ -3375,8 +3375,17 @@ if cmd == "rename-conv" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法重命名会话", conv_id: convId, renamed: false))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
+    guard ensureSidebarVisible(axApp), let mwInitial = getMainWindow(axApp) else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法重命名会话", conv_id: convId, renamed: false))
+    }
+    if app.isHidden || axBool(mwInitial, kAXMinimizedAttribute) == true {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 14,
+            error: "Gemini.app 当前处于最小化或隐藏状态，跳过重命名以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默重命名）",
+            conv_id: convId,
+            renamed: false
+        ))
     }
     dismissStaleDialogs(axApp)
     let search = findSidebarConversationWithScroll(axApp, convId: convId)
