@@ -62,7 +62,7 @@ bash uninstall.sh [--dry-run] [--all]
 
 ## 3. MCP Server 说明（`mcp_server.py`）
 
-极简 JSON-RPC 2.0 stdio MCP 服务（`protocolVersion: "2024-11-05"`，兼容 Python 3.9+，零第三方依赖）。
+极简 JSON-RPC 2.0 stdio MCP 服务（双代协议兼容：`2026-07-28` 无状态 + `2024-11-05 / 2025-11-25` 握手，兼容 Python 3.9+，零第三方依赖）。
 
 ### 暴露工具
 
@@ -77,6 +77,43 @@ bash uninstall.sh [--dry-run] [--all]
 3. **`status`**
    - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态与最新 `result.md` 正文）
    - 说明：`mcp_server.py` 对 `tools/call` 采用并发工作线程分发，长时 `dispatch` / `followup` 等待期间同一 stdio 连接上的 `status` 与 `ping` 立即响应不阻塞。
+
+### 两代协议与 Tasks 扩展
+
+服务同时兼容两代 MCP 协议，按客户端首包自动分流（Claude Code ≥ 2.1.319 等支持 `2026-07-28` 的宿主会自动探测并使用，无需额外配置）：
+
+#### 1. Modern 无状态协议（`2026-07-28` + `io.modelcontextprotocol/tasks`）
+
+- 客户端可直接发送 `server/discover` 探测或携带 `_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"` 与 `_meta["io.modelcontextprotocol/clientCapabilities"]` 调用；版本不支持时返回 `-32022` 并在 `data.supported` 中列出支持版本。
+- `server/discover` 声明 `capabilities.tools` 与 `capabilities.extensions["io.modelcontextprotocol/tasks"]`，所有结果包含 `resultType`、`ttlMs` / `cacheScope`（可缓存方法）与 `_meta["io.modelcontextprotocol/serverInfo"]`。
+- 调用 `dispatch` / `followup` 且请求 `_meta` 声明了 `io.modelcontextprotocol/tasks` 时，服务端派发 `gemini-app-run` 后立即返回扁平 `CreateTaskResult`（`resultType: "task"`、`status: "working"`、`ttlMs: 86400000`、`pollIntervalMs: 5000`）；`status` 始终同步返回。
+- 若请求未声明 `io.modelcontextprotocol/tasks`，`dispatch` / `followup` 回退到常规 145 秒等待 / 返回 `running` 行为，绝不返回 `CreateTaskResult`；调用 `tasks/get` / `tasks/update` / `tasks/cancel` 会返回 `-32021`。
+- `tasks/get` 在终态内联 `result`（`CallToolResult`）。runner 非零退出或超时属于工具级错误，按规范记为 `completed` 且 `result.isError: true`；只有服务内部异常才记为 `failed` 并附 `error`。`tasks/cancel` 向 runner 自身 PID 发送 `SIGTERM` 协作式取消（不强杀进程组，避免会话租约泄漏），任务转为 `cancelled`；`tasks/update` 返回空确认。
+- 任务索引落盘到 `$GEMINI_APP_RUN_STATE_DIR/mcp-tasks/<taskId>.json` 并关联 runner 的 `tasks/*.json` 与 `result.md`，服务重启后仍可通过 `tasks/get` 恢复状态。
+
+#### 2. Legacy 握手协议（`2024-11-05` / `2025-11-25`）
+
+客户端在 `initialize` 请求中指定 `protocolVersion: "2025-11-25"` 后，服务声明
+`tasks.requests.tools.call` 能力。`dispatch` 和 `followup` 支持 [MCP Tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)。
+将 `task` 放在 `params` 下，与 `arguments` 同级。
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","task":{},"arguments":{"dir":"/path/to/project","brief_text":"检查测试覆盖率"}}}
+```
+
+服务立即返回 `result.task`，初始状态为 `working`。在同一 stdio 连接上，Runner 退出后服务发送一次
+`notifications/tasks/status`，其中 `params.taskId` 对应创建时的 ID，状态为 `completed` 或 `failed`。
+通知只含任务信息。用下列请求查询状态或获取最终工具结果，替换示例中的 ID。
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"<taskId>"}}
+{"jsonrpc":"2.0","id":4,"method":"tasks/result","params":{"taskId":"<taskId>"}}
+```
+
+- `tasks/result` 可提前调用，会等到任务结束。等待期间其他请求可以继续处理。
+- 两条协议共享同一任务表与并发上限（同时最多 8 个活跃 MCP 任务），采用固定 24 小时保留期（从创建起算）。
+- 任务模式下 `timeout_min` 仍生效，`background` 和 `wait_seconds` 不影响任务创建时机。未传 `params.task`（legacy）或未声明 Tasks 扩展（modern）时沿用普通调用流程，后台任务仍需通过 `status` 查询。
+- 宿主需支持对应协议版本并主动使用任务模式。是否唤醒模型由宿主决定。
 
 ---
 

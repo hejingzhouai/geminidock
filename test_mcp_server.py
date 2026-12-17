@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for mcp_server.py concurrent non-blocking dispatch, model/timeout_min, and status(task_id)."""
+"""Unit tests for mcp_server.py dual-era (2024-11-05 / 2025-11-25 / 2026-07-28) dispatch, Tasks, and status."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -18,6 +19,7 @@ import mcp_server
 
 MOCK_CLI_BODY = """import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -61,7 +63,19 @@ meta = {
 }
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 
-if "SLOW" in brief_text:
+def on_sigterm(signum, _frame):
+    meta["status"] = "cancelled"
+    meta["exit_code"] = 130
+    meta["error"] = f"收到信号 {signum} 中断"
+    task_path.write_text(json.dumps(meta), encoding="utf-8")
+    sys.stderr.write("mock runner cancelled by SIGTERM\\n")
+    sys.exit(130)
+
+signal.signal(signal.SIGTERM, on_sigterm)
+
+if "CANCEL_SLOW" in brief_text:
+    time.sleep(10.0)
+elif "SLOW" in brief_text:
     time.sleep(1.5)
 
 if "NOISY_STDERR" in brief_text:
@@ -72,6 +86,17 @@ meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
 """
+
+
+def _modern_meta(version: str = "2026-07-28", with_tasks: bool = True) -> dict:
+    caps: dict = {}
+    if with_tasks:
+        caps["extensions"] = {"io.modelcontextprotocol/tasks": {}}
+    return {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1.0.0"},
+        "io.modelcontextprotocol/clientCapabilities": caps,
+    }
 
 
 class McpServerTests(unittest.TestCase):
@@ -104,6 +129,305 @@ class McpServerTests(unittest.TestCase):
             else:
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_modern_2026_07_28_over_stdio(self) -> None:
+        env = dict(
+            os.environ,
+            GEMINI_APP_RUN_BIN=str(self.mock_bin),
+            GEMINI_APP_RUN_STATE_DIR=str(self.state_dir),
+        )
+        with subprocess.Popen(
+            [sys.executable, mcp_server.__file__],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            def send(rid, method, **params):
+                packet = dict(jsonrpc="2.0", id=rid, method=method, params=params)
+                proc.stdin.write(json.dumps(packet) + "\n")
+                proc.stdin.flush()
+
+            def read():
+                return json.loads(proc.stdout.readline())
+
+            watchdog = threading.Timer(15, proc.kill)
+            watchdog.start()
+            try:
+                # 1. server/discover
+                send(1, "server/discover", _meta=_modern_meta())
+                disc = read()["result"]
+                self.assertEqual(disc["resultType"], "complete")
+                self.assertIn("2026-07-28", disc["supportedVersions"])
+                self.assertIn("tools", disc["capabilities"])
+                self.assertIn("io.modelcontextprotocol/tasks", disc["capabilities"]["extensions"])
+                self.assertIn("ttlMs", disc)
+                self.assertEqual(disc["cacheScope"], "public")
+                self.assertEqual(disc["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "gemini-app")
+
+                # 2. Unsupported protocol version -> -32022
+                send(2, "server/discover", _meta=_modern_meta(version="1999-01-01"))
+                err = read()["error"]
+                self.assertEqual(err["code"], -32022)
+                self.assertIn("2026-07-28", err["data"]["supported"])
+                self.assertEqual(err["data"]["requested"], "1999-01-01")
+
+                # 3. tools/list (modern)
+                send(3, "tools/list", _meta=_modern_meta())
+                tl = read()["result"]
+                self.assertEqual(tl["resultType"], "complete")
+                self.assertEqual(tl["cacheScope"], "public")
+                self.assertIn("ttlMs", tl)
+                self.assertEqual({t["name"] for t in tl["tools"]}, {"dispatch", "followup", "status"})
+
+                # 4. dispatch with tasks extension -> CreateTaskResult (working) -> completed with inlined result
+                send(
+                    4,
+                    "tools/call",
+                    name="dispatch",
+                    arguments={"dir": str(self.tmp), "brief_text": "SLOW"},
+                    _meta=_modern_meta(with_tasks=True),
+                )
+                created = read()["result"]
+                self.assertEqual(created["resultType"], "task")
+                self.assertEqual(created["status"], "working")
+                self.assertEqual(created["pollIntervalMs"], 5000)
+                self.assertGreater(created["ttlMs"], 0)
+                tid = created["taskId"]
+
+                # Poll immediately -> still working
+                send(5, "tasks/get", taskId=tid, _meta=_modern_meta(with_tasks=True))
+                working = read()["result"]
+                self.assertEqual(working["resultType"], "complete")
+                self.assertEqual(working["status"], "working")
+
+                # status stays synchronous during active task
+                send(6, "tools/call", name="status", arguments={"all": False}, _meta=_modern_meta(with_tasks=True))
+                st = read()["result"]
+                self.assertEqual(st["resultType"], "complete")
+                self.assertFalse(st["isError"])
+                self.assertIn("mock status ok", st["content"][0]["text"])
+
+                # Wait until completed
+                completed = None
+                deadline = time.monotonic() + 5.0
+                rid = 100
+                while time.monotonic() < deadline:
+                    rid += 1
+                    send(rid, "tasks/get", taskId=tid, _meta=_modern_meta(with_tasks=True))
+                    resp = read()["result"]
+                    if resp["status"] == "completed":
+                        completed = resp
+                        break
+                    time.sleep(0.15)
+                self.assertIsNotNone(completed)
+                self.assertEqual(completed["resultType"], "complete")
+                self.assertIn("Mock OK", completed["result"]["content"][0]["text"])
+                self.assertFalse(completed["result"]["isError"])
+
+                # 5a. missing required arguments -> -32602, no task created
+                send(
+                    70,
+                    "tools/call",
+                    name="followup",
+                    arguments={"dir": str(self.tmp), "text": "x"},
+                    _meta=_modern_meta(with_tasks=True),
+                )
+                bad = read()
+                self.assertEqual(bad["error"]["code"], -32602)
+                self.assertIn("conv_id", bad["error"]["message"])
+
+                # 5b. runner failure is a tool error: completed + isError (spec forbids failed)
+                send(
+                    7,
+                    "tools/call",
+                    name="followup",
+                    arguments={"conv_id": "abc", "dir": str(self.tmp), "text": "FAIL_FAST"},
+                    _meta=_modern_meta(with_tasks=True),
+                )
+                fail_tid = read()["result"]["taskId"]
+                failed = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    rid += 1
+                    send(rid, "tasks/get", taskId=fail_tid, _meta=_modern_meta(with_tasks=True))
+                    resp = read()["result"]
+                    if resp["status"] != "working":
+                        failed = resp
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(failed)
+                self.assertEqual(failed["status"], "completed")
+                self.assertNotIn("error", failed)
+                self.assertTrue(failed["result"]["isError"])
+                self.assertIn("exit 13", failed["result"]["content"][0]["text"])
+
+                # 6. tasks/cancel -> empty ack -> SIGTERM runner -> cancelled
+                send(
+                    8,
+                    "tools/call",
+                    name="dispatch",
+                    arguments={"dir": str(self.tmp), "brief_text": "CANCEL_SLOW"},
+                    _meta=_modern_meta(with_tasks=True),
+                )
+                cancel_tid = read()["result"]["taskId"]
+                # Wait briefly so mock runner starts and writes its task JSON & installs SIGTERM handler
+                time.sleep(0.4)
+                send(9, "tasks/cancel", taskId=cancel_tid, _meta=_modern_meta(with_tasks=True))
+                ack = read()["result"]
+                self.assertEqual(ack["resultType"], "complete")
+
+                cancelled = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    rid += 1
+                    send(rid, "tasks/get", taskId=cancel_tid, _meta=_modern_meta(with_tasks=True))
+                    resp = read()["result"]
+                    if resp["status"] == "cancelled":
+                        cancelled = resp
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(cancelled)
+                # Confirm the runner task file recorded cancelled status
+                cancel_idx = json.loads((self.state_dir / "mcp-tasks" / f"{cancel_tid}.json").read_text(encoding="utf-8"))
+                runner_pid = cancel_idx["runner_pid"]
+                runner_meta = mcp_server._find_task_by_pid(runner_pid)
+                self.assertEqual(runner_meta.get("status"), "cancelled")
+
+                # 7. tasks/update -> empty ack
+                send(10, "tasks/update", taskId=tid, inputResponses={}, _meta=_modern_meta(with_tasks=True))
+                upd = read()["result"]
+                self.assertEqual(upd["resultType"], "complete")
+
+                # 8. Missing tasks extension -> -32021 on tasks/get
+                send(11, "tasks/get", taskId=tid, _meta=_modern_meta(with_tasks=False))
+                miss_err = read()["error"]
+                self.assertEqual(miss_err["code"], -32021)
+                self.assertIn("io.modelcontextprotocol/tasks", miss_err["data"]["requiredCapabilities"]["extensions"])
+
+                # 9. Modern dispatch WITHOUT tasks extension -> NEVER returns CreateTaskResult
+                send(
+                    12,
+                    "tools/call",
+                    name="dispatch",
+                    arguments={"dir": str(self.tmp), "brief_text": "SLOW_NO_EXT", "wait_seconds": 0.3},
+                    _meta=_modern_meta(with_tasks=False),
+                )
+                no_ext_res = read()["result"]
+                self.assertEqual(no_ext_res["resultType"], "complete")
+                self.assertNotIn("taskId", no_ext_res)
+                parsed = json.loads(no_ext_res["content"][0]["text"])
+                self.assertEqual(parsed["status"], "running")
+
+                # 10. Unknown taskId -> -32602
+                send(13, "tasks/get", taskId="does-not-exist", _meta=_modern_meta(with_tasks=True))
+                self.assertEqual(read()["error"]["code"], -32602)
+
+                proc.stdin.close()
+                self.assertEqual(proc.stdout.read(), "")
+                self.assertEqual(proc.wait(), 0)
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_modern_task_disk_recovery_after_restart(self) -> None:
+        """Simulate server restart: tasks/get recovers a completed task from disk JSON + result.md."""
+        res_file = self.tmp / "result-recovered.md"
+        res_file.write_text("状态: ok\n\n## 结果\nRecovered OK\n\nDONE\n", encoding="utf-8")
+        runner_meta = {
+            "task_id": "T-RECOVER-1",
+            "pid": 999999,
+            "status": "done",
+            "conv_id": "conv.recovered.1",
+            "dir": str(self.tmp),
+            "result_path": str(res_file),
+            "finished_at": "2026-12-17T00:00:00Z",
+        }
+        (self.state_dir / "tasks" / "T-RECOVER-1-999999.json").write_text(json.dumps(runner_meta), encoding="utf-8")
+        mcp_tasks_dir = self.state_dir / "mcp-tasks"
+        mcp_tasks_dir.mkdir(parents=True, exist_ok=True)
+        tid = "mcp-recover-id-1"
+        idx = {
+            "taskId": tid,
+            "status": "working",
+            "createdAt": "2026-12-17T00:00:00Z",
+            "lastUpdatedAt": "2026-12-17T00:00:00Z",
+            "ttlMs": 86_400_000,
+            "runner_pid": 999999,
+            "runner_task_id": "T-RECOVER-1",
+            "cancel_requested": False,
+        }
+        (mcp_tasks_dir / f"{tid}.json").write_text(json.dumps(idx), encoding="utf-8")
+
+        recovered = mcp_server._load_modern_task_from_disk(tid)
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered["task"]["status"], "completed")
+        self.assertIn("Recovered OK", recovered["result"]["content"][0]["text"])
+
+    def test_task_notifications_over_stdio(self) -> None:
+        env = dict(os.environ, GEMINI_APP_RUN_BIN=str(self.mock_bin),
+                   GEMINI_APP_RUN_STATE_DIR=str(self.state_dir))
+        with subprocess.Popen([sys.executable, mcp_server.__file__], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            def send(rid, method, **params):
+                packet = dict(jsonrpc="2.0", id=rid, method=method, params=params)
+                proc.stdin.write(json.dumps(packet) + "\n")
+                proc.stdin.flush()
+
+            def read():
+                return json.loads(proc.stdout.readline())
+
+            watchdog = threading.Timer(12, proc.kill)
+            watchdog.start()
+            try:
+                send(1, "initialize", protocolVersion="2025-11-25", capabilities={})
+                caps = read()["result"]["capabilities"]
+                self.assertIn("call", caps["tasks"]["requests"]["tools"])
+                send(2, "tools/list")
+                tools = {t["name"]: t for t in read()["result"]["tools"]}
+                self.assertEqual(tools["dispatch"]["execution"]["taskSupport"], "optional")
+                self.assertNotIn("execution", tools["status"])
+                send(3, "tools/call", name="dispatch", task={},
+                     arguments={"dir": str(self.tmp), "brief_text": "SLOW", "wait_seconds": 0.1})
+                task = read()["result"]["task"]
+                self.assertEqual(task["status"], "working")
+                tid = task["taskId"]
+                send(4, "tasks/result", taskId=tid)
+                send(5, "ping")
+                self.assertEqual(read()["id"], 5)
+                send(6, "tools/call", name="followup", task={},
+                     arguments={"dir": str(self.tmp), "text": "FAIL_FAST", "conv_id": "abc"})
+                failed = read()["result"]["task"]["taskId"]
+                self.assertNotEqual(tid, failed)
+                events = [read() for _ in range(3)]
+                notes = [e for e in events if "id" not in e]
+                self.assertEqual({n["method"] for n in notes}, {"notifications/tasks/status"})
+                self.assertEqual({n["params"]["taskId"]: n["params"]["status"] for n in notes},
+                                 {tid: "completed", failed: "failed"})
+                result = next(e["result"] for e in events if e.get("id") == 4)
+                self.assertIn("Mock OK", result["content"][0]["text"])
+                self.assertEqual(result["_meta"]["io.modelcontextprotocol/related-task"]["taskId"], tid)
+                send(7, "tasks/get", taskId=tid)
+                self.assertEqual(read()["result"]["status"], "completed")
+                send(8, "tasks/result", taskId=failed)
+                self.assertTrue(read()["result"]["isError"])
+                send(9, "tasks/get", taskId="absent")
+                self.assertEqual(read()["error"]["code"], -32602)
+                send(10, "tools/call", name="status", task={})
+                self.assertEqual(read()["error"]["code"], -32601)
+                send(11, "tools/call", name="dispatch",
+                     arguments={"dir": str(self.tmp), "brief_text": "ordinary"})
+                self.assertEqual(read()["id"], 11)
+                send(12, "tools/call", name="dispatch", task={"ttl": -1}, arguments={})
+                self.assertEqual(read()["error"]["code"], -32602)
+                proc.stdin.close()
+                self.assertEqual(proc.stdout.read(), "")
+                self.assertEqual(proc.wait(), 0)
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_tools_list_schema(self) -> None:
         resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -229,6 +553,8 @@ class McpServerTests(unittest.TestCase):
             proc.stdin.flush()
             init_resp = json.loads(proc.stdout.readline())
             self.assertEqual(init_resp["id"], 1)
+            self.assertEqual(init_resp["result"]["protocolVersion"], "2024-11-05")
+            self.assertNotIn("tasks", init_resp["result"]["capabilities"])
 
             t0 = time.monotonic()
             proc.stdin.write(

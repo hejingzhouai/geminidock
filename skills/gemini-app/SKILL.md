@@ -25,7 +25,7 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
    ```bash
    gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --timeout 20 [--model Neon]
    ```
-   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout_min, model, background, wait_seconds)`；长任务若返回 `status: "running"` 与 `task_id`，**切勿重派**，稍后调用 `status(task_id=...)` 回收结果即可。
+   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout_min, model, background, wait_seconds)`；长任务若返回 `status: "running"` 与 `task_id`，**切勿重派**，稍后调用 `status(task_id=...)` 回收结果即可。如果宿主已把 `dispatch`/`followup` 转成后台 MCP 任务（如 Claude Code 的 `/tasks`），不要再调 `status` 轮询或重派，等宿主送回结果；只有工具直接返回 `status: "running"` + `task_id` 时才用 `status(task_id)` 回收。
 
 2. **在同一对话里继续追问**（补改、接着修测试、要求补充说明）：
    从 `gemini-app-run status --all` 或状态文件里拿到该任务的 `conv_id`，把追问写进新文件再调：
