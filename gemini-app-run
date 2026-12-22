@@ -118,11 +118,91 @@ def get_pool_busy_retry_wait_sec() -> float:
 
 
 def is_maybe_sent(resp):
-    """发送后未能确认、但任务可能已经发出（ax_helper 返回的错误带 MAYBE_SENT 标记）。
+    """发送后未能确认、但任务可能已经发出（ax_helper 返回的错误带 MAYBE_SENT 或 SENT_BUT_COMPOSER_RESIDUAL 标记）。
 
-    这种情况下换新对话重派或再次续跑，会把同一任务发进多个对话，所以上层不再重发。
+    这种情况下换新对话重派或再次续跑，会把同一任务发进多个对话，所以上层严禁自动重发。
     """
-    return isinstance(resp, dict) and "MAYBE_SENT" in str(resp.get("error") or "")
+    if not isinstance(resp, dict):
+        return False
+    err = str(resp.get("error") or "")
+    return "MAYBE_SENT" in err or "SENT_BUT_COMPOSER_RESIDUAL" in err
+
+
+def is_safe_pre_send_retryable(resp) -> bool:
+    """Return True ONLY when helper proved failure occurred strictly before any send attempt
+    (PRE_SEND_SESSION_DRIFT or PRE_SEND_COMPOSER_NON_EMPTY). Never retries after a send click
+    even if composer_cleaned_on_fail=True, avoiding duplicate submissions on slow UI transitions."""
+    if not isinstance(resp, dict) or is_maybe_sent(resp):
+        return False
+    if resp.get("in_progress") is True or resp.get("has_stop_button") is True:
+        return False
+    if int(resp.get("send_attempts") or 0) > 0:
+        return False
+    err = str(resp.get("error") or "")
+    return "PRE_SEND_SESSION_DRIFT" in err or "PRE_SEND_COMPOSER_NON_EMPTY" in err
+
+
+def format_structured_failure_detail(base_msg: str, resp: dict) -> str:
+    """Append structured fail_reason / fail_stage / available_models suffix when present in helper JSON."""
+    if not isinstance(resp, dict):
+        return base_msg
+    msg = str(base_msg or "").strip()
+    fail_reason = str(resp.get("fail_reason") or "").strip()
+    fail_stage = str(resp.get("fail_stage") or "").strip()
+    tags: list[str] = []
+    if fail_reason and f"fail_reason={fail_reason}" not in msg:
+        tags.append(f"fail_reason={fail_reason}")
+    if fail_stage and f"fail_stage={fail_stage}" not in msg:
+        tags.append(f"fail_stage={fail_stage}")
+    avail = resp.get("available_models")
+    if isinstance(avail, list) and avail:
+        avail_str = ", ".join(str(x) for x in avail if str(x).strip())
+        if avail_str and "available_models=" not in msg:
+            tags.append(f"available_models=[{avail_str}]")
+    if tags:
+        suffix = f"[{', '.join(tags)}]"
+        msg = f"{msg} {suffix}" if msg else suffix
+    return msg
+
+
+def record_dispatch_telemetry(state: dict, resp: dict, *, reset_missing: bool = True) -> None:
+    """Persist post-send, pre-send guard, and structured failure telemetry into task state JSON.
+    When reset_missing is True (default), stale fields from a previous dispatch/conversation are
+    cleared so failed retries never inherit an earlier session's composer_cleared or selected_conv_id.
+    """
+    if not isinstance(resp, dict):
+        return
+    bool_fields = ("send_verified", "composer_cleared", "has_stop_button", "pre_send_fresh_ok", "composer_cleaned_on_fail")
+    for key in bool_fields:
+        if resp.get(key) is not None:
+            state[key] = bool(resp.get(key))
+        elif reset_missing:
+            state.pop(key, None)
+    if resp.get("selected_conv_id") is not None:
+        state["selected_conv_id"] = str(resp.get("selected_conv_id") or "")
+    elif reset_missing:
+        state.pop("selected_conv_id", None)
+    if resp.get("send_attempts") is not None:
+        try:
+            state["send_attempts"] = int(resp.get("send_attempts"))
+        except (ValueError, TypeError):
+            if reset_missing:
+                state.pop("send_attempts", None)
+    elif reset_missing:
+        state.pop("send_attempts", None)
+    if resp.get("conv_id") and not state.get("conv_id"):
+        state["conv_id"] = str(resp.get("conv_id") or "")
+    for str_key in ("fail_reason", "fail_stage"):
+        raw_val = resp.get(str_key)
+        if raw_val is not None and str(raw_val).strip():
+            state[str_key] = str(raw_val).strip()
+        elif reset_missing:
+            state.pop(str_key, None)
+    raw_models = resp.get("available_models")
+    if isinstance(raw_models, list) and raw_models:
+        state["available_models"] = [str(x) for x in raw_models if str(x).strip()]
+    elif reset_missing:
+        state.pop("available_models", None)
 # 依据: 续跑达到上限仍未出现 DONE 的独立退出码,与原超时退出码 124 明确区分; 未验证: 上游调用方分流策略
 EXIT_CODE_CONTINUE_EXHAUSTED = 16
 # 依据: 紧接续跑耗尽退出码 16，独立标识对话停在「需要注意」(等人确认)超时的失败退出码
@@ -1729,6 +1809,33 @@ def release_pool_lease(
         pass
 
 
+def is_post_send_unverified(resp: dict) -> bool:
+    """Return True when helper reports an unverified send or lingering prompt in composer.
+    Never silently accepts composer_cleared=False even if in_progress=True; callers must
+    fail closed and avoid auto-redispatch when SENT_BUT_COMPOSER_RESIDUAL is possible.
+    """
+    if resp.get("send_verified") is False:
+        return True
+    if resp.get("in_progress") is False:
+        return True
+    if resp.get("composer_cleared") is False:
+        return True
+    return False
+
+
+def format_post_send_unverified_error(resp: dict, default_msg: str) -> str:
+    """Attach SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT when generation started with residual composer text."""
+    existing = str(resp.get("error") or "").strip()
+    if existing:
+        if resp.get("composer_cleared") is False and (resp.get("in_progress") is True or resp.get("has_stop_button") is True):
+            if "SENT_BUT_COMPOSER_RESIDUAL" not in existing and "MAYBE_SENT" not in existing:
+                return f"{existing}（SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT）"
+        return existing
+    if resp.get("composer_cleared") is False and (resp.get("in_progress") is True or resp.get("has_stop_button") is True):
+        return "发送后校验失败：会话已进入生成态但提示词仍滞留输入框未清空（SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT），严禁自动重派"
+    return default_msg
+
+
 def dispatch_new_conversation_locked(
     project_dir: Path,
     mount_dir: str,
@@ -1748,7 +1855,7 @@ def dispatch_new_conversation_locked(
         if reap_dead_pool_leases(pool):
             save_pool(pool)
         all_excluded = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
-        helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
+        helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
         for cid in all_excluded:
@@ -1757,6 +1864,14 @@ def dispatch_new_conversation_locked(
         if allow_open_panel:
             helper_args.append("--allow-open-panel")
         code, resp = run_helper_json(helper_args)
+        if code == 0 and resp.get("ok") and is_post_send_unverified(resp):
+            code = 14
+            resp = dict(
+                resp,
+                ok=False,
+                code=14,
+                error=format_post_send_unverified_error(resp, "发送后校验失败：未确认输入框清空且会话进入生成态"),
+            )
         if code == 0 and resp.get("ok"):
             new_cid = resp.get("conv_id") or ""
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
@@ -2347,7 +2462,8 @@ def cmd_status(args) -> int:
         for st in show_recent:
             elapsed = st.get("elapsed_sec")
             dur = fmt_duration(elapsed) if elapsed is not None else "-"
-            extra = f" 原因={st['error']}" if st.get("error") else ""
+            err_text = format_structured_failure_detail(str(st.get("error") or ""), st)
+            extra = f" 原因={err_text}" if err_text else ""
             print(
                 f"  - [{st.get('task_id')}] 状态={st.get('status')} 耗时={dur} "
                 f"目录={st.get('dir')}{extra}"
@@ -2610,6 +2726,13 @@ def cmd_run(args) -> int:
                                         save_pool(pool)
                                 err_f = f"{raw_err}，请改用新派"
                             resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
+                            for fwd_key in (
+                                "fail_reason", "fail_stage", "available_models",
+                                "selected_conv_id", "pre_send_fresh_ok", "send_verified",
+                                "composer_cleared", "has_stop_button", "composer_cleaned_on_fail", "send_attempts",
+                            ):
+                                if c_resp.get(fwd_key) is not None:
+                                    resp[fwd_key] = c_resp.get(fwd_key)
     else:
         pool_busy_retries = 0
         max_pool_busy_retries = get_max_pool_busy_retries()
@@ -2728,7 +2851,7 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 else:
-                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
+                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt]
                     if mount_dir:
                         helper_args += ["--mount-dir", mount_dir]
                     if effective_model:
@@ -2775,7 +2898,7 @@ def cmd_run(args) -> int:
                             leased_conv_id = cid
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
-                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                    elif code == 14 and (resp.get("dispatch_mode", "reuse") != "new_menu" or is_safe_pre_send_retryable(resp)) and not is_maybe_sent(resp) and int(resp.get("send_attempts") or 0) == 0 and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
                             local_excluded_convs.add(bad_cid)
@@ -2806,7 +2929,7 @@ def cmd_run(args) -> int:
                 if not resp.get("error"):
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 break
-            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+            if code == 14 and (resp.get("dispatch_mode", "reuse") != "new_menu" or is_safe_pre_send_retryable(resp)) and not is_maybe_sent(resp) and int(resp.get("send_attempts") or 0) == 0 and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                 redispatch_count += 1
                 force_new_conv = True
                 eprint(
@@ -2853,7 +2976,8 @@ def cmd_run(args) -> int:
         resp = {"ok": False, "error": "派发未拿到 conv_id"}
     if code != 0 or not resp.get("ok"):
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
-        err_msg = resp.get("error") or f"派发任务失败（退出码 {code}）"
+        err_msg = format_structured_failure_detail(resp.get("error") or f"派发任务失败（退出码 {code}）", resp)
+        record_dispatch_telemetry(state, resp)
         state["status"] = "failed"
         state["app_state"] = "failed"
         state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -2865,6 +2989,7 @@ def cmd_run(args) -> int:
         eprint(f"派发失败（退出码 {state['exit_code']}）：{err_msg}")
         return state["exit_code"]
 
+    record_dispatch_telemetry(state, resp)
     fg_sec = float(resp.get("foreground_sec", 0.0) or 0.0)
     folder_mode = resp.get("folder_mode", "")
     actual_mount = resp.get("mount_dir") or mount_dir or str(project_dir)
@@ -3277,7 +3402,7 @@ def cmd_run(args) -> int:
                                     f"[gemini-app-run] 任务 {task_id} 检测到会话 {active_conv_id} 已停止且 result.md 末行无 DONE，"
                                     f"已在同会话发送第 {continue_count}/{MAX_CONTINUE_COUNT} 次续跑提示。"
                                 )
-                            elif is_maybe_sent(c_data):
+                            elif is_maybe_sent(c_data) or int(c_data.get("send_attempts") or 0) > 0 or "PRE_SEND_COMPOSER_NON_EMPTY" in str(c_data.get("error") or ""):
                                 # 续跑提示可能已经发出，只是界面没刷新：按已续跑处理，不再重发，避免重复提示。
                                 continue_send_fail_count = 0
                                 continue_count += 1
@@ -3336,6 +3461,7 @@ def cmd_run(args) -> int:
                                             conv_not_found_since = None
                                             state.pop("needs_attention_since", None)
                                             touch_alive_file(task_dir, time.time())
+                                            record_dispatch_telemetry(state, r_resp)
                                             state["conv_id"] = active_conv_id
                                             state["dispatch_mode"] = r_resp.get("dispatch_mode", "new_menu")
                                             state["redispatch_count"] = redispatch_count
@@ -3350,9 +3476,11 @@ def cmd_run(args) -> int:
                                         else:
                                             exit_code = r_code if r_code != 0 else 14
                                             elapsed = round(time.time() - started_ts, 2)
+                                            record_dispatch_telemetry(state, r_resp)
+                                            r_err_detail = format_structured_failure_detail(r_resp.get("error") or f"退出码 {exit_code}", r_resp)
                                             reason = (
                                                 f"会话 {old_cid} 连续 {MAX_CONTINUE_SEND_FAILS} 次续跑发送失败，"
-                                                f"改开新对话重派仍失败：{r_resp.get('error') or f'退出码 {exit_code}'}"
+                                                f"改开新对话重派仍失败：{r_err_detail}"
                                             )
                                             lease_last_done = False
                                             lease_last_outcome = "failed"

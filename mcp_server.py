@@ -360,7 +360,21 @@ def _run_dispatch(
         pass
 
     if rc != 0:
-        err = stderr_text or stdout_text or f"exit {rc}"
+        err = stderr_text or stdout_text or str(task_meta.get("error") or "") or f"exit {rc}"
+        fail_reason = str(task_meta.get("fail_reason") or "").strip()
+        fail_stage = str(task_meta.get("fail_stage") or "").strip()
+        tags: list[str] = []
+        if fail_reason and f"fail_reason={fail_reason}" not in err:
+            tags.append(f"fail_reason={fail_reason}")
+        if fail_stage and f"fail_stage={fail_stage}" not in err:
+            tags.append(f"fail_stage={fail_stage}")
+        avail = task_meta.get("available_models")
+        if isinstance(avail, list) and avail:
+            avail_str = ", ".join(str(x) for x in avail if str(x).strip())
+            if avail_str and "available_models=" not in err:
+                tags.append(f"available_models=[{avail_str}]")
+        if tags:
+            err = f"{err} [{', '.join(tags)}]"
         return {"isError": True, "content": [{"type": "text", "text": f"执行失败 (exit {rc}): {err}"}]}
 
     # stdout 与 stderr 已分离，优先取 stdout 最后一行，再回退 task_meta.result_path，彻底不受 stderr 提示日志干扰
@@ -443,6 +457,12 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         }
         if meta.get("model_tier"):
             payload["model_tier"] = str(meta["model_tier"])
+        if meta.get("fail_reason"):
+            payload["fail_reason"] = str(meta["fail_reason"])
+        if meta.get("fail_stage"):
+            payload["fail_stage"] = str(meta["fail_stage"])
+        if isinstance(meta.get("available_models"), list) and meta.get("available_models"):
+            payload["available_models"] = [str(x) for x in meta["available_models"]]
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [str(CLI_BIN), "status"]

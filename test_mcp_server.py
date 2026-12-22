@@ -43,6 +43,25 @@ if "FAIL_FAST" in brief_text:
     sys.stderr.write("mock error exit 13\\n")
     sys.exit(13)
 
+if "FAIL_EXIT12" in brief_text:
+    tid12 = f"T12-{os.getpid()}"
+    (state_dir / "tasks" / f"{tid12}-{os.getpid()}.json").write_text(
+        json.dumps({
+            "task_id": tid12,
+            "pid": os.getpid(),
+            "status": "failed",
+            "exit_code": 12,
+            "error": "模型菜单中未找到匹配项",
+            "fail_reason": "MODEL_MENU_NO_MATCH",
+            "fail_stage": "select_model",
+            "available_models": ["Neon", "Carbon"],
+            "dir": os.environ["TEST_WORK_DIR"],
+        }),
+        encoding="utf-8",
+    )
+    sys.stderr.write("派发失败（退出码 12）：模型菜单中未找到匹配项\\n")
+    sys.exit(12)
+
 model_val = arg_val("--model")
 timeout_val = arg_val("--timeout")
 
@@ -350,6 +369,26 @@ class McpServerTests(unittest.TestCase):
             }
         )
         self.assertEqual(bad_req["error"]["code"], -32602, bad_req)
+
+    def test_exit12_structured_reason_in_dispatch_and_status(self) -> None:
+        res = mcp_server._run_dispatch(str(self.tmp), "FAIL_EXIT12", 5, wait_seconds=5)
+        self.assertTrue(res.get("isError"), res)
+        err_text = res["content"][0]["text"]
+        self.assertIn("exit 12", err_text)
+        self.assertIn("fail_reason=MODEL_MENU_NO_MATCH", err_text)
+        self.assertIn("fail_stage=select_model", err_text)
+        self.assertIn("available_models=[Neon, Carbon]", err_text)
+
+        task_files = sorted((self.state_dir / "tasks").glob("T12-*.json"))
+        self.assertEqual(len(task_files), 1)
+        tid = json.loads(task_files[0].read_text(encoding="utf-8"))["task_id"]
+        st_res = mcp_server._run_status(task_id=tid)
+        self.assertFalse(st_res.get("isError"), st_res)
+        st_data = json.loads(st_res["content"][0]["text"])
+        self.assertEqual(st_data["exit_code"], 12)
+        self.assertEqual(st_data["fail_reason"], "MODEL_MENU_NO_MATCH")
+        self.assertEqual(st_data["fail_stage"], "select_model")
+        self.assertEqual(st_data["available_models"], ["Neon", "Carbon"])
 
 
 if __name__ == "__main__":

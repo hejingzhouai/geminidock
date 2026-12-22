@@ -3861,5 +3861,32 @@ function run(argv) {
         self.assertIn("原地运行", p.stdout)
 
 
+    def test_pr1_native_helper_pre_post_send_and_exit12_self_tests(self):
+        """Verify native helper offline self-tests for fresh session guard, post-send verify, send action plan, and exit 12 new-task outcomes."""
+        self.assertTrue(HELPER_BIN.exists(), f"Missing helper binary: {HELPER_BIN}")
+        r_fresh_bad = subprocess.run(
+            [str(HELPER_BIN), "self-test-fresh-session-guard", "--selected-conv", "sidebar.conversation.c_old1"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_fresh_bad.returncode, 14)
+        self.assertEqual(json.loads(r_fresh_bad.stdout)["message"], "PRE_SEND_SESSION_DRIFT")
+
+        r_fresh_ok = subprocess.run([str(HELPER_BIN), "self-test-fresh-session-guard"], capture_output=True, text=True)
+        self.assertEqual(r_fresh_ok.returncode, 0)
+
+        r_ps = subprocess.run(
+            [str(HELPER_BIN), "self-test-post-send-verify", "--composer-text", "unsent prompt", "--sidebar-busy"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ps.returncode, 14)
+
+        r_plan = subprocess.run([str(HELPER_BIN), "self-test-send-action-plan", "--attempt", "2"], capture_output=True, text=True)
+        self.assertEqual(r_plan.returncode, 0)
+
+        r_nt = subprocess.run([str(HELPER_BIN), "self-test-new-task-outcome", "--not-fresh"], capture_output=True, text=True)
+        self.assertEqual(r_nt.returncode, 12)
+        self.assertEqual(json.loads(r_nt.stdout)["fail_reason"], "FRESH_SESSION_NOT_READY")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

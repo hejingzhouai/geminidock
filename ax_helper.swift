@@ -60,11 +60,20 @@ let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度
 let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找行容器与更多按钮的最大层数
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
 
+let kPostSendVerifyTimeoutSec: Double = 3.0 // 依据: 每次发送动作后校验输入框清空并进入生成态(stop_button/侧栏忙态)的等待上限(3.0s); 实测: 0.5-1.5s 生效; 未验证: 高延迟网络上限
+let kInProgressComposerClearWaitSec: Double = 3.0 // 依据: 检测到 stop_button 后等待输入框读回清空的上限(3.0s)，超时仍未清空按 SENT_BUT_COMPOSER_RESIDUAL 失败中止; 未验证: 极端卡顿场景
+let kPostSendMaxRetries = 2 // 依据: 发送后若提示词仍残留输入框且未进入生成态，最多重试发送 2 次(共 3 次尝试)后快速失败，避免静默卡死; 未验证: 极端卡顿下是否需超过 2 次
+let kPostSendRetryDelayUs: UInt32 = 2_500_000 // 依据: 重试发送前按拟人节奏等待 2.5s（严格 >= 2-3s，连同 3.0s 校验窗单次操作间隔 >= 5.5s，严禁高频机械连击）; 未验证: 高负载下最优拟人间隔
+let kPostWriteSendSettleUs: UInt32 = 350_000 // 依据: AXValue 写入且 send_button 启用后额外等待 350ms 让 SwiftUI 输入框绑定与提交处理器就绪，避免首次 AXPress 被吞; 实测: 0.2-0.35s 稳定; 未验证: 超长提示词极端负载场景
+let kPostSendFocusSettleUs: UInt32 = 200_000 // 依据: 重试前通过纯 AX 对输入框设焦点后等待 200ms 让 SwiftUI 同步响应链; 未验证: 后台高负载场景
+
 struct JSONResult: Codable {
     var ok: Bool
     var code: Int
     var message: String?
     var error: String?
+    var fail_reason: String? = nil
+    var fail_stage: String? = nil
     var folder_mode: String?
     var mount_dir: String?
     var target_dir: String?
@@ -117,18 +126,71 @@ struct JSONResult: Codable {
     var keybag_lock_state: Int?
     var grace_remaining_sec: Int?
     var screen_saver_running: Bool?
+    var send_verified: Bool? = nil
+    var composer_cleared: Bool? = nil
+    var send_attempts: Int? = nil
+    var selected_conv_id: String? = nil
+    var pre_send_fresh_ok: Bool? = nil
+    var composer_cleaned_on_fail: Bool? = nil
+    var composer_residual_after_stop: String? = nil
 }
 
+
+var gLastNewTaskOutcome: NewTaskOutcome? = nil
+var gLastModelFailReason: String? = nil
+var gLastModelAvailableItems: [String] = []
+var gLastSendPromptResult: SendPromptResult? = nil
+var gNewChatStartedInProcess: Bool = false
+var gLastFreshSelectedConvId: String? = nil
+var gLastFreshPreSendOk: Bool? = nil
+
 func emitAndExit(_ res: JSONResult) -> Never {
+    var out = res
+    if let s = gLastSendPromptResult {
+        if out.send_verified == nil { out.send_verified = s.sendVerified }
+        if out.composer_cleared == nil { out.composer_cleared = s.composerCleared }
+        if out.has_stop_button == nil { out.has_stop_button = s.hasStopButton }
+        if out.composer_cleaned_on_fail == nil { out.composer_cleaned_on_fail = s.composerCleanedOnFail }
+        if out.send_attempts == nil { out.send_attempts = s.attempts }
+    }
+    if out.pre_send_fresh_ok == nil, let fOk = gLastFreshPreSendOk {
+        out.pre_send_fresh_ok = fOk
+    }
+    if out.selected_conv_id == nil, let selCid = gLastFreshSelectedConvId {
+        out.selected_conv_id = selCid
+    }
+    if !out.ok && out.code == 12 {
+        if let mReason = gLastModelFailReason {
+            if out.fail_reason == nil { out.fail_reason = mReason }
+            if out.fail_stage == nil { out.fail_stage = "select_model" }
+            if out.available_models == nil && !gLastModelAvailableItems.isEmpty {
+                out.available_models = gLastModelAvailableItems
+            }
+        } else if let nt = gLastNewTaskOutcome, !nt.ok {
+            if out.fail_reason == nil { out.fail_reason = nt.failReason ?? "NEW_TASK_SETUP_FAILED" }
+            if out.fail_stage == nil { out.fail_stage = "start_new_task:\(nt.failStage ?? "unknown")" }
+            if out.selected_conv_id == nil { out.selected_conv_id = nt.selectedConvId }
+            if out.pre_send_fresh_ok == nil { out.pre_send_fresh_ok = nt.preSendFreshOk }
+        } else if out.fail_reason == nil {
+            let errText = out.error ?? ""
+            if errText.contains("--allow-folder-menu") {
+                out.fail_reason = "FOLLOWUP_MODEL_MISMATCH_NO_MENU"
+                out.fail_stage = "continue_conv:next_model"
+            } else if errText.contains("tab_stop_model_selector") || errText.contains("模型") {
+                out.fail_reason = "MODEL_SELECTOR_NOT_FOUND"
+                out.fail_stage = "model_check"
+            }
+        }
+    }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
-    if let data = try? encoder.encode(res), let s = String(data: data, encoding: .utf8) {
-        print(s)
+    if let data = try? encoder.encode(out), let str = String(data: data, encoding: .utf8) {
+        print(str)
     } else {
-        print("{\"ok\":\(res.ok),\"code\":\(res.code)}")
+        print("{\"ok\":false,\"code\":15,\"error\":\"JSON encode failed\"}")
     }
     fflush(stdout)
-    exit(Int32(res.code))
+    exit(Int32(out.code))
 }
 
 // MARK: - Path & Plist Connected Folder Helpers
@@ -1389,7 +1451,214 @@ func selectReusableMountedConversation(
 
 // MARK: - Explicit Setup-Only New Task & Folder Menu (Never Called in Default Dispatch!)
 
-func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
+struct FreshComposerObservation {
+    let selectedConvId: String?
+    let hasStopButton: Bool
+    let hasStoppedResponseMarker: Bool
+    let hasComposer: Bool
+    let composerText: String?
+    let sidebarReadable: Bool
+}
+
+/// Read kAXValueAttribute as String, returning nil when the AX read itself fails or is non-string
+/// so callers can fail closed instead of mistaking an unreadable draft for an empty composer.
+func axValueStringChecked(_ el: AXUIElement) -> String? {
+    var val: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &val)
+    guard err == .success else { return nil }
+    if let s = val as? String { return s }
+    if let ns = val as? NSString { return ns as String }
+    return nil
+}
+
+/// Pure evaluator verifying that the main window is on a fresh, empty new-conversation composer
+/// (readable sidebar with no existing conversation selected, no active stop_button or stopped-response
+/// history, and a readable empty composer text area). Used by runtime AX guards and self-tests.
+func evaluateFreshEmptyComposerState(_ obs: FreshComposerObservation) -> (ok: Bool, reason: String?) {
+    if !obs.sidebarReadable {
+        return (false, "侧边栏不可读，无法确认未选中已有会话")
+    }
+    if let sid = obs.selectedConvId, !sid.isEmpty {
+        return (false, "侧边栏仍选中已有会话(\(sid))")
+    }
+    if obs.hasStopButton {
+        return (false, "内容区仍存在 stop_button（会话仍在生成）")
+    }
+    if obs.hasStoppedResponseMarker {
+        return (false, "内容区存在历史回复/停止标记（非空白新会话）")
+    }
+    guard obs.hasComposer else {
+        return (false, "未找到任务输入框(AXTextArea)")
+    }
+    guard let rawText = obs.composerText else {
+        return (false, "输入框 AXValue 读取失败，拒绝将其视为空白")
+    }
+    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty {
+        return (false, "输入框非空（残留 \(trimmed.count) 字符）")
+    }
+    return (true, nil)
+}
+
+/// Return the AXIdentifier of the currently selected sidebar conversation, if any.
+func findSelectedSidebarConvId(_ mw: AXUIElement) -> String? {
+    for item in listSidebarConversations(mw) {
+        let sel = isElementOrRowSelected(item.element)
+        if sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected {
+            return item.id
+        }
+    }
+    return nil
+}
+
+/// Check only inside the content container for stopped-response markers so sidebar titles cannot false-match.
+func hasStoppedResponseMarkerInContent(_ mw: AXUIElement) -> Bool {
+    guard let root = findContentContainer(mw) else { return false }
+    let markers = [
+        "you stopped this response",
+        "你已停止此回答",
+        "已停止生成",
+        "response stopped",
+    ]
+    return axFind(root, maxDepth: 12, pred: { el in
+        let role = axString(el, kAXRoleAttribute)
+        guard role == "AXStaticText" || role == "AXHeading" else { return false }
+        let combined = [
+            axString(el, kAXValueAttribute),
+            axString(el, kAXTitleAttribute),
+            axString(el, kAXDescriptionAttribute),
+        ].joined(separator: " ").lowercased()
+        if combined.isEmpty { return false }
+        return markers.contains { combined.contains($0) }
+    }) != nil
+}
+
+/// Inspect the live Gemini main window and verify it is on a clean, unselected, empty new-session composer.
+func isFreshEmptyComposerState(_ mw: AXUIElement) -> (ok: Bool, reason: String?) {
+    var sidebarReadable = false
+    if let sidebar = findSidebarContainer(mw) {
+        var childrenRef: CFTypeRef?
+        sidebarReadable = AXUIElementCopyAttributeValue(sidebar, kAXChildrenAttribute as CFString, &childrenRef) == .success
+    }
+    let selectedCid = sidebarReadable ? findSelectedSidebarConvId(mw) : nil
+    let hasStop = findStopButton(mw) != nil
+    let hasStoppedMarker = hasStoppedResponseMarkerInContent(mw)
+    let ta = findComposerTextArea(mw)
+    let composerText = ta.flatMap { axValueStringChecked($0) }
+    return evaluateFreshEmptyComposerState(FreshComposerObservation(
+        selectedConvId: selectedCid,
+        hasStopButton: hasStop,
+        hasStoppedResponseMarker: hasStoppedMarker,
+        hasComposer: ta != nil,
+        composerText: composerText,
+        sidebarReadable: sidebarReadable
+    ))
+}
+
+// MARK: - Explicit Setup-Only New Task & Folder Menu (Never Called in Default Dispatch!)
+
+struct NewTaskSetupObservation {
+    var triggered: Bool
+    var windowAvailable: Bool
+    var freshOk: Bool
+    var freshReason: String?
+    var selectedConvId: String?
+    var inTaskMode: Bool
+    var hasAssignModeControl: Bool
+    var modeSwitched: Bool = true
+    var postSetupWindowAvailable: Bool = true
+    var postSetupFreshOk: Bool = true
+    var postSetupFreshReason: String? = nil
+    var postSetupSelectedConvId: String? = nil
+}
+
+struct NewTaskOutcome {
+    var ok: Bool
+    var failReason: String? = nil
+    var failStage: String? = nil
+    var error: String? = nil
+    var selectedConvId: String? = nil
+    var preSendFreshOk: Bool? = nil
+}
+
+func evaluateNewTaskSetupOutcome(_ obs: NewTaskSetupObservation) -> NewTaskOutcome {
+    if !obs.triggered {
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "NEW_CHAT_TRIGGER_FAILED",
+            failStage: "trigger_new_chat",
+            error: "未能触发「发起新对话 / New Chat」菜单项或按钮（NEW_CHAT_TRIGGER_FAILED）",
+            selectedConvId: obs.selectedConvId,
+            preSendFreshOk: false
+        )
+    }
+    if !obs.windowAvailable {
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "MAIN_WINDOW_LOST",
+            failStage: "wait_fresh_session",
+            error: "新建对话后主窗口句柄丢失（MAIN_WINDOW_LOST）",
+            selectedConvId: obs.selectedConvId,
+            preSendFreshOk: false
+        )
+    }
+    if !obs.freshOk {
+        let detail = obs.freshReason ?? "未进入空白新对话输入框状态"
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "FRESH_SESSION_NOT_READY",
+            failStage: "wait_fresh_session",
+            error: "新建对话后未就绪空白新会话（FRESH_SESSION_NOT_READY）：\(detail)",
+            selectedConvId: obs.selectedConvId,
+            preSendFreshOk: false
+        )
+    }
+    if !obs.inTaskMode && !obs.hasAssignModeControl {
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "TASK_MODE_CONTROL_NOT_FOUND",
+            failStage: "wait_task_mode_control",
+            error: "新建对话后未找到任务模式切换控件 chat-input-mode-assign（TASK_MODE_CONTROL_NOT_FOUND）",
+            selectedConvId: obs.selectedConvId,
+            preSendFreshOk: true
+        )
+    }
+    if !obs.modeSwitched {
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "TASK_MODE_SWITCH_FAILED",
+            failStage: "switch_task_mode",
+            error: "新建对话后切换到 Gemini 任务模式超时（TASK_MODE_SWITCH_FAILED）",
+            selectedConvId: obs.selectedConvId,
+            preSendFreshOk: obs.freshOk
+        )
+    }
+    if !obs.postSetupWindowAvailable {
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "MAIN_WINDOW_LOST",
+            failStage: "verify_post_setup",
+            error: "切换到任务模式后主窗口句柄丢失（MAIN_WINDOW_LOST）",
+            selectedConvId: obs.postSetupSelectedConvId ?? obs.selectedConvId,
+            preSendFreshOk: false
+        )
+    }
+    if !obs.postSetupFreshOk {
+        let detail = obs.postSetupFreshReason ?? "任务模式就绪复核时已偏离空白新会话"
+        return NewTaskOutcome(
+            ok: false,
+            failReason: "POST_SETUP_SESSION_DRIFT",
+            failStage: "verify_post_setup",
+            error: "切换到任务模式后空白新会话复核失败（POST_SETUP_SESSION_DRIFT）：\(detail)",
+            selectedConvId: obs.postSetupSelectedConvId ?? obs.selectedConvId,
+            preSendFreshOk: false
+        )
+    }
+    return NewTaskOutcome(ok: true, preSendFreshOk: true)
+}
+
+func startNewTaskDetailed(_ axApp: AXUIElement, _ mw: AXUIElement) -> NewTaskOutcome {
+    _ = ensureSidebarVisible(axApp)
     var triggered = false
     if let mb = axAttr(axApp, kAXMenuBarAttribute) {
         let titles = Set(["发起新对话", "New Chat", "New chat"])
@@ -1406,16 +1675,62 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
             if axPress(btn) == .success { triggered = true }
         }
     }
-    if !triggered { return false }
-
-    let ready = waitUntil(timeoutSec: kWindowAppearTimeoutSec, intervalMs: 80) {
-        guard let curWin = getMainWindow(axApp) else { return false }
-        return isInTaskMode(curWin) ||
-               axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
+    if !triggered {
+        let selCid = findSelectedSidebarConvId(mw)
+        return evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+            triggered: false,
+            windowAvailable: true,
+            freshOk: false,
+            freshReason: nil,
+            selectedConvId: selCid,
+            inTaskMode: false,
+            hasAssignModeControl: false
+        ))
     }
-    if !ready { return false }
 
-    guard let curWin = getMainWindow(axApp) else { return false }
+    // Require BOTH a fresh empty composer state (no old sidebar conv selected, no stop_button/history,
+    // empty input) AND task-mode readiness so an already-open old task conversation cannot false-pass at 0ms.
+    var lastWinAvailable = false
+    var lastFresh: (ok: Bool, reason: String?) = (false, nil)
+    var lastSelectedCid: String? = nil
+    var lastInTaskMode = false
+    var lastHasAssignBtn = false
+    let ready = waitUntil(timeoutSec: kWindowAppearTimeoutSec, intervalMs: 80) {
+        guard let curWin = getMainWindow(axApp) else {
+            lastWinAvailable = false
+            return false
+        }
+        lastWinAvailable = true
+        lastSelectedCid = findSelectedSidebarConvId(curWin)
+        lastFresh = isFreshEmptyComposerState(curWin)
+        lastInTaskMode = isInTaskMode(curWin)
+        lastHasAssignBtn = axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
+        guard lastFresh.ok else { return false }
+        return lastInTaskMode || lastHasAssignBtn
+    }
+    if !ready {
+        return evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+            triggered: true,
+            windowAvailable: lastWinAvailable,
+            freshOk: lastFresh.ok,
+            freshReason: lastFresh.reason,
+            selectedConvId: lastSelectedCid,
+            inTaskMode: lastInTaskMode,
+            hasAssignModeControl: lastHasAssignBtn
+        ))
+    }
+
+    guard let curWin = getMainWindow(axApp) else {
+        return evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+            triggered: true,
+            windowAvailable: false,
+            freshOk: false,
+            freshReason: nil,
+            selectedConvId: lastSelectedCid,
+            inTaskMode: false,
+            hasAssignModeControl: false
+        ))
+    }
     if !isInTaskMode(curWin) {
         if let taskBtn = axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) {
             axPress(taskBtn)
@@ -1430,7 +1745,20 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
             guard let w = getMainWindow(axApp) else { return false }
             return isInTaskMode(w)
         }
-        if !switched { return false }
+        if !switched {
+            let winNow = getMainWindow(axApp)
+            let selNow = winNow.flatMap { findSelectedSidebarConvId($0) } ?? lastSelectedCid
+            return evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+                triggered: true,
+                windowAvailable: winNow != nil,
+                freshOk: true,
+                freshReason: nil,
+                selectedConvId: selNow,
+                inTaskMode: false,
+                hasAssignModeControl: winNow != nil,
+                modeSwitched: false
+            ))
+        }
     }
 
     if let w = getMainWindow(axApp),
@@ -1447,7 +1775,47 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
         }
     }
 
-    return true
+    // Re-check fresh empty state before returning in case foreground user interaction drifted away.
+    guard let finalWin = getMainWindow(axApp) else {
+        return evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+            triggered: true,
+            windowAvailable: true,
+            freshOk: true,
+            freshReason: nil,
+            selectedConvId: lastSelectedCid,
+            inTaskMode: true,
+            hasAssignModeControl: true,
+            modeSwitched: true,
+            postSetupWindowAvailable: false
+        ))
+    }
+    let finalFresh = isFreshEmptyComposerState(finalWin)
+    let finalSelCid = findSelectedSidebarConvId(finalWin)
+    return evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+        triggered: true,
+        windowAvailable: true,
+        freshOk: true,
+        freshReason: nil,
+        selectedConvId: lastSelectedCid,
+        inTaskMode: true,
+        hasAssignModeControl: true,
+        modeSwitched: true,
+        postSetupWindowAvailable: true,
+        postSetupFreshOk: finalFresh.ok,
+        postSetupFreshReason: finalFresh.reason,
+        postSetupSelectedConvId: finalSelCid
+    ))
+}
+
+func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
+    let outcome = startNewTaskDetailed(axApp, mw)
+    gLastNewTaskOutcome = outcome
+    gLastFreshPreSendOk = outcome.preSendFreshOk
+    gLastFreshSelectedConvId = outcome.selectedConvId
+    if outcome.ok {
+        gNewChatStartedInProcess = true
+    }
+    return outcome.ok
 }
 
 // MARK: - Model Selector Helpers (Zero-Popup via AXMenuBar Next Model)
@@ -1536,7 +1904,7 @@ func pressNextModelAndWait(_ axApp: AXUIElement, nextItem: AXUIElement, prevMode
     return cur
 }
 
-func selectModelIfNeeded(
+func selectModelIfNeededImpl(
     _ axApp: AXUIElement,
     targetModel: String
 ) -> (ok: Bool, currentModel: String, changed: Bool, availableModels: [String], error: String?) {
@@ -1578,6 +1946,27 @@ func selectModelIfNeeded(
         return (false, cur, false, seen, "当前模式/账号无法切换到模型「\(target)」，当前可切换模型：\(avail)")
     }
     return (true, cur, true, seen, nil)
+}
+
+func selectModelIfNeeded(
+    _ axApp: AXUIElement,
+    targetModel: String
+) -> (ok: Bool, currentModel: String, changed: Bool, availableModels: [String], error: String?) {
+    let res = selectModelIfNeededImpl(axApp, targetModel: targetModel)
+    if !res.ok {
+        gLastModelAvailableItems = res.availableModels
+        if targetModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            gLastModelFailReason = "MODEL_TARGET_EMPTY"
+        } else if res.availableModels.isEmpty {
+            gLastModelFailReason = (readCurrentModelName(axApp) == nil) ? "MODEL_SELECTOR_NOT_FOUND" : "MODEL_NEXT_MENU_NOT_FOUND"
+        } else {
+            gLastModelFailReason = "MODEL_NEXT_CYCLE_MISMATCH"
+        }
+    } else {
+        gLastModelFailReason = nil
+        gLastModelAvailableItems = res.availableModels
+    }
+    return res
 }
 
 func withBackgroundFolderMenu<T>(
@@ -2007,9 +2396,269 @@ func dismissBackupLimitCardIfPresent(_ axApp: AXUIElement, waitTimeoutSec: Doubl
 
 // MARK: - Background Prompt Input & Send
 
-func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPostWait: Bool = false) -> (ok: Bool, backupSkipped: Bool, error: String?) {
+struct PostSendObservation {
+    let composerText: String? // nil means composer absent/transitioned
+    let hasStopButton: Bool
+    let sidebarBusy: Bool
+    let newConvAppeared: Bool // true when a new sidebar conversation already appeared after submit
+}
+
+enum PostSendCheckState: String {
+    case verified        // composer cleared AND generation started (stop_button or sidebar busy)
+    case inProgressOnly  // generation started even if composer readback lags (never retry)
+    case clearedNotBusy  // composer cleared but generation not observed yet (never retry send)
+    case stillInComposer // prompt still sits in composer and not generating (safe to retry)
+}
+
+struct SendPromptResult {
+    var ok: Bool
+    var backupSkipped: Bool
+    var error: String?
+    var sendVerified: Bool
+    var composerCleared: Bool
+    var hasStopButton: Bool
+    var inProgress: Bool
+    var attempts: Int
+    var composerCleanedOnFail: Bool = false
+}
+
+/// Check whether the composer no longer holds the just-submitted prompt text.
+func isComposerCleared(composerText: String?, submittedPrompt: String) -> Bool {
+    guard let raw = composerText else { return true }
+    let cur = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cur.isEmpty { return true }
+    let sub = submittedPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    if sub.isEmpty { return false }
+    let prefix = String(sub.prefix(80))
+    if cur == sub || cur.hasPrefix(prefix) || sub.hasPrefix(cur) {
+        return false
+    }
+    return true
+}
+
+/// Classify a single post-send UI observation into a deterministic verification state.
+func evaluatePostSendState(_ obs: PostSendObservation, submittedPrompt: String) -> PostSendCheckState {
+    let cleared = isComposerCleared(composerText: obs.composerText, submittedPrompt: submittedPrompt)
+    if cleared && (obs.hasStopButton || obs.sidebarBusy) {
+        return .verified
+    }
+    // When the prompt is still sitting in the composer, only a direct stop_button in the current
+    // conversation content pane proves generation started; unrelated/stale sidebarBusy must never
+    // short-circuit retries with a false-positive inProgressOnly.
+    if !cleared && obs.hasStopButton {
+        return .inProgressOnly
+    }
+    // If a new conversation already appeared in the sidebar, never treat as stillInComposer
+    // (prevents duplicate submission if composer text lags behind sidebar creation).
+    if cleared || obs.newConvAppeared {
+        return .clearedNotBusy
+    }
+    return .stillInComposer
+}
+
+enum SendActionStep: String {
+    case focusComposer = "focus_composer"
+    case pressSendButton = "press_send_button"
+    case confirmSendButton = "confirm_send_button"
+    case confirmComposer = "confirm_composer"
+}
+
+/// Deterministic pure-AX send escalation plan across attempts (zero activation, zero CGEvent).
+/// Attempt 1 uses AXPress on send_button first; retries focus the composer and rotate through
+/// AXConfirm(send_button) / AXConfirm(composer) / AXPress(send_button) so a silently-swallowed
+/// AXPress does not repeat the same no-op action on every retry.
+func planSendActionSteps(
+    attempt: Int,
+    sendButtonSupportsConfirm: Bool,
+    composerSupportsConfirm: Bool
+) -> [SendActionStep] {
+    var steps: [SendActionStep] = []
+    if attempt <= 1 {
+        steps.append(.pressSendButton)
+        if sendButtonSupportsConfirm {
+            steps.append(.confirmSendButton)
+        }
+        if composerSupportsConfirm {
+            steps.append(.confirmComposer)
+        }
+        return steps
+    }
+    steps.append(.focusComposer)
+    if attempt == 2 {
+        if sendButtonSupportsConfirm {
+            steps.append(.confirmSendButton)
+        }
+        steps.append(.pressSendButton)
+        if composerSupportsConfirm {
+            steps.append(.confirmComposer)
+        }
+    } else {
+        if composerSupportsConfirm {
+            steps.append(.confirmComposer)
+        }
+        steps.append(.pressSendButton)
+        if sendButtonSupportsConfirm {
+            steps.append(.confirmSendButton)
+        }
+    }
+    return steps
+}
+
+/// Pure-AX helper to trigger send_button (with focus + AXConfirm escalation on retries) without activating Gemini.app.
+/// Scopes all send_button lookups to findContentContainer via findSendButton so sidebar elements are never scanned.
+enum SendActionOutcome {
+    case succeeded
+    case abortedBeforePress
+    case attemptedFailed
+}
+
+func pressSendAction(_ axApp: AXUIElement, attempt: Int = 1, verifyStillValid: (() -> Bool)? = nil) -> SendActionOutcome {
+    guard let w = getMainWindow(axApp) else { return .abortedBeforePress }
+    let sbInitial = findSendButton(w)
+    let taInitial = findComposerTextArea(w)
+    let sbSupportsConfirm = sbInitial.map { axActions($0).contains(kAXConfirmAction) } ?? false
+    let taSupportsConfirm = taInitial.map { axActions($0).contains(kAXConfirmAction) } ?? false
+    let steps = planSendActionSteps(
+        attempt: attempt,
+        sendButtonSupportsConfirm: sbSupportsConfirm,
+        composerSupportsConfirm: taSupportsConfirm
+    )
+    var attemptedAnySend = false
+
+    for step in steps {
+        switch step {
+        case .focusComposer:
+            if let wNow = getMainWindow(axApp), let ta = findComposerTextArea(wNow) {
+                _ = AXUIElementSetAttributeValue(ta, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                usleep(kPostSendFocusSettleUs)
+                // Re-verify conversation ownership and prompt text after focus settle window.
+                if let verify = verifyStillValid, !verify() {
+                    return attemptedAnySend ? .attemptedFailed : .abortedBeforePress
+                }
+            }
+        case .pressSendButton:
+            if let verify = verifyStillValid, !verify() {
+                return attemptedAnySend ? .attemptedFailed : .abortedBeforePress
+            }
+            if let wNow = getMainWindow(axApp),
+               let sb = findSendButton(wNow),
+               (axBool(sb, kAXEnabledAttribute) ?? false) {
+                attemptedAnySend = true
+                if axPress(sb) == .success {
+                    return .succeeded
+                }
+            }
+        case .confirmSendButton:
+            if let verify = verifyStillValid, !verify() {
+                return attemptedAnySend ? .attemptedFailed : .abortedBeforePress
+            }
+            if let wNow = getMainWindow(axApp),
+               let sb = findSendButton(wNow),
+               (axBool(sb, kAXEnabledAttribute) ?? false) {
+                attemptedAnySend = true
+                if AXUIElementPerformAction(sb, kAXConfirmAction as CFString) == .success {
+                    return .succeeded
+                }
+            }
+        case .confirmComposer:
+            if let verify = verifyStillValid, !verify() {
+                return attemptedAnySend ? .attemptedFailed : .abortedBeforePress
+            }
+            if let wNow = getMainWindow(axApp),
+               let ta = findComposerTextArea(wNow),
+               axActions(ta).contains(kAXConfirmAction) {
+                attemptedAnySend = true
+                if AXUIElementPerformAction(ta, kAXConfirmAction as CFString) == .success {
+                    return .succeeded
+                }
+            }
+        }
+    }
+    return attemptedAnySend ? .attemptedFailed : .abortedBeforePress
+}
+
+/// Strict empty-readback check for post-send residual waits: requires a readable composer whose
+/// text no longer matches the submitted prompt (never treats a transient nil readback as cleared).
+func isComposerExplicitlyCleared(composerText: String?, submittedPrompt: String) -> Bool {
+    guard let raw = composerText else { return false }
+    return isComposerCleared(composerText: raw, submittedPrompt: submittedPrompt)
+}
+
+/// Clear the composer only when its current text strictly equals the exact prompt string written
+/// by this failed attempt (no trimming or prefix-matching, so even whitespace-only user edits stay safe).
+func cleanupComposerDraftIfMatches(_ axApp: AXUIElement, expectedPrompt: String) -> Bool {
+    guard let w = getMainWindow(axApp), let ta = findComposerTextArea(w) else { return false }
+    guard let cur = axValueStringChecked(ta) else { return false }
+    guard !expectedPrompt.isEmpty && cur == expectedPrompt else {
+        return false
+    }
+    let err = AXUIElementSetAttributeValue(ta, kAXValueAttribute as CFString, "" as CFTypeRef)
+    guard err == .success else { return false }
+    usleep(150_000)
+    guard let after = axValueStringChecked(ta) else { return false }
+    return after.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+}
+
+/// Dismiss only verified backup-limit cards that can block prompt submission.
+/// Never blindly press generic Continue/继续 buttons here so confirmation-card blacklists and caps cannot be bypassed.
+func dismissBlockingPostSendCards(_ axApp: AXUIElement) -> Bool {
+    return dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0)
+}
+
+func inputAndSendPromptBackgroundDetailed(
+    _ axApp: AXUIElement,
+    prompt: String,
+    skipPostWait: Bool = false,
+    targetConvId: String? = nil,
+    beforeConvIds: Set<String>? = nil,
+    requireFreshEmptyBeforeWrite: Bool = false
+) -> SendPromptResult {
     guard let mw = getMainWindow(axApp), let ta = findComposerTextArea(mw) else {
-        return (false, false, "未找到任务输入框(AXTextArea)")
+        return SendPromptResult(
+            ok: false, backupSkipped: false, error: "未找到任务输入框(AXTextArea)",
+            sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0
+        )
+    }
+
+    // Re-check fresh empty state on the exact window handle we are about to write to (eliminates
+    // the window between dispatch's pre-send guard and inputAndSendPromptBackground's getMainWindow).
+    if requireFreshEmptyBeforeWrite {
+        let freshNow = isFreshEmptyComposerState(mw)
+        if !freshNow.ok {
+            return SendPromptResult(
+                ok: false, backupSkipped: false,
+                error: "发送前会话归属复核失败（PRE_SEND_SESSION_DRIFT）：\(freshNow.reason ?? "写入前窗口已偏离空白新会话")",
+                sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0
+            )
+        }
+    } else if let expectedCid = targetConvId, !expectedCid.isEmpty {
+        // For continue-conv / followup writes, confirm the target conversation is still selected on
+        // this exact window handle before writing the prompt to prevent cross-session clobbering.
+        let curSel = findSelectedSidebarConvId(mw)
+        if curSel != expectedCid {
+            return SendPromptResult(
+                ok: false, backupSkipped: false,
+                error: "发送前会话归属复核失败（PRE_SEND_SESSION_DRIFT）：目标会话为 \(expectedCid)，当前选中为 \(curSel ?? "none")",
+                sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0
+            )
+        }
+    }
+
+    // Refuse to overwrite or concatenate onto an unreadable or non-empty composer.
+    guard let existingRaw = axValueStringChecked(ta) else {
+        return SendPromptResult(
+            ok: false, backupSkipped: false,
+            error: "发送前无法读取输入框 AXValue（PRE_SEND_COMPOSER_NON_EMPTY），拒绝覆盖未知草稿",
+            sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0
+        )
+    }
+    let existingComposerText = existingRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !existingComposerText.isEmpty {
+        return SendPromptResult(
+            ok: false, backupSkipped: false,
+            error: "发送前检测到输入框非空（PRE_SEND_COMPOSER_NON_EMPTY，残留 \(existingComposerText.count) 字符），拒绝覆盖或拼接发送",
+            sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0
+        )
     }
 
     var writeOk = false
@@ -2024,7 +2673,12 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         usleep(150_000)
     }
     if !writeOk {
-        return (false, false, "后台通过 AXValue 向 Gemini 任务输入框写入提示词失败")
+        let cleaned = cleanupComposerDraftIfMatches(axApp, expectedPrompt: prompt)
+        return SendPromptResult(
+            ok: false, backupSkipped: false, error: "后台通过 AXValue 向 Gemini 任务输入框写入提示词失败",
+            sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0,
+            composerCleanedOnFail: cleaned
+        )
     }
 
     let hasSend = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 60) {
@@ -2035,67 +2689,470 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         return axBool(sb, kAXEnabledAttribute) ?? false
     }
 
-    guard hasSend,
-          let w = getMainWindow(axApp),
-          let sendBtn = findSendButton(w) else {
-        return (false, false, "未找到可用的发送按钮(send_button)")
+    guard hasSend else {
+        let cleaned = cleanupComposerDraftIfMatches(axApp, expectedPrompt: prompt)
+        return SendPromptResult(
+            ok: false, backupSkipped: false, error: "未找到可用的发送按钮(send_button)",
+            sendVerified: false, composerCleared: false, hasStopButton: false, inProgress: false, attempts: 0,
+            composerCleanedOnFail: cleaned
+        )
     }
 
-    func verifySubmitted(timeout: Double) -> Bool {
-        return waitUntil(timeoutSec: timeout, intervalMs: 100) {
-            guard let w2 = getMainWindow(axApp) else { return false }
-            if findStopButton(w2) != nil {
-                return true
-            }
-            if let ta2 = findComposerTextArea(w2) {
-                let v = axString(ta2, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-                if v.isEmpty { return true }
-            } else {
-                return true
-            }
-            return false
+    // Allow SwiftUI composer binding and submit handler to settle after send_button enables.
+    usleep(kPostWriteSendSettleUs)
+
+    func observePostSend() -> PostSendObservation {
+        guard let w2 = getMainWindow(axApp) else {
+            return PostSendObservation(composerText: nil, hasStopButton: false, sidebarBusy: false, newConvAppeared: false)
         }
+        let stopRoot = findContentContainer(w2) ?? w2
+        let stopDepth = (stopRoot === w2) ? 18 : 14
+        let hasStop = axFind(stopRoot, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
+        // When the composer AXTextArea exists but AXValue readback fails transiently, conservatively
+        // report the submitted prompt instead of nil so evaluatePostSendState never mistakes an
+        // unreadable residual draft for a cleared composer.
+        let composerVal: String?
+        if let ta2 = findComposerTextArea(w2) {
+            composerVal = axValueStringChecked(ta2) ?? prompt
+        } else {
+            composerVal = nil
+        }
+        var sidebarBusy = false
+        var newConvAppeared = false
+        if let cid = targetConvId, !cid.isEmpty {
+            if let item = findSidebarConversationById(w2, convId: cid) {
+                sidebarBusy = isSidebarItemBusy(item.desc)
+            }
+        } else if let before = beforeConvIds {
+            let addedItems = listSidebarConversations(w2).filter { !before.contains($0.id) }
+            if let selectedAdded = addedItems.first(where: {
+                let s = isElementOrRowSelected($0.element)
+                return s.btnSelected || s.btnValueSelected || s.parentRowSelected
+            }) {
+                newConvAppeared = true
+                sidebarBusy = isSidebarItemBusy(selectedAdded.desc)
+            } else if addedItems.count == 1, let only = addedItems.first {
+                newConvAppeared = true
+                sidebarBusy = isSidebarItemBusy(only.desc)
+            }
+        }
+        return PostSendObservation(composerText: composerVal, hasStopButton: hasStop, sidebarBusy: sidebarBusy, newConvAppeared: newConvAppeared)
     }
 
-    axPress(sendBtn)
+    /// Verify right before pressing send that the active window still holds our exact prompt (and
+    /// has not drifted to a different conversation's draft during settle/retry waits).
+    func verifyComposerStillHoldsOurPrompt(attempt: Int) -> Bool {
+        guard let wNow = getMainWindow(axApp), let taNow = findComposerTextArea(wNow) else { return false }
+        if requireFreshEmptyBeforeWrite && attempt == 1 {
+            if let selCid = findSelectedSidebarConvId(wNow), !selCid.isEmpty {
+                return false
+            }
+        } else if let expectedCid = targetConvId, !expectedCid.isEmpty {
+            if let selCid = findSelectedSidebarConvId(wNow), !selCid.isEmpty, selCid != expectedCid {
+                return false
+            }
+        }
+        guard let cur = axValueStringChecked(taNow) else { return false }
+        return cur.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var backupSkipped = false
-    if skipPostWait {
-        usleep(kSkipPostWaitSettleUs)
-        if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
+    let maxAttempts = 1 + kPostSendMaxRetries
+    var attemptsExecuted = 0
+    var lastObs = PostSendObservation(composerText: prompt, hasStopButton: false, sidebarBusy: false, newConvAppeared: false)
+    var lastState: PostSendCheckState = .stillInComposer
+
+    for attempt in 1...maxAttempts {
+        if attempt > 1 {
+            usleep(kPostSendRetryDelayUs)
+            // Re-check before retrying so we never double-send if the prior click took effect late.
+            let preRetryObs = observePostSend()
+            let preRetryState = evaluatePostSendState(preRetryObs, submittedPrompt: prompt)
+            if preRetryState != .stillInComposer {
+                lastObs = preRetryObs
+                lastState = preRetryState
+                break
+            }
+            if dismissBlockingPostSendCards(axApp) {
+                backupSkipped = true
+            }
+            // Wait briefly for send_button to remain enabled before retrying.
+            _ = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 60) {
+                guard let w = getMainWindow(axApp),
+                      let sb = findSendButton(w) else {
+                    return false
+                }
+                return axBool(sb, kAXEnabledAttribute) ?? false
+            }
+        }
+
+        if !verifyComposerStillHoldsOurPrompt(attempt: attempt) {
+            // Never clear composer after drift (another conversation may be active).
+            // Also check if generation already started or composer emptied during settle (e.g. manual send)
+            // so we fail closed with MAYBE_SENT instead of retrying.
+            let driftObs = observePostSend()
+            let driftCleared = isComposerExplicitlyCleared(composerText: driftObs.composerText, submittedPrompt: prompt)
+            let driftInProgress = driftObs.hasStopButton || driftObs.sidebarBusy
+            if attempt == 1 && !driftInProgress && !driftCleared {
+                return SendPromptResult(
+                    ok: false,
+                    backupSkipped: backupSkipped,
+                    error: "点击发送前检测到会话或输入框已变化（PRE_SEND_SESSION_DRIFT），已中止提交避免误发其他草稿",
+                    sendVerified: false,
+                    composerCleared: false,
+                    hasStopButton: false,
+                    inProgress: false,
+                    attempts: attemptsExecuted,
+                    composerCleanedOnFail: false
+                )
+            }
+            return SendPromptResult(
+                ok: false,
+                backupSkipped: backupSkipped,
+                error: attempt == 1
+                    ? "点击发送前检测到输入框已清空或进入生成态（MAYBE_SENT），已中止提交避免重复派发"
+                    : "重试发送前检测到会话或输入框已变化（MAYBE_SENT），已中止重试避免误发其他草稿",
+                sendVerified: false,
+                composerCleared: driftCleared,
+                hasStopButton: driftObs.hasStopButton,
+                inProgress: driftInProgress,
+                attempts: attemptsExecuted,
+                composerCleanedOnFail: false
+            )
+        }
+
+        attemptsExecuted = attempt
+        let sendActionResult = pressSendAction(axApp, attempt: attempt, verifyStillValid: { verifyComposerStillHoldsOurPrompt(attempt: attempt) })
+        if sendActionResult == .abortedBeforePress {
+            let abortObs = observePostSend()
+            let abortCleared = abortObs.composerText.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            let abortInProgress = abortObs.hasStopButton || abortObs.sidebarBusy
+            let maybeSentNow = attempt > 1 || abortCleared || abortInProgress
+            return SendPromptResult(
+                ok: false,
+                backupSkipped: backupSkipped,
+                error: maybeSentNow
+                    ? "点击发送前二次复核检测到会话或输入框已变化（MAYBE_SENT），已中止发送"
+                    : "PRE_SEND_SESSION_DRIFT: 点击发送前二次复核检测到会话或输入框已变化，未点击发送",
+                sendVerified: false,
+                composerCleared: abortCleared,
+                hasStopButton: abortObs.hasStopButton,
+                inProgress: abortInProgress,
+                attempts: maybeSentNow ? attemptsExecuted : 0,
+                composerCleanedOnFail: false
+            )
+        }
+        usleep(attempt == 1 ? kSkipPostWaitSettleUs : 250_000)
+        if dismissBlockingPostSendCards(axApp) {
             backupSkipped = true
         }
-        _ = verifySubmitted(timeout: kSkipPostWaitQuickVerifySec)
-        return (true, backupSkipped, nil)
+
+        // Poll until both composer cleared AND generation state observed (stop_button / sidebar busy).
+        // Latch everSawStop only on direct stop_button so a brief generation burst with laggy composer
+        // readback never falls back to stillInComposer, while unrelated sidebarBusy cannot false-pass.
+        var everSawStop = false
+        let deadline = CFAbsoluteTimeGetCurrent() + kPostSendVerifyTimeoutSec
+        repeat {
+            lastObs = observePostSend()
+            lastState = evaluatePostSendState(lastObs, submittedPrompt: prompt)
+            if lastObs.hasStopButton {
+                everSawStop = true
+            }
+            if lastState == .verified {
+                break
+            }
+            if dismissBlockingPostSendCards(axApp) {
+                backupSkipped = true
+            }
+            usleep(100_000)
+        } while CFAbsoluteTimeGetCurrent() < deadline
+
+        if lastState != .verified && everSawStop {
+            lastState = .inProgressOnly
+        }
+
+        if lastState == .verified {
+            if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+                backupSkipped = true
+            }
+            return SendPromptResult(
+                ok: true,
+                backupSkipped: backupSkipped,
+                error: nil,
+                sendVerified: true,
+                composerCleared: true,
+                hasStopButton: lastObs.hasStopButton,
+                inProgress: true,
+                attempts: attempt
+            )
+        }
+
+        if lastState == .inProgressOnly {
+            // Generation started (stop_button seen), but composer still shows prompt text.
+            // Wait up to kInProgressComposerClearWaitSec (3.0s) for composer readback to clear;
+            // if text still lingers, fail closed with SENT_BUT_COMPOSER_RESIDUAL (never auto-redispatch).
+            var finalObs = lastObs
+            _ = waitUntil(timeoutSec: kInProgressComposerClearWaitSec, intervalMs: 100) {
+                finalObs = observePostSend()
+                return isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+            }
+            let finalCleared = isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+            let sawStop = finalObs.hasStopButton || lastObs.hasStopButton || everSawStop
+            if !finalCleared {
+                return SendPromptResult(
+                    ok: false,
+                    backupSkipped: backupSkipped,
+                    error: "发送后虽检测到 stop_button，但等待 \(String(format: "%.1f", kInProgressComposerClearWaitSec))s 后提示词仍滞留输入框未清空（SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT），为避免重复发送不再重试",
+                    sendVerified: false,
+                    composerCleared: false,
+                    hasStopButton: sawStop,
+                    inProgress: true,
+                    attempts: attempt
+                )
+            }
+            if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+                backupSkipped = true
+            }
+            return SendPromptResult(
+                ok: true,
+                backupSkipped: backupSkipped,
+                error: nil,
+                sendVerified: true,
+                composerCleared: true,
+                hasStopButton: sawStop,
+                inProgress: true,
+                attempts: attempt
+            )
+        }
+
+        if lastState == .clearedNotBusy {
+            // Composer cleared, so prompt left the input box; wait a grace window for stop_button / sidebar busy without re-sending.
+            let graceDeadline = CFAbsoluteTimeGetCurrent() + kSubmitVerifyHalfTimeoutSec
+            repeat {
+                if dismissBlockingPostSendCards(axApp) {
+                    backupSkipped = true
+                }
+                lastObs = observePostSend()
+                lastState = evaluatePostSendState(lastObs, submittedPrompt: prompt)
+                if lastState == .verified {
+                    if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+                        backupSkipped = true
+                    }
+                    return SendPromptResult(
+                        ok: true,
+                        backupSkipped: backupSkipped,
+                        error: nil,
+                        sendVerified: true,
+                        composerCleared: true,
+                        hasStopButton: lastObs.hasStopButton,
+                        inProgress: true,
+                        attempts: attempt
+                    )
+                }
+                if lastState == .inProgressOnly {
+                    var finalObs = lastObs
+                    _ = waitUntil(timeoutSec: kInProgressComposerClearWaitSec, intervalMs: 100) {
+                        finalObs = observePostSend()
+                        return isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+                    }
+                    let finalCleared = isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+                    if !finalCleared {
+                        return SendPromptResult(
+                            ok: false,
+                            backupSkipped: backupSkipped,
+                            error: "发送后虽检测到 stop_button，但等待 \(String(format: "%.1f", kInProgressComposerClearWaitSec))s 后提示词仍滞留输入框未清空（SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT），为避免重复发送不再重试",
+                            sendVerified: false,
+                            composerCleared: false,
+                            hasStopButton: finalObs.hasStopButton || lastObs.hasStopButton,
+                            inProgress: true,
+                            attempts: attempt
+                        )
+                    }
+                    if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+                        backupSkipped = true
+                    }
+                    return SendPromptResult(
+                        ok: true,
+                        backupSkipped: backupSkipped,
+                        error: nil,
+                        sendVerified: true,
+                        composerCleared: true,
+                        hasStopButton: finalObs.hasStopButton || lastObs.hasStopButton,
+                        inProgress: true,
+                        attempts: attempt
+                    )
+                }
+                usleep(100_000)
+            } while CFAbsoluteTimeGetCurrent() < graceDeadline
+
+            return SendPromptResult(
+                ok: false,
+                backupSkipped: backupSkipped,
+                error: "发送后校验未确认进入生成态：未检测到 stop_button 或侧栏进行中状态（MAYBE_SENT），为避免重复发送不再重试",
+                sendVerified: false,
+                composerCleared: isComposerCleared(composerText: lastObs.composerText, submittedPrompt: prompt),
+                hasStopButton: false,
+                inProgress: false,
+                attempts: attempt
+            )
+        }
+        // lastState == .stillInComposer -> safe to retry send on next loop iteration.
     }
 
-    usleep(400_000) // 依据: 等待可能出现的备份提示卡片或一次性引导页渲染; 实测: 无弹窗时直接跳过
-    if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
-        backupSkipped = true
-    } else if let wOnb = getMainWindow(axApp),
-              let contBtn = axFind(wOnb, maxDepth: 15, pred: { el in
-                  guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-                  let id = axString(el, "AXIdentifier")
-                  let d = axString(el, kAXDescriptionAttribute)
-                  return id == "tab_stop_继续" || id == "tab_stop_Continue" || d == "继续" || d == "Continue"
-              }) {
-        axPress(contBtn)
-        usleep(450_000)
+    // Handle late transition observed right before a retry.
+    if lastState == .verified {
+        if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+            backupSkipped = true
+        }
+        return SendPromptResult(
+            ok: true,
+            backupSkipped: backupSkipped,
+            error: nil,
+            sendVerified: true,
+            composerCleared: true,
+            hasStopButton: lastObs.hasStopButton,
+            inProgress: true,
+            attempts: attemptsExecuted
+        )
+    }
+    if lastState == .inProgressOnly {
+        var finalObs = lastObs
+        _ = waitUntil(timeoutSec: kInProgressComposerClearWaitSec, intervalMs: 100) {
+            finalObs = observePostSend()
+            return isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+        }
+        let finalCleared = isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+        if !finalCleared {
+            return SendPromptResult(
+                ok: false,
+                backupSkipped: backupSkipped,
+                error: "发送后虽检测到 stop_button，但等待 \(String(format: "%.1f", kInProgressComposerClearWaitSec))s 后提示词仍滞留输入框未清空（SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT），为避免重复发送不再重试",
+                sendVerified: false,
+                composerCleared: false,
+                hasStopButton: finalObs.hasStopButton || lastObs.hasStopButton,
+                inProgress: true,
+                attempts: attemptsExecuted
+            )
+        }
+        if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+            backupSkipped = true
+        }
+        return SendPromptResult(
+            ok: true,
+            backupSkipped: backupSkipped,
+            error: nil,
+            sendVerified: true,
+            composerCleared: true,
+            hasStopButton: finalObs.hasStopButton || lastObs.hasStopButton,
+            inProgress: true,
+            attempts: attemptsExecuted
+        )
+    }
+    if lastState == .clearedNotBusy {
+        let graceDeadline = CFAbsoluteTimeGetCurrent() + kSubmitVerifyHalfTimeoutSec
+        repeat {
+            if dismissBlockingPostSendCards(axApp) {
+                backupSkipped = true
+            }
+            lastObs = observePostSend()
+            lastState = evaluatePostSendState(lastObs, submittedPrompt: prompt)
+            if lastState == .verified {
+                if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+                    backupSkipped = true
+                }
+                return SendPromptResult(
+                    ok: true,
+                    backupSkipped: backupSkipped,
+                    error: nil,
+                    sendVerified: true,
+                    composerCleared: true,
+                    hasStopButton: lastObs.hasStopButton,
+                    inProgress: true,
+                    attempts: attemptsExecuted
+                )
+            }
+            if lastState == .inProgressOnly {
+                var finalObs = lastObs
+                _ = waitUntil(timeoutSec: kInProgressComposerClearWaitSec, intervalMs: 100) {
+                    finalObs = observePostSend()
+                    return isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+                }
+                let finalCleared = isComposerExplicitlyCleared(composerText: finalObs.composerText, submittedPrompt: prompt)
+                if !finalCleared {
+                    return SendPromptResult(
+                        ok: false,
+                        backupSkipped: backupSkipped,
+                        error: "发送后虽检测到 stop_button，但等待 \(String(format: "%.1f", kInProgressComposerClearWaitSec))s 后提示词仍滞留输入框未清空（SENT_BUT_COMPOSER_RESIDUAL / MAYBE_SENT），为避免重复发送不再重试",
+                        sendVerified: false,
+                        composerCleared: false,
+                        hasStopButton: finalObs.hasStopButton || lastObs.hasStopButton,
+                        inProgress: true,
+                        attempts: attemptsExecuted
+                    )
+                }
+                if !skipPostWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+                    backupSkipped = true
+                }
+                return SendPromptResult(
+                    ok: true,
+                    backupSkipped: backupSkipped,
+                    error: nil,
+                    sendVerified: true,
+                    composerCleared: true,
+                    hasStopButton: finalObs.hasStopButton || lastObs.hasStopButton,
+                    inProgress: true,
+                    attempts: attemptsExecuted
+                )
+            }
+            usleep(100_000)
+        } while CFAbsoluteTimeGetCurrent() < graceDeadline
+
+        return SendPromptResult(
+            ok: false,
+            backupSkipped: backupSkipped,
+            error: "发送后校验未确认进入生成态：未检测到 stop_button 或侧栏进行中状态（MAYBE_SENT），为避免重复发送不再重试",
+            sendVerified: false,
+            composerCleared: isComposerCleared(composerText: lastObs.composerText, submittedPrompt: prompt),
+            hasStopButton: false,
+            inProgress: false,
+            attempts: attemptsExecuted
+        )
     }
 
-    // 不再二次点击发送：首次点击可能已经发出、只是输入框还没刷新，
-    // 再点一次会把同一任务发两遍（实测出现过同一任务进两个对话、输入框残留任务文字）。
-    // 这里只把确认等待延长到原来两次的总和；仍未确认时带 MAYBE_SENT 标记报失败，交给上层决定。
-    let submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec * 2)
+    // Confirmed unsent (stillInComposer): wipe our leftover prompt draft so it does not stay stuck in Gemini.app.
+    let cleaned = cleanupComposerDraftIfMatches(axApp, expectedPrompt: prompt)
+    return SendPromptResult(
+        ok: false,
+        backupSkipped: backupSkipped,
+        error: "发送后校验失败：共尝试 \(attemptsExecuted) 次后提示词仍留在输入框且未进入生成态（无 stop_button）",
+        sendVerified: false,
+        composerCleared: false,
+        hasStopButton: false,
+        inProgress: false,
+        attempts: attemptsExecuted,
+        composerCleanedOnFail: cleaned
+    )
+}
 
-    if !submitted {
-        return (false, backupSkipped, "后台点击发送按钮后输入框未清空，任务可能已发出（MAYBE_SENT），为避免重复发送不再重试")
+func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPostWait: Bool = false, targetConvId: String? = nil) -> (ok: Bool, backupSkipped: Bool, error: String?) {
+    var beforeIds = Set<String>()
+    if let mw = getMainWindow(axApp) {
+        beforeIds = Set(listSidebarConversations(mw).map { $0.id })
+        if gNewChatStartedInProcess {
+            gLastFreshSelectedConvId = findSelectedSidebarConvId(mw)
+            gLastFreshPreSendOk = isFreshEmptyComposerState(mw).ok
+        }
     }
-
-    if !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
-        backupSkipped = true
-    }
-    return (true, backupSkipped, nil)
+    let outcome = inputAndSendPromptBackgroundDetailed(
+        axApp,
+        prompt: prompt,
+        skipPostWait: skipPostWait,
+        targetConvId: targetConvId,
+        beforeConvIds: beforeIds,
+        requireFreshEmptyBeforeWrite: gNewChatStartedInProcess
+    )
+    gLastSendPromptResult = outcome
+    return (outcome.ok, outcome.backupSkipped, outcome.error)
 }
 
 // MARK: - Dump AX Tree
@@ -2372,6 +3429,202 @@ if cmd == "self-test-rename-fixture" {
         code: 0,
         message: matched ? "matched" : "not_matched",
         renamed: matched
+    ))
+}
+
+if cmd == "self-test-fresh-session-guard" {
+    var selectedConv: String? = nil
+    var hasStop = false
+    var hasStoppedMarker = false
+    var hasComposer = true
+    var composerText: String? = ""
+    var sidebarReadable = true
+    var i = 1
+    while i < args.count {
+        if args[i] == "--selected-conv", i + 1 < args.count {
+            selectedConv = args[i + 1]; i += 2
+        } else if args[i] == "--has-stop" {
+            hasStop = true; i += 1
+        } else if args[i] == "--has-stopped-marker" {
+            hasStoppedMarker = true; i += 1
+        } else if args[i] == "--no-composer" {
+            hasComposer = false; composerText = nil; i += 1
+        } else if args[i] == "--composer-unreadable" {
+            hasComposer = true; composerText = nil; i += 1
+        } else if args[i] == "--sidebar-unreadable" {
+            sidebarReadable = false; i += 1
+        } else if args[i] == "--composer-text", i + 1 < args.count {
+            composerText = args[i + 1]; hasComposer = true; i += 2
+        } else {
+            i += 1
+        }
+    }
+    let obs = FreshComposerObservation(
+        selectedConvId: selectedConv,
+        hasStopButton: hasStop,
+        hasStoppedResponseMarker: hasStoppedMarker,
+        hasComposer: hasComposer,
+        composerText: hasComposer ? composerText : nil,
+        sidebarReadable: sidebarReadable
+    )
+    let res = evaluateFreshEmptyComposerState(obs)
+    emitAndExit(JSONResult(
+        ok: res.ok,
+        code: res.ok ? 0 : 14,
+        message: res.ok ? "fresh_empty_ok" : "PRE_SEND_SESSION_DRIFT",
+        error: res.reason,
+        selected_conv_id: selectedConv,
+        pre_send_fresh_ok: res.ok
+    ))
+}
+
+if cmd == "self-test-post-send-verify" {
+    var submittedPrompt = ""
+    var composerText: String? = nil
+    var hasComposer = true
+    var hasStop = false
+    var sidebarBusy = false
+    var newConvAppeared = false
+    var i = 1
+    while i < args.count {
+        if args[i] == "--prompt", i + 1 < args.count {
+            submittedPrompt = args[i + 1]; i += 2
+        } else if args[i] == "--composer-text", i + 1 < args.count {
+            composerText = args[i + 1]; hasComposer = true; i += 2
+        } else if args[i] == "--composer-absent" {
+            composerText = nil; hasComposer = false; i += 1
+        } else if args[i] == "--has-stop" {
+            hasStop = true; i += 1
+        } else if args[i] == "--sidebar-busy" {
+            sidebarBusy = true; i += 1
+        } else if args[i] == "--new-conv-appeared" {
+            newConvAppeared = true; i += 1
+        } else {
+            i += 1
+        }
+    }
+    let obs = PostSendObservation(
+        composerText: hasComposer ? (composerText ?? "") : nil,
+        hasStopButton: hasStop,
+        sidebarBusy: sidebarBusy,
+        newConvAppeared: newConvAppeared
+    )
+    let state = evaluatePostSendState(obs, submittedPrompt: submittedPrompt)
+    let cleared = isComposerCleared(composerText: obs.composerText, submittedPrompt: submittedPrompt)
+    let verified = (state == .verified || state == .inProgressOnly)
+    emitAndExit(JSONResult(
+        ok: verified,
+        code: verified ? 0 : 14,
+        message: state.rawValue,
+        in_progress: hasStop || sidebarBusy,
+        sidebar_busy: sidebarBusy,
+        has_stop_button: hasStop,
+        send_verified: verified,
+        composer_cleared: cleared
+    ))
+}
+
+if cmd == "self-test-send-action-plan" {
+    var attempt = 1
+    var sendConfirm = false
+    var composerConfirm = false
+    var i = 1
+    while i < args.count {
+        if args[i] == "--attempt", i + 1 < args.count {
+            attempt = Int(args[i + 1]) ?? 1; i += 2
+        } else if args[i] == "--send-confirm" {
+            sendConfirm = true; i += 1
+        } else if args[i] == "--composer-confirm" {
+            composerConfirm = true; i += 1
+        } else {
+            i += 1
+        }
+    }
+    let steps = planSendActionSteps(
+        attempt: attempt,
+        sendButtonSupportsConfirm: sendConfirm,
+        composerSupportsConfirm: composerConfirm
+    )
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: steps.map(\.rawValue).joined(separator: ","),
+        step_timings_ms: [
+            "retry_delay_ms": Double(kPostSendRetryDelayUs) / 1000.0,
+            "verify_timeout_ms": kPostSendVerifyTimeoutSec * 1000.0,
+            "post_write_settle_ms": Double(kPostWriteSendSettleUs) / 1000.0,
+            "focus_settle_ms": Double(kPostSendFocusSettleUs) / 1000.0,
+            "max_retries": Double(kPostSendMaxRetries),
+        ]
+    ))
+}
+
+if cmd == "self-test-new-task-outcome" {
+    var triggered = true
+    var winAvailable = true
+    var freshOk = true
+    var freshReason: String? = nil
+    var selectedConv: String? = nil
+    var inTaskMode = true
+    var hasAssignControl = true
+    var modeSwitched = true
+    var postWinAvailable = true
+    var postFreshOk = true
+    var postFreshReason: String? = nil
+    var postSelectedConv: String? = nil
+    var i = 1
+    while i < args.count {
+        if args[i] == "--not-triggered" {
+            triggered = false; i += 1
+        } else if args[i] == "--window-lost" {
+            winAvailable = false; i += 1
+        } else if args[i] == "--not-fresh" {
+            freshOk = false; i += 1
+        } else if args[i] == "--fresh-reason", i + 1 < args.count {
+            freshReason = args[i + 1]; i += 2
+        } else if args[i] == "--selected-conv", i + 1 < args.count {
+            selectedConv = args[i + 1]; i += 2
+        } else if args[i] == "--not-task-mode" {
+            inTaskMode = false; i += 1
+        } else if args[i] == "--no-assign-control" {
+            hasAssignControl = false; i += 1
+        } else if args[i] == "--switch-failed" {
+            modeSwitched = false; i += 1
+        } else if args[i] == "--post-window-lost" {
+            postWinAvailable = false; i += 1
+        } else if args[i] == "--post-not-fresh" {
+            postFreshOk = false; i += 1
+        } else if args[i] == "--post-fresh-reason", i + 1 < args.count {
+            postFreshReason = args[i + 1]; i += 2
+        } else if args[i] == "--post-selected-conv", i + 1 < args.count {
+            postSelectedConv = args[i + 1]; i += 2
+        } else {
+            i += 1
+        }
+    }
+    let out = evaluateNewTaskSetupOutcome(NewTaskSetupObservation(
+        triggered: triggered,
+        windowAvailable: winAvailable,
+        freshOk: freshOk,
+        freshReason: freshReason,
+        selectedConvId: selectedConv,
+        inTaskMode: inTaskMode,
+        hasAssignModeControl: hasAssignControl,
+        modeSwitched: modeSwitched,
+        postSetupWindowAvailable: postWinAvailable,
+        postSetupFreshOk: postFreshOk,
+        postSetupFreshReason: postFreshReason,
+        postSetupSelectedConvId: postSelectedConv
+    ))
+    emitAndExit(JSONResult(
+        ok: out.ok,
+        code: out.ok ? 0 : 12,
+        message: out.ok ? "new_task_ready" : out.failReason,
+        error: out.error,
+        fail_reason: out.failReason,
+        fail_stage: out.failStage,
+        selected_conv_id: out.selectedConvId,
+        pre_send_fresh_ok: out.preSendFreshOk
     ))
 }
 
@@ -2876,6 +4129,32 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
+        var finalModelNewMenu = readCurrentModelName(axApp) ?? ""
+        if !targetModel.isEmpty {
+            let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+            finalModelNewMenu = mRes.currentModel
+            if !mRes.ok {
+                emitAndExit(JSONResult(
+                    ok: false,
+                    code: 12,
+                    error: mRes.error ?? "切换模型失败",
+                    folder_mode: folderMode,
+                    mount_dir: conn.mountDir,
+                    target_dir: absDir,
+                    foreground_sec: 0.0,
+                    prev_app: snapshot.prevAppName,
+                    dispatch_mode: dispatchMode,
+                    desktop_restored: r.restored,
+                    gemini_prev_state: snapshot.geminiPrevState,
+                    restore_steps: r.steps,
+                    restore_sec: r.elapsedSec,
+                    model_tier: finalModelNewMenu,
+                    model_readable: !finalModelNewMenu.isEmpty,
+                    model_changed: false,
+                    available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+                ))
+            }
+        }
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
         if !sent.ok {
             emitAndExit(JSONResult(
@@ -2950,7 +4229,7 @@ if cmd == "dispatch" {
         if !mRes.ok {
             emitAndExit(JSONResult(
                 ok: false,
-                code: 14,
+                code: 12,
                 error: mRes.error ?? "切换模型失败",
                 folder_mode: folderMode,
                 mount_dir: resolvedMount,
@@ -2967,7 +4246,7 @@ if cmd == "dispatch" {
         }
     }
 
-    let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
+    let sent = inputAndSendPromptBackground(axApp, prompt: prompt, targetConvId: selectedConvId)
     if !sent.ok {
         emitAndExit(JSONResult(
             ok: false,
@@ -3428,7 +4707,7 @@ if cmd == "continue-conv" {
         if !mRes.ok {
             finishContinue(JSONResult(
                 ok: false,
-                code: 14,
+                code: 12,
                 error: mRes.error ?? "在原会话切换模型失败",
                 mount_dir: mountCanonical,
                 conv_id: convId,
@@ -3444,7 +4723,7 @@ if cmd == "continue-conv" {
         }
     }
 
-    let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
+    let sent = inputAndSendPromptBackground(axApp, prompt: prompt, targetConvId: convId)
     if !sent.ok {
         finishContinue(JSONResult(
             ok: false,
@@ -3517,6 +4796,16 @@ if cmd == "stop-conv" || cmd == "click-stop" {
     let search = findSidebarConversationWithScroll(axApp, convId: convId)
     func finishStop(_ res: JSONResult) -> Never {
         var out = res
+        // Only read back composer text when stopping succeeded and target conversation is still selected.
+        if out.ok, let mwStop = getMainWindow(axApp),
+           findSelectedSidebarConvId(mwStop) == convId,
+           let taStop = findComposerTextArea(mwStop),
+           let residualRaw = axValueStringChecked(taStop) {
+            let residual = residualRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !residual.isEmpty {
+                out.composer_residual_after_stop = String(residual.prefix(200))
+            }
+        }
         let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
         out.sidebar_scrolled = search.scrolled
         out.sidebar_scroll_before = search.scrollBefore
