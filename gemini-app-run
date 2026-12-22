@@ -843,7 +843,7 @@ def inspect_composer_draft(include_text: bool = False) -> tuple[bool, int, str]:
     if include_text:
         cmd.append("--include-draft")
     try:
-        code, data = run_helper_json(cmd, timeout_sec=5.0)
+        code, data = run_helper_json(cmd, timeout_sec=10.0)
     except Exception:
         return False, 0, ""
     if code != 0 or not isinstance(data, dict):
@@ -1342,7 +1342,7 @@ def detect_brief_model_tier(brief_path: Path) -> str:
 
 def probe_model_tier() -> dict:
     """只读探测 Gemini.app 当前模型/思考档位；若 AX 不可读则返回 model_readable=False，绝不猜测。"""
-    code, data = run_helper_json(["read-model"], timeout_sec=min(5.0, get_helper_call_timeout_sec()))
+    code, data = run_helper_json(["read-model"], timeout_sec=min(10.0, get_helper_call_timeout_sec()))
     if code == 0 and data.get("ok"):
         return {
             "model_readable": bool(data.get("model_readable", False)),
@@ -2557,10 +2557,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                healthy, h_code, h_err, _ = check_conv_health_locked(target_conv_id, pool)
+                healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
                 if not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
+                    resp.update(extract_ax_lock_diagnostics(h_data))
                 else:
                     rem_dispatch = dispatch_deadline_ts - time.time()
                     if rem_dispatch <= 0:
@@ -2636,6 +2637,7 @@ def cmd_run(args) -> int:
                                         save_pool(pool)
                                 err_f = f"{raw_err}，请改用新派"
                             resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
+                            resp.update(extract_ax_lock_diagnostics(c_resp))
     else:
         pool_busy_retries = 0
         max_pool_busy_retries = get_max_pool_busy_retries()
