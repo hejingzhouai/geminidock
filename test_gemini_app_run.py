@@ -3925,22 +3925,25 @@ function run(argv) {
             ("(cd /repo && git push)", "blocked:unsafe_or_error"),
             ("$(git push origin main)", "blocked:unsafe_or_error"),
             ("Gemini's agent wants to run: git push origin main", "blocked:unsafe_or_error"),
-            ("git -C /repo \
-  push origin main", "blocked:unsafe_or_error"),
+            ("git -C /repo \\\n  push origin main", "blocked:unsafe_or_error"),
+            ("git pu\\\nsh origin main", "blocked:unsafe_or_error"),
+            ("git 2>&1 push origin main", "blocked:unsafe_or_error"),
             ("git push>/dev/null 2>&1", "blocked:unsafe_or_error"),
             ("sh -c 'git push>/dev/null'", "blocked:unsafe_or_error"),
             ("git push.", "blocked:unsafe_or_error"),
         ):
-            r_bad = subprocess.run(
-                [
-                    str(HELPER_BIN), "self-test-confirm-card",
-                    "--title", "Run command",
-                    "--text", bad_text,
-                    "--button", "tab_stop_Cancel||Cancel|1",
-                    "--button", "tab_stop_Allow||Allow|1",
-                ],
-                capture_output=True, text=True,
-            )
+            r_bad_cmd = [
+                str(HELPER_BIN), "self-test-confirm-card",
+                "--title", "Run command",
+            ]
+            if expected_block == "blocked:unsafe_or_error" or ".ssh" in bad_text:
+                r_bad_cmd.extend(["--text", "Command"])
+            r_bad_cmd.extend([
+                "--text", bad_text,
+                "--button", "tab_stop_Cancel||Cancel|1",
+                "--button", "tab_stop_Allow||Allow|1",
+            ])
+            r_bad = subprocess.run(r_bad_cmd, capture_output=True, text=True)
             self.assertEqual(r_bad.returncode, 0, (bad_text, r_bad.stdout))
             d_bad = json.loads(r_bad.stdout)
             self.assertIsNone(d_bad.get("tool_allowed"), (bad_text, d_bad))

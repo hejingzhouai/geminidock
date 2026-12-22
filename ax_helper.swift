@@ -5011,20 +5011,21 @@ func confirmationSafetyBlockReason(
             if lower == "push" { return true }
             if lower.hasPrefix("push") {
                 let rest = lower.dropFirst(4)
-                if let first = rest.first, !(first.isLetter || first.isNumber || first == "_" || first == "-") {
+                // Only match trailing punctuation (e.g. `git push.`, `git push,`), never filenames like `push.txt` or `push.log`.
+                if !rest.isEmpty && rest.allSatisfy({ !($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) {
                     return true
                 }
             }
             return false
         }
         func segmentHasGitPush(_ seg: [String]) -> Bool {
-            for idx in 0..<seg.count {
-                if isGitExecutable(seg[idx]) {
-                    for j in (idx + 1)..<seg.count {
-                        if isPushSubcommand(seg[j]) {
-                            return true
-                        }
-                    }
+            var seenGit = false
+            for tok in seg {
+                if seenGit && isPushSubcommand(tok) {
+                    return true
+                }
+                if isGitExecutable(tok) {
+                    seenGit = true
                 }
             }
             return false
@@ -5037,20 +5038,27 @@ func confirmationSafetyBlockReason(
             var escaped = false
             var quoteBuf = ""
             var payloads: [String] = []
+            var prevNonEscaped: Character? = nil
 
             for ch in input {
                 if escaped {
                     escaped = false
+                    if !(inSingle || inDouble) && (ch == "\n" || ch == "\r") {
+                        // POSIX line continuation (`\<newline>`) joins adjacent characters (e.g. `git pu\<nl>sh`).
+                        continue
+                    }
                     if !(inSingle || inDouble) && ch.isWhitespace {
-                        // Treat line continuation (`\<newline>` or normalized `\ `) outside quotes as a token separator.
+                        // Normalized line continuation (`\ `) outside quotes splits tokens.
                         if !current.isEmpty {
                             tokens.append(current)
                             current = ""
                         }
+                        prevNonEscaped = ch
                         continue
                     }
                     current.append(ch)
                     if inSingle || inDouble { quoteBuf.append(ch) }
+                    prevNonEscaped = ch
                     continue
                 }
                 if respectQuotes && !inSingle && ch == "\\" {
@@ -5063,6 +5071,7 @@ func confirmationSafetyBlockReason(
                         quoteBuf = ""
                     }
                     inSingle.toggle()
+                    prevNonEscaped = ch
                     continue
                 }
                 if respectQuotes && !inSingle && ch == "\"" {
@@ -5071,11 +5080,22 @@ func confirmationSafetyBlockReason(
                         quoteBuf = ""
                     }
                     inDouble.toggle()
+                    prevNonEscaped = ch
                     continue
                 }
                 if inSingle || inDouble {
                     current.append(ch)
                     quoteBuf.append(ch)
+                    prevNonEscaped = ch
+                    continue
+                }
+                if ch == "&" && (prevNonEscaped == ">" || prevNonEscaped == "<") {
+                    // File-descriptor redirection (`2>&1`, `<&0`) stays inside the same command segment.
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current = ""
+                    }
+                    prevNonEscaped = ch
                     continue
                 }
                 if ch == ";" || ch == "|" || ch == "&" || ch == "\n" || ch == "\r" {
@@ -5085,6 +5105,7 @@ func confirmationSafetyBlockReason(
                     }
                     if segmentHasGitPush(tokens) { return (true, false, payloads) }
                     tokens.removeAll(keepingCapacity: true)
+                    prevNonEscaped = ch
                     continue
                 }
                 if ch.isWhitespace || ch == "(" || ch == ")" || ch == "`" || ch == "$" || ch == "<" || ch == ">"
@@ -5093,9 +5114,11 @@ func confirmationSafetyBlockReason(
                         tokens.append(current)
                         current = ""
                     }
+                    prevNonEscaped = ch
                     continue
                 }
                 current.append(ch)
+                prevNonEscaped = ch
             }
             if !current.isEmpty {
                 tokens.append(current)
@@ -5105,6 +5128,10 @@ func confirmationSafetyBlockReason(
 
         let primary = scan(text, respectQuotes: true)
         if primary.matched { return true }
+        // Handle POSIX intra-token line continuation (`git pu\<nl>sh`) after upstream whitespace normalization turns `\<nl>` into `\ `.
+        if text.contains("\\ ") && scan(text.replacingOccurrences(of: "\\ ", with: ""), respectQuotes: true).matched {
+            return true
+        }
         if depth < 2 {
             for payload in primary.quotedPayloads {
                 if containsGitPushCommand(payload, depth: depth + 1) {
