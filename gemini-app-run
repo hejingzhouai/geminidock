@@ -117,6 +117,30 @@ def get_pool_busy_retry_wait_sec() -> float:
     return DEFAULT_POOL_BUSY_RETRY_WAIT_SECS
 
 
+# ax_helper 在 code 11 等窗口/锁屏失败场景返回的诊断字段，派发或建槽失败时须透传至任务状态与错误日志便于排障
+AX_LOCK_DIAG_FIELDS = (
+    "screen_locked",
+    "display_asleep",
+    "password_required",
+    "keybag_lock_state",
+    "grace_remaining_sec",
+    "screen_saver_running",
+    "window_unavailable_reason",
+)
+
+
+def extract_ax_lock_diagnostics(resp: dict | None) -> dict:
+    if not isinstance(resp, dict):
+        return {}
+    return {k: resp[k] for k in AX_LOCK_DIAG_FIELDS if k in resp and resp[k] is not None}
+
+
+def format_ax_lock_diagnostics(diag: dict) -> str:
+    if not diag:
+        return ""
+    return ", ".join(f"{k}={diag[k]}" for k in AX_LOCK_DIAG_FIELDS if k in diag)
+
+
 def is_maybe_sent(resp):
     """发送后未能确认、但任务可能已经发出（ax_helper 返回的错误带 MAYBE_SENT 标记）。
 
@@ -2287,7 +2311,9 @@ def cmd_prepare_pool(args) -> int:
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
                 print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
             else:
-                eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")
+                diag = extract_ax_lock_diagnostics(data)
+                diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
+                eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}{diag_note}")
                 return code if code != 0 else 13
     return 0 if created == count else 13
 
@@ -2854,6 +2880,7 @@ def cmd_run(args) -> int:
     if code != 0 or not resp.get("ok"):
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
         err_msg = resp.get("error") or f"派发任务失败（退出码 {code}）"
+        diag = extract_ax_lock_diagnostics(resp)
         state["status"] = "failed"
         state["app_state"] = "failed"
         state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -2861,8 +2888,11 @@ def cmd_run(args) -> int:
         state["exit_code"] = code if code != 0 else 14
         state["redispatch_count"] = redispatch_count
         state["elapsed_sec"] = round(time.time() - started_ts, 2)
+        if diag:
+            state.update(diag)
         save_state(state_file, state)
-        eprint(f"派发失败（退出码 {state['exit_code']}）：{err_msg}")
+        diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
+        eprint(f"派发失败（退出码 {state['exit_code']}）：{err_msg}{diag_note}")
         return state["exit_code"]
 
     fg_sec = float(resp.get("foreground_sec", 0.0) or 0.0)

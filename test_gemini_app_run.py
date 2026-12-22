@@ -130,12 +130,16 @@ if cmd == "dispatch":
     fail_calls = set(json.loads(fail_calls_raw)) if fail_calls_raw else set()
     if dispatch_cnt in fail_calls:
         fcode = int(os.environ.get("FAKE_DISPATCH_FAIL_CODE", "14"))
-        print(json.dumps({
+        fail_payload = {
             "ok": False,
             "code": fcode,
             "error": f"模拟派发发送失败(call={dispatch_cnt}, code={fcode})" + ("（MAYBE_SENT）" if os.environ.get("FAKE_DISPATCH_FAIL_MAYBE_SENT") == "1" else ""),
             "dispatch_mode": "new_menu" if (not preferred_convs and allow_folder_menu) else "reuse",
-        }, ensure_ascii=False))
+        }
+        extra_fail_raw = os.environ.get("FAKE_DISPATCH_FAIL_EXTRA_JSON", "").strip()
+        if extra_fail_raw:
+            fail_payload.update(json.loads(extra_fail_raw))
+        print(json.dumps(fail_payload, ensure_ascii=False))
         sys.exit(fcode)
 
     busy_once_flag = log_file.with_suffix(".busy_once")
@@ -252,6 +256,12 @@ if cmd == "dispatch":
 
 if cmd == "prepare-pool-slot":
     target = canon(arg_val("--dir"))
+    prep_fail_raw = os.environ.get("FAKE_PREPARE_POOL_FAIL_JSON", "").strip()
+    if prep_fail_raw:
+        payload = json.loads(prep_fail_raw)
+        fcode = int(payload.get("code", 11))
+        print(json.dumps(payload, ensure_ascii=False))
+        sys.exit(fcode)
     cnt_f = log_file.with_suffix(".prep_count")
     cnt = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
     cnt += 1
@@ -1370,6 +1380,8 @@ function run(argv) {
         self.assertIn("func findSendButton(", code_only, "ax_helper.swift 需提供内容区限定版 findSendButton")
         self.assertIn("func isPasswordRequired(", code_only, "ax_helper.swift 需区分真密码锁屏与免密宽限期")
         self.assertIn("func wakeDisplayAndDismissGraceLockIfSafe(", code_only, "ax_helper.swift 需提供免密宽限期安全唤醒")
+        self.assertIn("func readScreenLockSleepSnapshot(", code_only, "ax_helper.swift 需通过原子快照消除锁屏状态双次读取撕裂")
+        self.assertIn("func runSafeWakeLoop", code_only, "ax_helper.swift 需提供带过渡期防抖与真锁屏零延迟中止的唤醒状态机")
 
         # 校验顶层常量旁带 依据: / 实测: / 未验证: 标注
         const_lines = [
@@ -3859,6 +3871,206 @@ function run(argv) {
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertIn("原地运行", p.stdout)
+
+    def test_native_helper_wake_transition_race_and_fail_safe(self):
+        """原生 helper 唤醒状态机：入口严格 fail-safe、解盾过渡期瞬态 nil 防抖不误早退、明确真锁屏零延迟中止、持续 nil 超时 fail-safe 中止且保留权威诊断。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+
+        def run_wake(frames, extra_args=None):
+            cmd = [str(HELPER_BIN), "self-test-wake-transition", "--frames-json", json.dumps(frames)]
+            if extra_args:
+                cmd.extend(extra_args)
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            data = json.loads(p.stdout.strip())
+            return p.returncode, data
+
+        t0 = 1_700_000_000.0
+        grace_ok_lt = t0 + 3600.0
+
+        # 1) 入口真密码锁屏（keybag=1）-> 立即 fail-safe 拦截，零唤醒动作
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": True, "keybag_lock_state": 1, "screen_locked_time": t0 - 1.0, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+        ])
+        self.assertEqual(rc, 11)
+        self.assertEqual(d.get("window_unavailable_reason"), "password_locked")
+        self.assertIs(d.get("password_required"), True)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 0)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
+
+        # 2) 入口瞬态 nil（lock_ui_showing=None / screen_locked_time=None）-> 入口仍严格 fail-safe 零唤醒
+        for bad_entry in (
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": None, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+        ):
+            rc, d = run_wake([bad_entry])
+            self.assertEqual(rc, 11, d)
+            self.assertEqual(d.get("window_unavailable_reason"), "password_locked", d)
+            self.assertIs(d.get("password_required"), True, d)
+            self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 0, d)
+            self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0, d)
+
+        # 3) 免密息屏宽限期唤醒过渡期：CGSSessionScreenLockedTime 先变 nil 持续 2 帧，随后 CGSSessionScreenIsLocked 变 false 且拿到主窗口 -> 不误早退且瞬态帧不调 stop_saver
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.70},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.85},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 1.00},
+        ])
+        self.assertEqual(rc, 0, d)
+        self.assertIs(d.get("ok"), True)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
+
+        # 4) 免密屏保唤醒过渡期：isScreenLockUIShowing 单帧返回 nil 后解盾 -> 成功拿窗
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
+        ])
+        self.assertEqual(rc, 0, d)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 1)
+
+        # 5) 唤醒中途出现明确真密码锁屏（lock_ui_showing=True 或 keybag=1）-> 零防抖当帧立即中止，且不消费后续已解盾帧
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": True, "keybag_lock_state": 1, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_password_locked", d)
+        self.assertIs(d.get("password_required"), True)
+        self.assertEqual(d.get("keybag_lock_state"), 1)
+        self.assertIn("安全唤醒中途检测到真密码锁屏", d.get("error", ""))
+        self.assertEqual(d["step_timings_ms"]["poll_steps"], 0)
+
+        # 6) 唤醒中途持续瞬态 nil 超过防抖上限（>=1.2s）-> 严格 fail-safe 中止，保留失败快照诊断
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 1.40},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_indeterminate", d)
+        self.assertIs(d.get("screen_locked"), True)
+        self.assertIs(d.get("password_required"), True)
+        self.assertIn("fail-safe 中止唤醒", d.get("error", ""))
+
+        # 7) 唤醒超时仍显示器休眠 -> 明确归因 wake_timeout_display_asleep
+        rc, d = run_wake([
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 6.5},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_display_asleep", d)
+        self.assertIs(d.get("display_asleep"), True)
+        self.assertIn("休眠/息屏状态", d.get("error", ""))
+
+        # 8) 唤醒后屏幕已解盾亮起但仍无主窗口 -> 明确归因 wake_timeout_no_window
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 6.5},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_no_window", d)
+        self.assertIs(d.get("screen_locked"), False)
+        self.assertIs(d.get("display_asleep"), False)
+        self.assertIn("WindowServer 尚未暴露 Gemini 主窗口", d.get("error", ""))
+
+        # 9) 唤醒中途宽限期进入 <=5s 临界到期 -> 零防抖立即中止 wake_aborted_password_locked
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": t0 + 10.0, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": t0 + 10.0, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 5.1},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_password_locked", d)
+        self.assertIs(d.get("password_required"), True)
+        self.assertIn("宽限期已到期或为立即锁屏", d.get("error", ""))
+
+        # 10) 免密宽限期唤醒超过 0.6s 仍锁屏触发兜底 stop_saver 一次，且超时仍锁屏归因 wake_timeout_screen_locked
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.7},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 6.5},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_screen_locked", d)
+        self.assertIs(d.get("screen_locked"), True)
+        self.assertIs(d.get("password_required"), False)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 1)
+
+    def test_dispatch_exit11_preserves_ax_lock_diagnostics_in_state_and_log(self):
+        """派发返回 code=11 且携带 ax_helper 锁屏/休眠诊断字段时，gemini-app-run 必须将全部诊断字段保留到 task state JSON 与失败日志中。"""
+        diag_payload = {
+            "error": "Gemini.app 已运行但未能获取主窗口（macOS 免密唤醒过渡期连续无法确认锁屏宽限状态）",
+            "screen_locked": True,
+            "display_asleep": False,
+            "password_required": True,
+            "keybag_lock_state": 0,
+            "grace_remaining_sec": 0,
+            "screen_saver_running": True,
+            "window_unavailable_reason": "wake_aborted_indeterminate",
+        }
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_FAIL_ON_CALLS": "[1]",
+                "FAKE_DISPATCH_FAIL_CODE": "11",
+                "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps(diag_payload, ensure_ascii=False),
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 11, (p.stdout, p.stderr))
+        self.assertIn("screen_locked=True", p.stderr)
+        self.assertIn("keybag_lock_state=0", p.stderr)
+        self.assertIn("window_unavailable_reason=wake_aborted_indeterminate", p.stderr)
+
+        task_files = list((self.state_dir / "tasks").glob("*.json"))
+        self.assertEqual(len(task_files), 1, task_files)
+        st = json.loads(task_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(st.get("status"), "failed")
+        self.assertEqual(st.get("exit_code"), 11)
+        self.assertIs(st.get("screen_locked"), True)
+        self.assertIs(st.get("display_asleep"), False)
+        self.assertIs(st.get("password_required"), True)
+        self.assertEqual(st.get("keybag_lock_state"), 0)
+        self.assertEqual(st.get("grace_remaining_sec"), 0)
+        self.assertIs(st.get("screen_saver_running"), True)
+        self.assertEqual(st.get("window_unavailable_reason"), "wake_aborted_indeterminate")
+
+    def test_prepare_pool_exit11_logs_ax_lock_diagnostics(self):
+        """prepare-pool 遇到 prepare-pool-slot 返回 code=11 及锁屏/休眠诊断字段时，失败日志须保留对应诊断字段。"""
+        prep_fail = {
+            "ok": False,
+            "code": 11,
+            "error": "Gemini.app 已运行但未能获取主窗口（macOS 显示器当前处于休眠/息屏状态）",
+            "screen_locked": False,
+            "display_asleep": True,
+            "password_required": False,
+            "keybag_lock_state": 0,
+            "screen_saver_running": False,
+            "window_unavailable_reason": "wake_timeout_display_asleep",
+        }
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_PREPARE_POOL_FAIL_JSON": json.dumps(prep_fail, ensure_ascii=False)},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 11, (p.stdout, p.stderr))
+        self.assertIn("display_asleep=True", p.stderr)
+        self.assertIn("window_unavailable_reason=wake_timeout_display_asleep", p.stderr)
 
 
 if __name__ == "__main__":

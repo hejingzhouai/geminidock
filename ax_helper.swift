@@ -117,6 +117,7 @@ struct JSONResult: Codable {
     var keybag_lock_state: Int?
     var grace_remaining_sec: Int?
     var screen_saver_running: Bool?
+    var window_unavailable_reason: String?
 }
 
 func emitAndExit(_ res: JSONResult) -> Never {
@@ -481,6 +482,85 @@ func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
     return windows.first { axString($0, "AXIdentifier") == "open-panel" }
 }
 
+let kGracePasswordSafetyMarginSec: Double = 5.0 // 依据: 宽限期安全裕量 5s，涵盖立即锁屏(⌘⌃Q)、“需要密码=立即”及宽限期临界到期
+let kWakeCaffeinateDurationSec: Int = 8 // 依据: 覆盖 6s 唤醒轮询窗口且自动退出，不阻止后续系统自动熄屏
+let kWakePollTimeoutSec: Double = 6.0 // 依据: 兼容双屏/外接显示器从息屏握手恢复并重新暴露 AX 窗口的过渡耗时
+let kWakeFallbackStopSaverDelaySec: Double = 0.6 // 依据: 唤醒 0.6s 后仍处于免密锁盾态则兜底调用 SACScreenSaverStopNow
+let kWakePollIntervalMs: UInt32 = 150 // 依据: 唤醒过渡期每 150ms 采样一次，兼顾响应速度与系统查询开销
+let kWakeTransientIndeterminateMaxSec: Double = 1.2 // 依据: 唤醒解盾过渡期允许瞬态 nil 最多防抖 1.2s，超时仍无法确认宽限状态则严格按 fail-safe 中止
+
+struct ScreenLockSleepSnapshot {
+    let screenLocked: Bool
+    let displayAsleep: Bool
+    let lockUIShowing: Bool?
+    let keybagLockState: Int32?
+    let screenLockedTime: Double?
+    let screenSaverRunning: Bool
+    let timestamp: Double
+
+    /// 返回免密宽限期剩余秒数（仅在锁屏态且存在有效正时间戳时有值）。
+    var graceRemainingSec: Int? {
+        guard screenLocked, let lockedTime = screenLockedTime, lockedTime > 0 else { return nil }
+        return max(0, Int(floor(lockedTime - timestamp)))
+    }
+
+    /// 明确的真密码锁屏信号（不含瞬态 nil 缺失）：命中任一项即确认需要密码解锁，须零延迟拦截或中止唤醒。
+    var definitivePasswordLockDetail: String? {
+        guard screenLocked else { return nil }
+        if lockUIShowing == true {
+            return "锁屏密码界面已显示"
+        }
+        if let state = keybagLockState, !(state == 0 || state == 2 || state == 3) {
+            return "Keybag 处于需密码状态"
+        }
+        if let lockedTime = screenLockedTime {
+            if lockedTime <= 0 {
+                return "宽限时间无效"
+            }
+            if timestamp + kGracePasswordSafetyMarginSec >= lockedTime {
+                return "宽限期已到期或为立即锁屏"
+            }
+        }
+        return nil
+    }
+
+    /// 锁屏态下关键诊断信号缺失（解盾过渡期瞬态 nil 或私有框架查询失败）。
+    var indeterminateDetail: String? {
+        guard screenLocked else { return nil }
+        if lockUIShowing == nil { return "无法读取锁屏界面状态" }
+        if keybagLockState == nil { return "无法读取 Keybag 状态" }
+        if screenLockedTime == nil { return "宽限时间缺失" }
+        return nil
+    }
+
+    /// 严格 fail-safe 判定是否需要密码解锁：明确真锁屏或任何关键信号缺失一律返回 true，宁可不唤醒也不误亮屏。
+    var isPasswordRequiredFailSafe: Bool {
+        guard screenLocked else { return false }
+        return definitivePasswordLockDetail != nil || indeterminateDetail != nil
+    }
+}
+
+enum MainWindowUnavailableReason: String {
+    case passwordLocked = "password_locked"
+    case wakeAbortedPasswordLocked = "wake_aborted_password_locked"
+    case wakeAbortedIndeterminate = "wake_aborted_indeterminate"
+    case wakeTimeoutScreenLocked = "wake_timeout_screen_locked"
+    case wakeTimeoutDisplayAsleep = "wake_timeout_display_asleep"
+    case wakeTimeoutNoWindow = "wake_timeout_no_window"
+    case noMainWindow = "no_main_window"
+}
+
+struct MainWindowFailureContext {
+    let reason: MainWindowUnavailableReason
+    let snapshot: ScreenLockSleepSnapshot
+    let detail: String?
+}
+
+enum WakeLoopOutcome<Window> {
+    case window(Window)
+    case failed(MainWindowFailureContext)
+}
+
 func isScreenLocked() -> Bool {
     guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
     if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
@@ -558,8 +638,7 @@ func getScreenLockedTime() -> Double? {
 
 /// 返回免密宽限期剩余秒数（仅在锁屏态且存在时间戳时有值）。
 func getGraceRemainingSec() -> Int? {
-    guard isScreenLocked(), let lockedTime = getScreenLockedTime() else { return nil }
-    return max(0, Int(floor(lockedTime - Date().timeIntervalSince1970)))
+    return readScreenLockSleepSnapshot().graceRemainingSec
 }
 
 /// 查询屏保是否正在运行（login.framework 符号缺失时返回 false）。
@@ -592,33 +671,47 @@ func isScreenLockUIShowing() -> Bool? {
     return state != 0
 }
 
+/// 原子读取一次锁屏/休眠快照：单次调用 CGSessionCopyCurrentDictionary，避免 CGSSessionScreenIsLocked 与 CGSSessionScreenLockedTime 跨调用撕裂。
+func readScreenLockSleepSnapshot(now: Double = Date().timeIntervalSince1970) -> ScreenLockSleepSnapshot {
+    let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+    let locked: Bool = {
+        guard let dict = dict else { return false }
+        if let b = dict["CGSSessionScreenIsLocked"] as? Bool { return b }
+        if let n = dict["CGSSessionScreenIsLocked"] as? NSNumber { return n.boolValue }
+        return false
+    }()
+    let lockedTime: Double? = {
+        guard let dict = dict, let raw = dict["CGSSessionScreenLockedTime"] else { return nil }
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        return nil
+    }()
+    return ScreenLockSleepSnapshot(
+        screenLocked: locked,
+        displayAsleep: isDisplayAsleep(),
+        lockUIShowing: isScreenLockUIShowing(),
+        keybagLockState: getKeybagLockState(),
+        screenLockedTime: lockedTime,
+        screenSaverRunning: isScreenSaverRunning(),
+        timestamp: now
+    )
+}
+
 /// 严格 fail-safe 判定是否需要密码解锁：未知/缺失/负值/宽限期已到期或余量 <=5s 一律按需要密码处理，宁可不唤醒也不误亮屏。
 func isPasswordRequired() -> Bool {
-    if !isScreenLocked() { return false }
-    guard let lockUIShowing = isScreenLockUIShowing(), !lockUIShowing else {
-        return true
-    }
-    guard let state = getKeybagLockState(), state == 0 || state == 2 || state == 3 else {
-        return true
-    }
-    guard let lockedTime = getScreenLockedTime(), lockedTime > 0 else {
-        return true
-    }
-    // 预留 5s 安全裕量：涵盖立即锁屏(⌘⌃Q)、“需要密码=立即”及宽限期临界到期场景。
-    if Date().timeIntervalSince1970 + 5.0 >= lockedTime {
-        return true
-    }
-    return false
+    return readScreenLockSleepSnapshot().isPasswordRequiredFailSafe
 }
 
 /// 仅在已二次确认非真密码锁屏态后调用 SACScreenSaverStopNow 解除免密屏保护盾。
 func stopScreenSaverIfSafe() {
-    guard !isPasswordRequired(), let fn = LockStateBridge.sacScreenSaverStopNow else { return }
+    let snap = readScreenLockSleepSnapshot()
+    guard !snap.isPasswordRequiredFailSafe, let fn = LockStateBridge.sacScreenSaverStopNow else { return }
     fn()
 }
 
 /// 异步拉起 caffeinate -u -t <seconds>，重定向标准流避免阻塞调用方读取 stdout 管道或拖慢轮询首帧。
-private func spawnCaffeinateWake(seconds: Int = 5) {
+private func spawnCaffeinateWake(seconds: Int = kWakeCaffeinateDurationSec) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
     p.arguments = ["-u", "-t", String(seconds)]
@@ -628,80 +721,291 @@ private func spawnCaffeinateWake(seconds: Int = 5) {
     try? p.run()
 }
 
-/// 统一安全唤醒：真密码锁屏绝不执行 caffeinate 或 SACScreenSaverStopNow；免密宽限期先唤醒显示器并按需停止屏保。
-func wakeDisplayAndDismissGraceLockIfSafe(_ axApp: AXUIElement) -> AXUIElement? {
-    guard !isPasswordRequired() else { return nil }
-    if !isScreenLocked() && !isDisplayAsleep() {
-        return getMainWindow(axApp)
+/// 纯逻辑安全唤醒状态机：
+/// - 入口严格 fail-safe（任何真锁屏或信号缺失均不触发唤醒）；
+/// - 轮询中优先检查已解盾态并直接获取主窗口；
+/// - 轮询中遇明确真密码锁屏信号（lockUIShowing==true / keybag!=0,2,3 / 宽限到期）零延迟中止；
+/// - 仅对唤醒解盾过渡期的瞬态 nil 缺失做有界防抖（防抖期绝不调 stopSaver），超时仍按 fail-safe 中止。
+func runSafeWakeLoop<Window>(
+    timeoutSec: Double = kWakePollTimeoutSec,
+    fallbackStopSaverDelaySec: Double = kWakeFallbackStopSaverDelaySec,
+    indeterminateDebounceSec: Double = kWakeTransientIndeterminateMaxSec,
+    pollIntervalSec: Double = Double(kWakePollIntervalMs) / 1000.0,
+    readSnapshot: () -> ScreenLockSleepSnapshot,
+    getWindow: () -> Window?,
+    spawnWake: () -> Void,
+    stopSaver: () -> Void,
+    sleepStep: (Double) -> Void
+) -> WakeLoopOutcome<Window> {
+    let initialSnap = readSnapshot()
+    if initialSnap.isPasswordRequiredFailSafe {
+        return .failed(MainWindowFailureContext(
+            reason: .passwordLocked,
+            snapshot: initialSnap,
+            detail: initialSnap.definitivePasswordLockDetail ?? initialSnap.indeterminateDetail
+        ))
     }
-    spawnCaffeinateWake(seconds: 5)
+    if !initialSnap.screenLocked && !initialSnap.displayAsleep {
+        if let mw = getWindow() {
+            return .window(mw)
+        }
+        return .failed(MainWindowFailureContext(
+            reason: .noMainWindow,
+            snapshot: initialSnap,
+            detail: nil
+        ))
+    }
+
+    spawnWake()
     var triedStopSaver = false
-    if isScreenLocked() && !isPasswordRequired() && isScreenSaverRunning() {
-        stopScreenSaverIfSafe()
+    if initialSnap.screenLocked && !initialSnap.isPasswordRequiredFailSafe && initialSnap.screenSaverRunning {
+        stopSaver()
         triedStopSaver = true
     }
-    let fallbackStopAt = Date().addingTimeInterval(0.6)
-    let deadline = Date().addingTimeInterval(4.5)
-    while Date() < deadline {
-        if isPasswordRequired() { return nil }
-        if !isScreenLocked(), let mw = getMainWindow(axApp) {
-            return mw
+
+    let startTs = initialSnap.timestamp
+    let fallbackStopAt = startTs + fallbackStopSaverDelaySec
+    let deadline = startTs + timeoutSec
+    var indeterminateSince: Double? = nil
+
+    while true {
+        let snap = readSnapshot()
+        if !snap.screenLocked {
+            indeterminateSince = nil
+            if let mw = getWindow() {
+                return .window(mw)
+            }
+        } else {
+            if let definitiveDetail = snap.definitivePasswordLockDetail {
+                return .failed(MainWindowFailureContext(
+                    reason: .wakeAbortedPasswordLocked,
+                    snapshot: snap,
+                    detail: definitiveDetail
+                ))
+            }
+            if let indetDetail = snap.indeterminateDetail {
+                // 过渡期瞬态 nil（如 loginwindow 先清除 CGSSessionScreenLockedTime 再翻转 CGSSessionScreenIsLocked）做有界防抖，避免单帧误早退。
+                if let since = indeterminateSince {
+                    if snap.timestamp < since {
+                        indeterminateSince = snap.timestamp
+                    } else if snap.timestamp - since >= indeterminateDebounceSec {
+                        return .failed(MainWindowFailureContext(
+                            reason: .wakeAbortedIndeterminate,
+                            snapshot: snap,
+                            detail: indetDetail
+                        ))
+                    }
+                } else {
+                    indeterminateSince = snap.timestamp
+                }
+            } else {
+                indeterminateSince = nil
+                if !triedStopSaver && snap.timestamp >= fallbackStopAt {
+                    stopSaver()
+                    triedStopSaver = true
+                }
+            }
         }
-        if !triedStopSaver && isScreenLocked() && Date() >= fallbackStopAt {
-            stopScreenSaverIfSafe()
-            triedStopSaver = true
+        if snap.timestamp >= deadline {
+            break
         }
-        usleep(150 * 1000)
+        sleepStep(pollIntervalSec)
     }
-    if isPasswordRequired() { return nil }
-    return isScreenLocked() ? nil : getMainWindow(axApp)
+
+    let finalSnap = readSnapshot()
+    if !finalSnap.screenLocked, let mw = getWindow() {
+        return .window(mw)
+    }
+    if let definitiveDetail = finalSnap.definitivePasswordLockDetail {
+        return .failed(MainWindowFailureContext(
+            reason: .wakeAbortedPasswordLocked,
+            snapshot: finalSnap,
+            detail: definitiveDetail
+        ))
+    }
+    if let indetDetail = finalSnap.indeterminateDetail {
+        return .failed(MainWindowFailureContext(
+            reason: .wakeAbortedIndeterminate,
+            snapshot: finalSnap,
+            detail: indetDetail
+        ))
+    }
+    if finalSnap.screenLocked {
+        return .failed(MainWindowFailureContext(
+            reason: .wakeTimeoutScreenLocked,
+            snapshot: finalSnap,
+            detail: nil
+        ))
+    }
+    if finalSnap.displayAsleep {
+        return .failed(MainWindowFailureContext(
+            reason: .wakeTimeoutDisplayAsleep,
+            snapshot: finalSnap,
+            detail: nil
+        ))
+    }
+    return .failed(MainWindowFailureContext(
+        reason: .wakeTimeoutNoWindow,
+        snapshot: finalSnap,
+        detail: nil
+    ))
+}
+
+func wakeDisplayAndDismissGraceLockDetailed(_ axApp: AXUIElement) -> WakeLoopOutcome<AXUIElement> {
+    return runSafeWakeLoop(
+        readSnapshot: { readScreenLockSleepSnapshot() },
+        getWindow: { getMainWindow(axApp) },
+        spawnWake: { spawnCaffeinateWake(seconds: kWakeCaffeinateDurationSec) },
+        stopSaver: { stopScreenSaverIfSafe() },
+        sleepStep: { sec in usleep(useconds_t(max(0.0, sec) * 1_000_000.0)) }
+    )
+}
+
+/// 统一安全唤醒：真密码锁屏绝不执行 caffeinate 或 SACScreenSaverStopNow；免密宽限期先唤醒显示器并按需停止屏保。
+func wakeDisplayAndDismissGraceLockIfSafe(_ axApp: AXUIElement) -> AXUIElement? {
+    if case .window(let mw) = wakeDisplayAndDismissGraceLockDetailed(axApp) {
+        return mw
+    }
+    return nil
+}
+
+func snapshotFailureContext(_ snap: ScreenLockSleepSnapshot = readScreenLockSleepSnapshot()) -> MainWindowFailureContext {
+    if snap.isPasswordRequiredFailSafe {
+        return MainWindowFailureContext(
+            reason: .passwordLocked,
+            snapshot: snap,
+            detail: snap.definitivePasswordLockDetail ?? snap.indeterminateDetail
+        )
+    }
+    if snap.screenLocked {
+        return MainWindowFailureContext(reason: .wakeTimeoutScreenLocked, snapshot: snap, detail: nil)
+    }
+    if snap.displayAsleep {
+        return MainWindowFailureContext(reason: .wakeTimeoutDisplayAsleep, snapshot: snap, detail: nil)
+    }
+    return MainWindowFailureContext(reason: .noMainWindow, snapshot: snap, detail: nil)
+}
+
+func getMainWindowWithSafeWakeDetailed(_ axApp: AXUIElement) -> WakeLoopOutcome<AXUIElement> {
+    if let mw = getMainWindow(axApp) { return .window(mw) }
+    let entrySnap = readScreenLockSleepSnapshot()
+    if entrySnap.isPasswordRequiredFailSafe {
+        return .failed(MainWindowFailureContext(
+            reason: .passwordLocked,
+            snapshot: entrySnap,
+            detail: entrySnap.definitivePasswordLockDetail ?? entrySnap.indeterminateDetail
+        ))
+    }
+    guard entrySnap.screenLocked || entrySnap.displayAsleep else {
+        return .failed(MainWindowFailureContext(reason: .noMainWindow, snapshot: entrySnap, detail: nil))
+    }
+    switch wakeDisplayAndDismissGraceLockDetailed(axApp) {
+    case .window(let mw):
+        return .window(mw)
+    case .failed(let failure):
+        // 真密码锁屏拦截/中止严禁再兜底拿窗；仅对非真密码锁屏的超时/过渡中止复查一次尾帧是否已解盾亮屏。
+        if failure.reason != .passwordLocked && failure.reason != .wakeAbortedPasswordLocked {
+            let afterSnap = readScreenLockSleepSnapshot()
+            if !afterSnap.screenLocked && !afterSnap.displayAsleep, let mw = getMainWindow(axApp) {
+                return .window(mw)
+            }
+        }
+        return .failed(failure)
+    }
 }
 
 /// 便捷封装：优先直接取主窗口；拿不到且处于免密护盾或显示器休眠时走安全唤醒。
 func getMainWindowWithSafeWake(_ axApp: AXUIElement) -> AXUIElement? {
-    if let mw = getMainWindow(axApp) { return mw }
-    guard !isPasswordRequired(), isScreenLocked() || isDisplayAsleep() else { return nil }
-    return wakeDisplayAndDismissGraceLockIfSafe(axApp)
+    if case .window(let mw) = getMainWindowWithSafeWakeDetailed(axApp) {
+        return mw
+    }
+    return nil
 }
 
-func mainWindowUnavailableError(_ fallback: String) -> String {
-    if isPasswordRequired() {
-        let keybagState = getKeybagLockState()
-        let stateText = keybagState.map { String($0) } ?? "nil"
-        let detail: String = {
-            let lockUI = isScreenLockUIShowing()
-            if lockUI == true { return "锁屏密码界面已显示" }
-            if lockUI == nil { return "无法读取锁屏界面状态" }
-            guard let state = keybagState, state == 0 || state == 2 || state == 3 else {
-                return "Keybag 处于需密码状态"
-            }
-            guard let lt = getScreenLockedTime(), lt > 0 else { return "宽限时间缺失" }
-            return Date().timeIntervalSince1970 + 5.0 >= lt ? "宽限期已到期或为立即锁屏" : "Keybag 处于需密码状态"
-        }()
+func mainWindowUnavailableError(_ fallback: String, context: MainWindowFailureContext? = nil) -> String {
+    let ctx = context ?? snapshotFailureContext()
+    let snap = ctx.snapshot
+    let stateText = snap.keybagLockState.map { String($0) } ?? "nil"
+    switch ctx.reason {
+    case .passwordLocked:
+        let detail = ctx.detail ?? snap.definitivePasswordLockDetail ?? snap.indeterminateDetail ?? "Keybag 处于需密码状态"
         return "\(fallback)（macOS 当前处于真密码锁屏状态，keybag_lock_state=\(stateText)，\(detail)，已跳过自动唤醒；请解锁屏幕后重试）"
-    }
-    if isScreenLocked() {
+    case .wakeAbortedPasswordLocked:
+        let detail = ctx.detail ?? snap.definitivePasswordLockDetail ?? "Keybag 处于需密码状态"
+        return "\(fallback)（macOS 安全唤醒中途检测到真密码锁屏，keybag_lock_state=\(stateText)，\(detail)，已立即中止唤醒；请解锁屏幕后重试）"
+    case .wakeAbortedIndeterminate:
+        let detail = ctx.detail ?? snap.indeterminateDetail ?? "无法确认宽限状态"
+        return "\(fallback)（macOS 免密唤醒过渡期连续无法确认锁屏宽限状态，keybag_lock_state=\(stateText)，\(detail)，已按 fail-safe 中止唤醒；请轻触屏幕或解锁后重试）"
+    case .wakeTimeoutScreenLocked:
         return "\(fallback)（macOS 当前处于免密屏保/熄屏护盾态，尝试安全唤醒后仍未恢复；请轻触屏幕或解锁后重试）"
+    case .wakeTimeoutDisplayAsleep:
+        return "\(fallback)（macOS 显示器当前处于休眠/息屏状态，尝试安全唤醒后仍未亮起；请唤醒屏幕或运行 caffeinate -dimsu 后重试）"
+    case .wakeTimeoutNoWindow:
+        return "\(fallback)（macOS 屏幕已从息屏/护盾恢复，但 WindowServer 尚未暴露 Gemini 主窗口；请稍后重试或确认 Gemini 主窗口未被关闭）"
+    case .noMainWindow:
+        if snap.isPasswordRequiredFailSafe {
+            let detail = snap.definitivePasswordLockDetail ?? snap.indeterminateDetail ?? "Keybag 处于需密码状态"
+            return "\(fallback)（macOS 当前处于真密码锁屏状态，keybag_lock_state=\(stateText)，\(detail)，已跳过自动唤醒；请解锁屏幕后重试）"
+        }
+        if snap.screenLocked {
+            return "\(fallback)（macOS 当前处于免密屏保/熄屏护盾态，尝试安全唤醒后仍未恢复；请轻触屏幕或解锁后重试）"
+        }
+        if snap.displayAsleep {
+            return "\(fallback)（macOS 显示器当前处于休眠/息屏状态，请唤醒屏幕或运行 caffeinate -dimsu 后重试）"
+        }
+        return fallback
     }
-    if isDisplayAsleep() {
-        return "\(fallback)（macOS 显示器当前处于休眠/息屏状态，请唤醒屏幕或运行 caffeinate -dimsu 后重试）"
-    }
-    return fallback
 }
 
-func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
+func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -> WakeLoopOutcome<AXUIElement> {
     // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口，严禁做任何恢复/抬升动作。
-    if let mw = getMainWindow(axApp) { return mw }
+    if let mw = getMainWindow(axApp) { return .window(mw) }
 
+    let entrySnap = readScreenLockSleepSnapshot()
     // 真密码锁屏绝不唤醒、不 open googlegemini://newchat，快速失败避免误亮屏或产生空草稿。
-    if isPasswordRequired() { return nil }
+    if entrySnap.isPasswordRequiredFailSafe {
+        return .failed(MainWindowFailureContext(
+            reason: .passwordLocked,
+            snapshot: entrySnap,
+            detail: entrySnap.definitivePasswordLockDetail ?? entrySnap.indeterminateDetail
+        ))
+    }
 
-    // 免密屏保护盾或显示器休眠时先尝试安全唤醒；若唤醒后仍处于锁屏护盾态，直接返回 nil 防止盲目建空草稿。
-    if isScreenLocked() || isDisplayAsleep() {
-        if let mw = wakeDisplayAndDismissGraceLockIfSafe(axApp) {
-            return mw
+    // 免密屏保护盾或显示器休眠时先尝试安全唤醒；若唤醒后仍锁屏、仍休眠或中止，直接返回失败上下文防止盲目建空草稿。
+    var wakeFailure: MainWindowFailureContext? = nil
+    if entrySnap.screenLocked || entrySnap.displayAsleep {
+        switch wakeDisplayAndDismissGraceLockDetailed(axApp) {
+        case .window(let mw):
+            return .window(mw)
+        case .failed(let failure):
+            if failure.reason != .wakeTimeoutNoWindow {
+                if failure.reason != .passwordLocked && failure.reason != .wakeAbortedPasswordLocked {
+                    let afterSnap = readScreenLockSleepSnapshot()
+                    if !afterSnap.screenLocked && !afterSnap.displayAsleep, let mw = getMainWindow(axApp) {
+                        return .window(mw)
+                    }
+                }
+                return .failed(failure)
+            }
+            wakeFailure = failure
         }
-        if isScreenLocked() { return nil }
+    }
+
+    // 建窗前二次守卫：确保不是在锁屏或息屏状态下盲目执行 open googlegemini://newchat。
+    let preCreateSnap = readScreenLockSleepSnapshot()
+    if preCreateSnap.isPasswordRequiredFailSafe {
+        return .failed(MainWindowFailureContext(
+            reason: .passwordLocked,
+            snapshot: preCreateSnap,
+            detail: preCreateSnap.definitivePasswordLockDetail ?? preCreateSnap.indeterminateDetail
+        ))
+    }
+    if preCreateSnap.screenLocked || preCreateSnap.displayAsleep {
+        return .failed(wakeFailure ?? MainWindowFailureContext(
+            reason: preCreateSnap.screenLocked ? .wakeTimeoutScreenLocked : .wakeTimeoutDisplayAsleep,
+            snapshot: preCreateSnap,
+            detail: nil
+        ))
     }
 
     // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
@@ -718,13 +1022,26 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
         _ = runProcess("/usr/bin/open", ["-g", "googlegemini://newchat"])
         created = waitUntil(timeoutSec: 8.0, intervalMs: 150) { getMainWindow(axApp) != nil }
     }
-    guard let mw = getMainWindow(axApp) else { return nil }
+    guard let mw = getMainWindow(axApp) else {
+        let failSnap = readScreenLockSleepSnapshot()
+        if let wf = wakeFailure, !failSnap.screenLocked && !failSnap.displayAsleep {
+            return .failed(wf)
+        }
+        return .failed(snapshotFailureContext(failSnap))
+    }
     if wasHidden {
         _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
     } else {
         _ = AXUIElementSetAttributeValue(mw, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
     }
-    return getMainWindow(axApp) ?? mw
+    return .window(getMainWindow(axApp) ?? mw)
+}
+
+func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
+    if case .window(let mw) = ensureMainWindowDetailed(axApp, app: app) {
+        return mw
+    }
+    return nil
 }
 
 func dismissStaleDialogs(_ axApp: AXUIElement) {
@@ -2375,6 +2692,106 @@ if cmd == "self-test-rename-fixture" {
     ))
 }
 
+if cmd == "self-test-wake-transition" {
+    struct WakeTestFrame: Decodable {
+        let screen_locked: Bool
+        let display_asleep: Bool
+        let lock_ui_showing: Bool?
+        let keybag_lock_state: Int32?
+        let screen_locked_time: Double?
+        let screen_saver_running: Bool
+        let has_window: Bool
+        let timestamp: Double
+    }
+    var framesRaw = ""
+    var timeoutSec = kWakePollTimeoutSec
+    var debounceSec = kWakeTransientIndeterminateMaxSec
+    var fallbackStopSec = kWakeFallbackStopSaverDelaySec
+    var i = 1
+    while i < args.count {
+        if args[i] == "--frames-json", i + 1 < args.count {
+            framesRaw = args[i + 1]; i += 2
+        } else if args[i] == "--timeout-sec", i + 1 < args.count {
+            timeoutSec = Double(args[i + 1]) ?? timeoutSec; i += 2
+        } else if args[i] == "--debounce-sec", i + 1 < args.count {
+            debounceSec = Double(args[i + 1]) ?? debounceSec; i += 2
+        } else if args[i] == "--fallback-stop-sec", i + 1 < args.count {
+            fallbackStopSec = Double(args[i + 1]) ?? fallbackStopSec; i += 2
+        } else {
+            i += 1
+        }
+    }
+    guard let data = framesRaw.data(using: .utf8),
+          let frames = try? JSONDecoder().decode([WakeTestFrame].self, from: data),
+          !frames.isEmpty else {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "self-test-wake-transition 需要非空合法 --frames-json"))
+    }
+    var idx = 0
+    var currentFrame = frames[0]
+    var spawnCount = 0
+    var stopSaverCount = 0
+    var pollSteps = 0
+    let outcome: WakeLoopOutcome<Bool> = runSafeWakeLoop(
+        timeoutSec: timeoutSec,
+        fallbackStopSaverDelaySec: fallbackStopSec,
+        indeterminateDebounceSec: debounceSec,
+        pollIntervalSec: Double(kWakePollIntervalMs) / 1000.0,
+        readSnapshot: {
+            let f = frames[min(idx, frames.count - 1)]
+            currentFrame = f
+            if idx + 1 < frames.count {
+                idx += 1
+            }
+            return ScreenLockSleepSnapshot(
+                screenLocked: f.screen_locked,
+                displayAsleep: f.display_asleep,
+                lockUIShowing: f.lock_ui_showing,
+                keybagLockState: f.keybag_lock_state,
+                screenLockedTime: f.screen_locked_time,
+                screenSaverRunning: f.screen_saver_running,
+                timestamp: f.timestamp
+            )
+        },
+        getWindow: { currentFrame.has_window ? true : nil },
+        spawnWake: { spawnCount += 1 },
+        stopSaver: { stopSaverCount += 1 },
+        sleepStep: { _ in pollSteps += 1 }
+    )
+    let counters: [String: Double] = [
+        "spawn_wake_count": Double(spawnCount),
+        "stop_saver_count": Double(stopSaverCount),
+        "poll_steps": Double(pollSteps),
+    ]
+    switch outcome {
+    case .window:
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "wake_ok",
+            step_timings_ms: counters,
+            screen_locked: currentFrame.screen_locked,
+            display_asleep: currentFrame.display_asleep,
+            password_required: false,
+            keybag_lock_state: currentFrame.keybag_lock_state.map { Int($0) } ?? -1,
+            screen_saver_running: currentFrame.screen_saver_running
+        ))
+    case .failed(let failure):
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口", context: failure),
+            step_timings_ms: counters,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
+    }
+}
+
 func checkAccessibilityTrustedForGemini() -> Bool {
     if #available(macOS 27.3, *) {
         // macOS 27.3 引入按应用授权（系统与 App 保护覆盖 / 辅助功能）；
@@ -2395,12 +2812,13 @@ let trusted = checkAccessibilityTrustedForGemini()
 if cmd == "check" {
     let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
     let running = getGeminiApp() != nil
-    let locked = isScreenLocked()
-    let asleep = isDisplayAsleep()
-    let passwordRequired = isPasswordRequired()
-    let keybagLockState = getKeybagLockState().map { Int($0) } ?? -1
-    let graceRemainingSec = getGraceRemainingSec()
-    let screenSaverRunning = isScreenSaverRunning()
+    let snap = readScreenLockSleepSnapshot()
+    let locked = snap.screenLocked
+    let asleep = snap.displayAsleep
+    let passwordRequired = snap.isPasswordRequiredFailSafe
+    let keybagLockState = snap.keybagLockState.map { Int($0) } ?? -1
+    let graceRemainingSec = snap.graceRemainingSec
+    let screenSaverRunning = snap.screenSaverRunning
     let activeUserAlias = resolveActiveUserAlias()
     let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     let recStatus = recommendedRootsStatus(connected: connected)
@@ -2473,21 +2891,26 @@ if cmd == "composer-ready" {
         ))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard let mw = getMainWindowWithSafeWake(axApp) else {
+    let mw: AXUIElement
+    switch getMainWindowWithSafeWakeDetailed(axApp) {
+    case .window(let win):
+        mw = win
+    case .failed(let failure):
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
-            error: mainWindowUnavailableError("未找到 Gemini 主窗口"),
+            error: mainWindowUnavailableError("未找到 Gemini 主窗口", context: failure),
             gemini_running: true,
             composer_ready: false,
             composer_has_draft: false,
             composer_draft_len: 0,
-            screen_locked: isScreenLocked(),
-            display_asleep: isDisplayAsleep(),
-            password_required: isPasswordRequired(),
-            keybag_lock_state: getKeybagLockState().map { Int($0) } ?? -1,
-            grace_remaining_sec: getGraceRemainingSec(),
-            screen_saver_running: isScreenSaverRunning()
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
         ))
     }
     let contentRoot = findContentContainer(mw) ?? mw
@@ -2601,17 +3024,22 @@ if cmd == "prepare-pool-slot" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "无法启动或连接 /Applications/Gemini.app"))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard let mw = ensureMainWindow(axApp, app: app) else {
+    let mw: AXUIElement
+    switch ensureMainWindowDetailed(axApp, app: app) {
+    case .window(let win):
+        mw = win
+    case .failed(let failure):
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
-            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口"),
-            screen_locked: isScreenLocked(),
-            display_asleep: isDisplayAsleep(),
-            password_required: isPasswordRequired(),
-            keybag_lock_state: getKeybagLockState().map { Int($0) } ?? -1,
-            grace_remaining_sec: getGraceRemainingSec(),
-            screen_saver_running: isScreenSaverRunning()
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口", context: failure),
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
         ))
     }
     dismissStaleDialogs(axApp)
@@ -2801,17 +3229,22 @@ if cmd == "dispatch" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "无法启动或连接 /Applications/Gemini.app"))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard let mw = ensureMainWindow(axApp, app: app) else {
+    let mw: AXUIElement
+    switch ensureMainWindowDetailed(axApp, app: app) {
+    case .window(let win):
+        mw = win
+    case .failed(let failure):
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
-            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口"),
-            screen_locked: isScreenLocked(),
-            display_asleep: isDisplayAsleep(),
-            password_required: isPasswordRequired(),
-            keybag_lock_state: getKeybagLockState().map { Int($0) } ?? -1,
-            grace_remaining_sec: getGraceRemainingSec(),
-            screen_saver_running: isScreenSaverRunning()
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口", context: failure),
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
         ))
     }
 
@@ -3233,11 +3666,28 @@ if cmd == "continue-conv" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法续跑", conv_id: convId, continued: false))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    var continueWakeFailure: MainWindowFailureContext? = nil
     if getMainWindow(axApp) == nil {
-        _ = getMainWindowWithSafeWake(axApp)
+        if case .failed(let f) = getMainWindowWithSafeWakeDetailed(axApp) {
+            continueWakeFailure = f
+        }
     }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法续跑", conv_id: convId, continued: false))
+        let failure = continueWakeFailure ?? snapshotFailureContext()
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法续跑", context: failure),
+            conv_id: convId,
+            continued: false,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
     }
     dismissStaleDialogs(axApp)
 
@@ -3508,11 +3958,28 @@ if cmd == "stop-conv" || cmd == "click-stop" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法停止会话", conv_id: convId, stopped: false))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    var stopWakeFailure: MainWindowFailureContext? = nil
     if getMainWindow(axApp) == nil {
-        _ = getMainWindowWithSafeWake(axApp)
+        if case .failed(let f) = getMainWindowWithSafeWakeDetailed(axApp) {
+            stopWakeFailure = f
+        }
     }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法停止会话", conv_id: convId, stopped: false))
+        let failure = stopWakeFailure ?? snapshotFailureContext()
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法停止会话", context: failure),
+            conv_id: convId,
+            stopped: false,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
     }
     let search = findSidebarConversationWithScroll(axApp, convId: convId)
     func finishStop(_ res: JSONResult) -> Never {
@@ -3651,7 +4118,15 @@ if cmd == "rename-conv" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     // 先尝试安全唤醒再校验最小化，防止免密护盾解除后暴露出的最小化窗口绕过 AXSheet 保护直接触发重命名。
-    let mwPre = getMainWindowWithSafeWake(axApp)
+    var renameWakeFailure: MainWindowFailureContext? = nil
+    let mwPre: AXUIElement?
+    switch getMainWindowWithSafeWakeDetailed(axApp) {
+    case .window(let win):
+        mwPre = win
+    case .failed(let f):
+        mwPre = nil
+        renameWakeFailure = f
+    }
     if let mwPre = mwPre, axBool(mwPre, kAXMinimizedAttribute) == true {
         emitAndExit(JSONResult(
             ok: false,
@@ -3662,7 +4137,21 @@ if cmd == "rename-conv" {
         ))
     }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法重命名会话", conv_id: convId, renamed: false))
+        let failure = renameWakeFailure ?? snapshotFailureContext()
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法重命名会话", context: failure),
+            conv_id: convId,
+            renamed: false,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
     }
     dismissStaleDialogs(axApp)
     let search = findSidebarConversationWithScroll(axApp, convId: convId)
@@ -4010,8 +4499,20 @@ if cmd == "read-model" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法读取模型档位", model_readable: false))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard getMainWindowWithSafeWake(axApp) != nil else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口，无法读取模型档位", model_readable: false))
+    if case .failed(let failure) = getMainWindowWithSafeWakeDetailed(axApp) {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("未能读取 Gemini 主窗口，无法读取模型档位", context: failure),
+            model_readable: false,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
     }
     if let name = readCurrentModelName(axApp) {
         emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: name, model_readable: true))
