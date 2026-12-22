@@ -67,6 +67,8 @@ let kPostSendRetryDelayUs: UInt32 = 2_500_000 // 依据: 重试发送前按拟�
 let kPostWriteSendSettleUs: UInt32 = 350_000 // 依据: AXValue 写入且 send_button 启用后额外等待 350ms 让 SwiftUI 输入框绑定与提交处理器就绪，避免首次 AXPress 被吞; 实测: 0.2-0.35s 稳定; 未验证: 超长提示词极端负载场景
 let kPostSendFocusSettleUs: UInt32 = 200_000 // 依据: 重试前通过纯 AX 对输入框设焦点后等待 200ms 让 SwiftUI 同步响应链; 未验证: 后台高负载场景
 
+let kToolConfirmAppearTimeoutSec: Double = 1.5 // 依据: 跨会话切到目标会话后 SwiftUI 确认卡节点可能延迟挂载到 AX 树，给 1.5s 短窗重试避免首探漏点; 实测: 同会话 <0.1s 命中，跨会话切换后 0.2-1.0s 出现; 未验证: 极高负载下确认卡挂载上限
+
 struct JSONResult: Codable {
     var ok: Bool
     var code: Int
@@ -108,6 +110,10 @@ struct JSONResult: Codable {
     var press_fallback_selected: Bool?
     var stopped: Bool?
     var tool_allowed: String?
+    var confirm_card: String? = nil
+    var confirm_button: String? = nil
+    var confirm_deny_button: String? = nil
+    var confirm_reason: String? = nil
     var renamed: Bool?
     var conv_title: String?
     var model_tier: String?
@@ -143,9 +149,16 @@ var gLastSendPromptResult: SendPromptResult? = nil
 var gNewChatStartedInProcess: Bool = false
 var gLastFreshSelectedConvId: String? = nil
 var gLastFreshPreSendOk: Bool? = nil
+var gLastConfirmOutcome: ConfirmationActionOutcome? = nil
 
 func emitAndExit(_ res: JSONResult) -> Never {
     var out = res
+    if let c = gLastConfirmOutcome {
+        if out.confirm_card == nil { out.confirm_card = c.card }
+        if out.confirm_button == nil { out.confirm_button = c.button }
+        if out.confirm_deny_button == nil { out.confirm_deny_button = c.denyButton }
+        if out.confirm_reason == nil { out.confirm_reason = c.reason }
+    }
     if let s = gLastSendPromptResult {
         if out.send_verified == nil { out.send_verified = s.sendVerified }
         if out.composer_cleared == nil { out.composer_cleared = s.composerCleared }
@@ -465,6 +478,21 @@ func axFindAll(_ el: AXUIElement, maxDepth: Int = kDefaultMaxAXDepth, depth: Int
     if depth >= maxDepth { return }
     for c in axChildren(el) {
         axFindAll(c, maxDepth: maxDepth, depth: depth + 1, pred: pred, out: &out)
+    }
+}
+
+func axFindAllSkippingOutline(
+    _ el: AXUIElement,
+    maxDepth: Int = kDefaultMaxAXDepth,
+    depth: Int = 0,
+    pred: (AXUIElement) -> Bool,
+    out: inout [AXUIElement]
+) {
+    if axString(el, kAXRoleAttribute) == "AXOutline" { return }
+    if pred(el) { out.append(el) }
+    if depth >= maxDepth { return }
+    for c in axChildren(el) {
+        axFindAllSkippingOutline(c, maxDepth: maxDepth, depth: depth + 1, pred: pred, out: &out)
     }
 }
 
@@ -3628,6 +3656,78 @@ if cmd == "self-test-new-task-outcome" {
     ))
 }
 
+if cmd == "self-test-confirm-card" {
+    var cardTitle = ""
+    var staticTexts: [String] = []
+    var buttons: [ConfirmButtonMeta] = []
+    var hasWaitingContext = false
+    var allowAllCards = false
+    var i = 1
+    while i < args.count {
+        if args[i] == "--title", i + 1 < args.count {
+            cardTitle = args[i + 1]
+            i += 2
+        } else if args[i] == "--text", i + 1 < args.count {
+            staticTexts.append(args[i + 1])
+            i += 2
+        } else if args[i] == "--waiting-context" {
+            hasWaitingContext = true
+            i += 1
+        } else if args[i] == "--manual-override" {
+            allowAllCards = true
+            i += 1
+        } else if args[i] == "--button", i + 1 < args.count {
+            // Format: id|title|desc|enabled(1/0)
+            let parts = args[i + 1].components(separatedBy: "|")
+            let bId = parts.count > 0 ? parts[0] : ""
+            let bTitle = parts.count > 1 ? parts[1] : ""
+            let bDesc = parts.count > 2 ? parts[2] : ""
+            let bEnabled = parts.count > 3 ? (parts[3] != "0" && parts[3].lowercased() != "false") : true
+            buttons.append(ConfirmButtonMeta(id: bId, title: bTitle, desc: bDesc, enabled: bEnabled))
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    switch evaluateConfirmationCard(
+        cardTitle: cardTitle,
+        staticTexts: staticTexts,
+        buttons: buttons,
+        hasWaitingContext: hasWaitingContext,
+        allowAllCards: allowAllCards
+    ) {
+    case .matched(let m):
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: m.allowButtonLabel,
+            tool_allowed: m.cardTitle,
+            confirm_card: m.cardTitle,
+            confirm_button: m.allowButtonLabel,
+            confirm_deny_button: m.denyButtonLabel,
+            confirm_reason: m.reason,
+        ))
+    case .blocked(let reason, let title, let denyLabel):
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "blocked",
+            tool_allowed: nil,
+            confirm_card: title.isEmpty ? nil : title,
+            confirm_button: nil,
+            confirm_deny_button: denyLabel.isEmpty ? nil : denyLabel,
+            confirm_reason: reason
+        ))
+    case .noMatch:
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "not_matched",
+            tool_allowed: nil
+        ))
+    }
+}
+
 func checkAccessibilityTrustedForGemini() -> Bool {
     if #available(macOS 27.3, *) {
         // macOS 27.3 引入按应用授权（系统与 App 保护覆盖 / 辅助功能）；
@@ -4302,18 +4402,25 @@ func toolConfirmationName(_ text: String) -> String? {
     return nil
 }
 
-func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
+func isConfirmationButtonLabel(_ text: String, prefixes: [String], caseInsensitive: Bool = false) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for prefix in ["允许", "Allow"] {
-        if trimmed == prefix { return true }
-        if trimmed.hasPrefix(prefix) {
-            let rest = trimmed.dropFirst(prefix.count)
+    let options: String.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
+    for prefix in prefixes {
+        if trimmed.compare(prefix, options: options) == .orderedSame {
+            return true
+        }
+        if let range = trimmed.range(of: prefix, options: options.union(.anchored)) {
+            let rest = trimmed[range.upperBound...]
             if rest.hasPrefix("，") || rest.hasPrefix(",") {
                 return true
             }
         }
     }
     return false
+}
+
+func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
+    return isConfirmationButtonLabel(text, prefixes: ["允许", "Allow"], caseInsensitive: false)
 }
 
 func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
@@ -4323,9 +4430,1330 @@ func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool 
     return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
 }
 
-func allowToolConfirmation(_ window: AXUIElement) -> String? {
-    // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按。
+// 依据: 2026-12-20 现场 AX dump 实测「运行命令」卡片拒绝按钮为 id=tab_stop_拒绝 desc=拒绝;
+// 未验证: 英文 UI 等价按钮 id=tab_stop_Deny / desc=Deny 尚未在英文界面实测。
+func isDenyConfirmationButton(id: String, title: String, desc: String) -> Bool {
+    if id == "tab_stop_拒绝" || id.caseInsensitiveCompare("tab_stop_Deny") == .orderedSame {
+        return true
+    }
+    return isConfirmationButtonLabel(title, prefixes: ["拒绝", "Deny"], caseInsensitive: true)
+        || isConfirmationButtonLabel(desc, prefixes: ["拒绝", "Deny"], caseInsensitive: true)
+}
+
+// Button priority for run-command confirmation cards:
+// 3 = persistent allow (e.g. 在此对话中允许 / 始终允许; 未验证: 仅按常见文案预留)
+// 2 = regular allow (实测: tab_stop_允许 / 允许; 未验证: tab_stop_Allow / Allow)
+// 1 = allow once (未验证: 允许一次 / Allow once)
+// 0 = not an allow button
+func allowConfirmationButtonPriority(id: String, title: String, desc: String) -> Int {
+    let persistentIds = [
+        "tab_stop_在此对话中允许",
+        "tab_stop_始终允许",
+        "tab_stop_总是允许",
+        "tab_stop_Always allow",
+        "tab_stop_Allow in this conversation",
+    ]
+    let onceIds = [
+        "tab_stop_允许一次",
+        "tab_stop_仅允许一次",
+        "tab_stop_Allow once",
+    ]
+    // Check explicit button IDs before fallback labels so specific once/persistent IDs
+    // are not misclassified by a generic "允许"/"Allow" description.
+    if persistentIds.contains(where: { id.caseInsensitiveCompare($0) == .orderedSame }) {
+        return 3
+    }
+    if onceIds.contains(where: { id.caseInsensitiveCompare($0) == .orderedSame }) {
+        return 1
+    }
+    if id == "tab_stop_允许" || id == "tab_stop_Allow" {
+        return 2
+    }
+    let persistentLabels = [
+        "在此对话中允许",
+        "始终允许",
+        "总是允许",
+        "一直允许",
+        "Allow in this conversation",
+        "Allow for this conversation",
+        "Allow in this chat",
+        "Always allow",
+        "Allow always",
+    ]
+    if isConfirmationButtonLabel(title, prefixes: persistentLabels, caseInsensitive: true)
+        || isConfirmationButtonLabel(desc, prefixes: persistentLabels, caseInsensitive: true) {
+        return 3
+    }
+    let onceLabels = [
+        "允许一次",
+        "仅允许一次",
+        "本次允许",
+        "Allow once",
+    ]
+    if isConfirmationButtonLabel(title, prefixes: onceLabels, caseInsensitive: true)
+        || isConfirmationButtonLabel(desc, prefixes: onceLabels, caseInsensitive: true) {
+        return 1
+    }
+    if isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc) {
+        return 2
+    }
+    return 0
+}
+
+func selectPreferredAllowButtonIndex(_ buttons: [(id: String, title: String, desc: String)]) -> Int? {
+    var bestPriority = 0
+    var bestIndices: [Int] = []
+    for (idx, b) in buttons.enumerated() {
+        let p = allowConfirmationButtonPriority(id: b.id, title: b.title, desc: b.desc)
+        if p <= 0 { continue }
+        if p > bestPriority {
+            bestPriority = p
+            bestIndices = [idx]
+        } else if p == bestPriority {
+            bestIndices.append(idx)
+        }
+    }
+    // Require a unique winner within the highest matched priority tier to avoid guessing.
+    guard bestPriority > 0, bestIndices.count == 1 else { return nil }
+    return bestIndices[0]
+}
+
+// 依据: 2026-12-20 现场 AX dump 实测「需要网络访问权限的命令」确认卡标题为 AXHeading/AXGroup desc=运行命令;
+// 未验证: 英文 UI 等价标题 "Run command" 尚未在英文界面实测。
+func runCommandConfirmationTitle(_ text: String) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed == "运行命令" { return "运行命令" }
+    if trimmed.caseInsensitiveCompare("Run command") == .orderedSame { return "Run command" }
+    return nil
+}
+
+// 依据: 2026-12-20 现场 AX dump 实测「运行命令」确认卡命令区存在 AXStaticText val=命令;
+// 未验证: 英文 UI 等价标签 "Command" 尚未在英文界面实测。
+func isRunCommandSectionLabel(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed == "命令" || trimmed.caseInsensitiveCompare("Command") == .orderedSame
+}
+
+struct RunCommandCardEvaluation {
+    let matchedTitle: String
+    let selectedButtonIndex: Int
+}
+
+func evaluateRunCommandCard(
+    cardTitle: String,
+    staticTexts: [String],
+    buttons: [(id: String, title: String, desc: String, enabled: Bool)]
+) -> RunCommandCardEvaluation? {
+    guard let title = runCommandConfirmationTitle(cardTitle) else { return nil }
+    guard staticTexts.contains(where: { isRunCommandSectionLabel($0) }) else { return nil }
+    let enabledButtons = buttons.enumerated().filter { $0.element.enabled }
+    // Partition Deny vs Allow strictly: a button matching Deny must never be treated as Allow,
+    // and conflicting attributes (matching both Deny and Allow) fail closed.
+    var denyCount = 0
+    var allowIndexed: [(offset: Int, meta: (id: String, title: String, desc: String))] = []
+    for entry in enabledButtons {
+        let b = entry.element
+        let isDeny = isDenyConfirmationButton(id: b.id, title: b.title, desc: b.desc)
+        let allowPri = allowConfirmationButtonPriority(id: b.id, title: b.title, desc: b.desc)
+        if isDeny && allowPri > 0 {
+            return nil
+        }
+        if isDeny {
+            denyCount += 1
+        } else if allowPri > 0 {
+            allowIndexed.append((offset: entry.offset, meta: (id: b.id, title: b.title, desc: b.desc)))
+        }
+    }
+    guard denyCount == 1 else { return nil }
+    guard let localIdx = selectPreferredAllowButtonIndex(allowIndexed.map { $0.meta }) else { return nil }
+    return RunCommandCardEvaluation(
+        matchedTitle: title,
+        selectedButtonIndex: allowIndexed[localIdx].offset
+    )
+}
+
+func allowRunCommandConfirmation(_ window: AXUIElement) -> String? {
+    // 依据: 与 conv-status 会话正文 AX 扫描同深度；实测「运行命令」卡片位于 depth 10-11。
     let promptDepth = 18
+    // 依据: 实测卡片内按钮与命令标签均在 depth 1，向下预留 depth 3 覆盖嵌套布局且不漏检同卡并列按钮。
+    let cardChildScanDepth = 3
+    let titleOf: (AXUIElement) -> String? = { el in
+        for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+            if let matched = runCommandConfirmationTitle(axString(el, attr)) {
+                return matched
+            }
+        }
+        return nil
+    }
+    // Collect both AXHeading and AXGroup anchors in one pass so a stray heading never masks a valid group card,
+    // while validMatches deduplicates by button element so a group and its child heading count as one card.
+    var anchors: [AXUIElement] = []
+    axFindAll(window, maxDepth: promptDepth, pred: { el in
+        let role = axString(el, kAXRoleAttribute)
+        return (role == "AXHeading" || role == "AXGroup") && titleOf(el) != nil
+    }, out: &anchors)
+    guard !anchors.isEmpty else { return nil }
+
+    var validMatches: [(title: String, button: AXUIElement)] = []
+    for anchor in anchors {
+        guard let matchedTitle = titleOf(anchor) else { continue }
+        let anchorRole = axString(anchor, kAXRoleAttribute)
+        // Only inspect the card container itself (anchor for AXGroup, direct parent for AXHeading);
+        // never walk up to higher ancestor groups that could join unrelated sibling sub-groups.
+        guard let card = (anchorRole == "AXGroup") ? anchor : axParent(anchor),
+              !CFEqual(card, window) else { continue }
+        let role = axString(card, kAXRoleAttribute)
+        let subrole = axString(card, kAXSubroleAttribute)
+        if (role != "AXGroup" && role != "AXSheet") || subrole == "AXHostingView" { continue }
+        var textEls: [AXUIElement] = []
+        axFindAll(card, maxDepth: cardChildScanDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXStaticText"
+        }, out: &textEls)
+        var staticTexts: [String] = []
+        for t in textEls {
+            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                let s = axString(t, attr)
+                if !s.isEmpty { staticTexts.append(s) }
+            }
+        }
+        var btnEls: [AXUIElement] = []
+        axFindAll(card, maxDepth: cardChildScanDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXButton"
+        }, out: &btnEls)
+        let btnMeta = btnEls.map { el in
+            (
+                id: axString(el, kAXIdentifierAttribute),
+                title: axString(el, kAXTitleAttribute),
+                desc: axString(el, kAXDescriptionAttribute),
+                enabled: axBool(el, kAXEnabledAttribute) == true
+            )
+        }
+        if let eval = evaluateRunCommandCard(cardTitle: matchedTitle, staticTexts: staticTexts, buttons: btnMeta) {
+            let targetBtn = btnEls[eval.selectedButtonIndex]
+            if !validMatches.contains(where: { CFEqual($0.button, targetBtn) }) {
+                validMatches.append((title: eval.matchedTitle, button: targetBtn))
+            }
+        }
+    }
+    guard validMatches.count == 1, let match = validMatches.first else { return nil }
+    return axPress(match.button) == .success ? match.title : nil
+}
+
+struct ConfirmButtonMeta {
+    let id: String
+    let title: String
+    let desc: String
+    let enabled: Bool
+
+    var auditLabel: String {
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedId.isEmpty { return trimmedId }
+        let trimmedDesc = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDesc.isEmpty { return trimmedDesc }
+        return title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+struct ConfirmationCardMatch {
+    let cardTitle: String
+    let selectedButtonIndex: Int
+    let allowButtonLabel: String
+    let denyButtonLabel: String
+    let reason: String
+    var allowAllOverride: Bool = false
+}
+
+enum ConfirmationCardEvaluation {
+    case matched(ConfirmationCardMatch)
+    case blocked(reason: String, cardTitle: String, denyButtonLabel: String)
+    case noMatch
+}
+
+struct ConfirmationActionOutcome {
+    let toolAllowed: String?
+    let card: String?
+    let button: String?
+    let denyButton: String?
+    let reason: String?
+    var detail: String? = nil
+    var allowAllOverride: Bool = false
+}
+
+// Normalize a string for security blacklist matching: NFKC compatibility folding (handles full-width
+// Latin/punctuation) plus stripping zero-width/bidi/format characters so hidden separators cannot
+// bypass credential directory or out-of-bounds command checks.
+func normalizeSecurityText(_ raw: String) -> String {
+    let zeroWidthAndBidi: Set<UInt32> = [
+        0x00AD, // soft hyphen
+        0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
+        0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+        0x2060, // word joiner
+        0x2066, 0x2067, 0x2068, 0x2069,
+        0xFEFF, // BOM
+    ]
+    let folded = raw.precomposedStringWithCompatibilityMapping
+    var scalars = String.UnicodeScalarView()
+    scalars.reserveCapacity(folded.unicodeScalars.count)
+    for sc in folded.unicodeScalars {
+        if zeroWidthAndBidi.contains(sc.value) { continue }
+        scalars.append(sc)
+    }
+    return String(scalars)
+}
+
+// Strip Unicode directional isolates/formatting characters (e.g. U+2068/U+2069 around dynamic folder names)
+// and normalize quotes/whitespace for reliable cross-locale matching.
+func normalizeConfirmText(_ raw: String) -> String {
+    let bidiScalars: Set<UInt32> = [
+        0x200E, 0x200F,
+        0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+        0x2066, 0x2067, 0x2068, 0x2069,
+        // Also strip zero-width / soft-hyphen scalars before whitespace splitting so U+200B inside
+        // sensitive keywords (e.g. "pass\u{200B}word") is never split into separate tokens.
+        0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD,
+    ]
+    let strippedScalars = raw.unicodeScalars.filter { !bidiScalars.contains($0.value) }
+    let stripped = String(String.UnicodeScalarView(strippedScalars))
+        .replacingOccurrences(of: "\u{2019}", with: "'")
+        .replacingOccurrences(of: "\u{2018}", with: "'")
+        .replacingOccurrences(of: "\u{201C}", with: "\"")
+        .replacingOccurrences(of: "\u{201D}", with: "\"")
+        .replacingOccurrences(of: "`", with: "'")
+    return stripped
+        .components(separatedBy: .whitespacesAndNewlines)
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+}
+
+func isButtonShortcutToken(_ rawTok: String) -> Bool {
+    let shortcutSymbols: Set<Character> = [
+        "\u{2318}", // ⌘
+        "\u{2325}", // ⌥
+        "\u{2303}", // ⌃
+        "\u{21E7}", // ⇧
+        "\u{21A9}", // ↩
+        "\u{23CE}", // ⏎
+        "\u{21B5}", // ↵
+        "\u{2324}", // ⌤
+        "\u{238B}", // ⎋
+        "\u{232B}", // ⌫
+        "\u{2326}", // ⌦
+    ]
+    let shortcutWords: Set<String> = [
+        "esc", "escape", "return", "enter", "cmd+enter", "cmd+return",
+    ]
+    var inner = rawTok.lowercased()
+    if (inner.hasPrefix("(") && inner.hasSuffix(")"))
+        || (inner.hasPrefix("\u{FF08}") && inner.hasSuffix("\u{FF09}")) {
+        if inner.count >= 3 {
+            inner = String(inner.dropFirst().dropLast())
+        }
+    }
+    if inner.isEmpty { return false }
+    if inner.allSatisfy({ shortcutSymbols.contains($0) }) { return true }
+    if shortcutWords.contains(inner) { return true }
+    let parts = inner.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+    if parts.count >= 2 && parts.allSatisfy({ !$0.isEmpty }) {
+        let prefixes = parts.dropLast()
+        let lastPart = parts.last!
+        let validMods = prefixes.allSatisfy { p in
+            p.allSatisfy({ shortcutSymbols.contains($0) })
+                || p == "cmd" || p == "ctrl" || p == "alt" || p == "opt" || p == "shift"
+        }
+        let validKey = lastPart.allSatisfy({ shortcutSymbols.contains($0) }) || shortcutWords.contains(lastPart)
+        if validMods && validKey { return true }
+    }
+    var rest = inner[...]
+    var strippedAny = false
+    while let first = rest.first, shortcutSymbols.contains(first) {
+        rest = rest.dropFirst()
+        strippedAny = true
+    }
+    if strippedAny && !rest.isEmpty && shortcutWords.contains(String(rest)) {
+        return true
+    }
+    return false
+}
+
+func stripButtonShortcutSuffix(_ raw: String) -> String {
+    var text = normalizeConfirmText(raw)
+    if text.isEmpty { return "" }
+    // Strip VoiceOver comma-separated keyboard shortcut hints (e.g. "允许，键盘快捷键为 Command Return").
+    for sep in ["，", ","] {
+        if let idx = text.range(of: sep)?.lowerBound {
+            let suffix = text[text.index(after: idx)...].lowercased()
+            if suffix.contains("shortcut") || suffix.contains("快捷键") || suffix.contains("command") || suffix.contains("return") || suffix.contains("esc") {
+                text = String(text[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+    }
+    var tokens = text.split(separator: " ").map(String.init)
+    while tokens.count >= 2, let last = tokens.last, isButtonShortcutToken(last) {
+        tokens.removeLast()
+    }
+    return tokens.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func isExcludedConfirmationButtonId(_ id: String) -> Bool {
+    let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return false }
+    if trimmed.hasPrefix("sidebar.") { return true }
+    let excluded: Set<String> = [
+        "tab_stop_model_selector",
+        "send_button",
+        "stop_button",
+        "mic_button",
+        "more_button",
+        "omnichatOverviewButton",
+        "sidePanelToggle",
+        "sidebar_header_search",
+        "sidebar_toggle",
+        "newNotebookButton",
+    ]
+    return excluded.contains(trimmed)
+}
+
+func isNegativeConfirmationButton(id: String, title: String, desc: String) -> Bool {
+    if isExcludedConfirmationButtonId(id) { return false }
+    let idNorm = normalizeConfirmText(id).lowercased()
+    let negativeIds: Set<String> = [
+        "tab_stop_拒绝",
+        "tab_stop_deny",
+        "tab_stop_cancel",
+        "tab_stop_取消",
+        "tab_stop_不允许",
+        "tab_stop_don't allow",
+        "tab_stop_do not allow",
+        "tab_stop_reject",
+        "tab_stop_decline",
+        "tab_stop_以后再说",
+        "tab_stop_not now",
+        "tab_stop_skip",
+        "tab_stop_跳过",
+        "cancelbutton",
+    ]
+    if negativeIds.contains(idNorm) { return true }
+    let negativeLabels: Set<String> = [
+        "拒绝", "取消", "不允许", "以后再说", "暂不", "跳过", "暂不允许", "拒绝访问",
+        "deny", "cancel", "reject", "don't allow", "do not allow", "decline", "not now", "skip", "dismiss",
+    ]
+    for raw in [title, desc] {
+        let stripped = stripButtonShortcutSuffix(raw).lowercased()
+        if !stripped.isEmpty && negativeLabels.contains(stripped) {
+            return true
+        }
+    }
+    return false
+}
+
+// Generic confirmation positive button priority:
+// 3 = persistent allow (在此对话中允许 / 始终允许 / Allow in this conversation / Always allow)
+// 2 = regular allow / confirm / continue / proceed (允许 / 确认 / 继续 / Allow / Confirm / Continue / Proceed)
+// 1 = allow once (允许一次 / Allow once)
+// 0 = not a positive confirmation button
+func genericAllowButtonPriority(id: String, title: String, desc: String) -> Int {
+    if isExcludedConfirmationButtonId(id) { return 0 }
+    let idNorm = normalizeConfirmText(id).lowercased()
+    let persistentIds: Set<String> = [
+        "tab_stop_在此对话中允许",
+        "tab_stop_始终允许",
+        "tab_stop_总是允许",
+        "tab_stop_一直允许",
+        "tab_stop_always allow",
+        "tab_stop_allow always",
+        "tab_stop_allow in this conversation",
+        "tab_stop_allow for this conversation",
+        "tab_stop_allow in this chat",
+        "tab_stop_allow for this chat",
+    ]
+    let onceIds: Set<String> = [
+        "tab_stop_允许一次",
+        "tab_stop_仅允许一次",
+        "tab_stop_本次允许",
+        "tab_stop_仅这一次",
+        "tab_stop_allow once",
+    ]
+    let regularIds: Set<String> = [
+        "tab_stop_允许",
+        "tab_stop_allow",
+        "tab_stop_确认",
+        "tab_stop_confirm",
+        "tab_stop_继续",
+        "tab_stop_continue",
+        "tab_stop_proceed",
+        "tab_stop_继续执行",
+        "tab_stop_放行",
+    ]
+    if persistentIds.contains(idNorm) { return 3 }
+    if onceIds.contains(idNorm) { return 1 }
+    if regularIds.contains(idNorm) { return 2 }
+
+    let persistentLabels: Set<String> = [
+        "在此对话中允许", "始终允许", "总是允许", "一直允许",
+        "allow in this conversation", "allow for this conversation",
+        "allow in this chat", "allow for this chat",
+        "always allow", "allow always",
+    ]
+    let onceLabels: Set<String> = [
+        "允许一次", "仅允许一次", "本次允许", "仅这一次", "allow once",
+    ]
+    let regularLabels: Set<String> = [
+        "允许", "确认", "继续", "继续执行", "放行",
+        "allow", "confirm", "continue", "proceed",
+    ]
+    let strippedLabels = [title, desc].map { stripButtonShortcutSuffix($0).lowercased() }.filter { !$0.isEmpty }
+    if strippedLabels.contains(where: { persistentLabels.contains($0) }) { return 3 }
+    if strippedLabels.contains(where: { onceLabels.contains($0) }) { return 1 }
+    if strippedLabels.contains(where: { regularLabels.contains($0) }) { return 2 }
+    return 0
+}
+
+func selectPreferredGenericAllowButtonIndex(_ buttons: [ConfirmButtonMeta]) -> Int? {
+    var bestPriority = 0
+    var bestIndices: [Int] = []
+    for (idx, b) in buttons.enumerated() {
+        let p = genericAllowButtonPriority(id: b.id, title: b.title, desc: b.desc)
+        if p <= 0 { continue }
+        if p > bestPriority {
+            bestPriority = p
+            bestIndices = [idx]
+        } else if p == bestPriority {
+            bestIndices.append(idx)
+        }
+    }
+    guard bestPriority > 0, bestIndices.count == 1 else { return nil }
+    return bestIndices[0]
+}
+
+func stripFolderAccessDynamicNames(_ text: String) -> String {
+    let patterns = [
+        #"^allow access to\s+.+\?$"#,
+        #"^allow gemini to see and control\s+.+\s+to complete your task\?(?:\s*learn more)?$"#,
+        #"^要授予对.+的访问权限吗[?？]$"#,
+        #"^要允许\s*gemini\s*为完成任务而查看和控制.+吗[?？](?:\s*了解详情)?$"#,
+    ]
+    let trimmed = normalizeConfirmText(text)
+    for pat in patterns {
+        if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+           regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil {
+            return ""
+        }
+    }
+    return trimmed
+}
+
+func containsWordBoundedToken(_ text: String, token: String) -> Bool {
+    let escaped = NSRegularExpression.escapedPattern(for: token)
+    let pat = #"(?<![a-z0-9_])"# + escaped + #"(?![a-z0-9_])"#
+    guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return false }
+    return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+}
+
+func looksLikeSafetyWarningProse(_ text: String) -> Bool {
+    let lower = normalizeSecurityText(normalizeConfirmText(text)).lowercased()
+    if lower.isEmpty { return false }
+    let prosePrefixes = [
+        "sign in", "log in", "login", "warning", "caution", "this will", "are you sure",
+        "open system settings", "grant ", "allow ", "your account", "certificate", "untrusted",
+        "invalid certificate", "untrusted certificate", "certificate error",
+        "certificate expired", "certificate has expired", "certificate warning",
+        "certificate verification failed",
+        "payment", "billing", "subscription", "subscribe", "purchase", "upgrade plan",
+        "permanently delete", "delete ", "password", "two-factor", "2fa", "mfa",
+        "请登录", "警告", "注意", "此操作将", "确定要", "打开系统设置", "证书", "不受信任",
+        "证书不受信任", "证书无效", "证书错误", "证书已过期", "证书校验失败",
+        "付款", "支付", "账单", "订阅", "购买", "升级方案", "永久删除", "密码",
+    ]
+    return prosePrefixes.contains(where: { lower.hasPrefix($0) })
+}
+
+// Safety exclusion blacklist: dialogs matching auth/login, OS privacy/TCC, billing/purchase,
+// destructive delete/reset, or security warning / error retry MUST NEVER be auto-clicked.
+func confirmationSafetyBlockReason(
+    cardTitle: String,
+    staticTexts: [String],
+    buttons: [ConfirmButtonMeta],
+    isRunCommandCard: Bool = false,
+    isFolderAccessCard: Bool = false
+) -> String? {
+    let buttonLabels = buttons.flatMap { [$0.title, $0.desc] }
+        .map { stripButtonShortcutSuffix($0).lowercased() }
+        .filter { !$0.isEmpty }
+    let rawCombined = ([normalizeConfirmText(cardTitle)] + staticTexts.map { normalizeConfirmText($0) } + buttonLabels)
+        .map { normalizeSecurityText($0).lowercased() }
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
+
+    // Fail-closed credential directory / file blacklist checked on UNSTRIPPED, NFKC-normalized
+    // card text so folder-access name stripping, full-width chars, or zero-width chars cannot hide secrets.
+    let credentialDirKeywords = [
+        ".ssh", ".config/gh", "gh-cli", ".kube", ".aws",
+        ".gnupg", ".netrc",
+    ]
+    if credentialDirKeywords.contains(where: { rawCombined.contains($0) }) {
+        return "blocked:auth"
+    }
+
+    // Fail-closed out-of-bounds command check on UNSTRIPPED, NFKC-normalized text across all card
+    // types (including legacy single-button cards and Run command cards lacking a Command label).
+    // Normalize whitespace for regex matching so flags like `git -C /repo push` are still blocked.
+    // Linear-time shell-aware detector for `git ... push` (respects single/double/embedded quotes,
+    // subshells/parens/backticks, full `/path/to/git`, nested `sh -c '...'` scripts, and fail-closed
+    // handling of unclosed apostrophes such as "Gemini's ..."), with zero regex backtracking.
+    func containsGitPushCommand(_ text: String, depth: Int = 0) -> Bool {
+        func isGitExecutable(_ tok: String) -> Bool {
+            let lower = tok.lowercased()
+            return lower == "git" || lower.hasSuffix("/git")
+        }
+        func isPushSubcommand(_ tok: String) -> Bool {
+            let lower = tok.lowercased()
+            if lower == "push" { return true }
+            if lower.hasPrefix("push") {
+                let rest = lower.dropFirst(4)
+                if let first = rest.first, !(first.isLetter || first.isNumber || first == "_" || first == "-") {
+                    return true
+                }
+            }
+            return false
+        }
+        func segmentHasGitPush(_ seg: [String]) -> Bool {
+            for idx in 0..<seg.count {
+                if isGitExecutable(seg[idx]) {
+                    for j in (idx + 1)..<seg.count {
+                        if isPushSubcommand(seg[j]) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        func scan(_ input: String, respectQuotes: Bool) -> (matched: Bool, unclosedQuote: Bool, quotedPayloads: [String]) {
+            var tokens: [String] = []
+            var current = ""
+            var inSingle = false
+            var inDouble = false
+            var escaped = false
+            var quoteBuf = ""
+            var payloads: [String] = []
+
+            for ch in input {
+                if escaped {
+                    escaped = false
+                    if !(inSingle || inDouble) && ch.isWhitespace {
+                        // Treat line continuation (`\<newline>` or normalized `\ `) outside quotes as a token separator.
+                        if !current.isEmpty {
+                            tokens.append(current)
+                            current = ""
+                        }
+                        continue
+                    }
+                    current.append(ch)
+                    if inSingle || inDouble { quoteBuf.append(ch) }
+                    continue
+                }
+                if respectQuotes && !inSingle && ch == "\\" {
+                    escaped = true
+                    continue
+                }
+                if respectQuotes && !inDouble && ch == "'" {
+                    if inSingle {
+                        if quoteBuf.contains(where: { $0.isWhitespace }) { payloads.append(quoteBuf) }
+                        quoteBuf = ""
+                    }
+                    inSingle.toggle()
+                    continue
+                }
+                if respectQuotes && !inSingle && ch == "\"" {
+                    if inDouble {
+                        if quoteBuf.contains(where: { $0.isWhitespace }) { payloads.append(quoteBuf) }
+                        quoteBuf = ""
+                    }
+                    inDouble.toggle()
+                    continue
+                }
+                if inSingle || inDouble {
+                    current.append(ch)
+                    quoteBuf.append(ch)
+                    continue
+                }
+                if ch == ";" || ch == "|" || ch == "&" || ch == "\n" || ch == "\r" {
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current = ""
+                    }
+                    if segmentHasGitPush(tokens) { return (true, false, payloads) }
+                    tokens.removeAll(keepingCapacity: true)
+                    continue
+                }
+                if ch.isWhitespace || ch == "(" || ch == ")" || ch == "`" || ch == "$" || ch == "<" || ch == ">"
+                    || (!respectQuotes && (ch == "'" || ch == "\"")) {
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current = ""
+                    }
+                    continue
+                }
+                current.append(ch)
+            }
+            if !current.isEmpty {
+                tokens.append(current)
+            }
+            return (segmentHasGitPush(tokens), inSingle || inDouble, payloads)
+        }
+
+        let primary = scan(text, respectQuotes: true)
+        if primary.matched { return true }
+        if depth < 2 {
+            for payload in primary.quotedPayloads {
+                if containsGitPushCommand(payload, depth: depth + 1) {
+                    return true
+                }
+            }
+        }
+        // Fail-closed: if prose/comments contain an unmatched apostrophe (e.g. "Gemini's" or "don't"),
+        // re-scan treating quotes as whitespace so a trailing `git push` can never be masked.
+        if primary.unclosedQuote && scan(text, respectQuotes: false).matched {
+            return true
+        }
+        return false
+    }
+
+    if containsGitPushCommand(rawCombined)
+        || staticTexts.contains(where: { containsGitPushCommand(normalizeSecurityText($0)) }) {
+        return "blocked:unsafe_or_error"
+    }
+
+    let effectiveTitle = isFolderAccessCard ? stripFolderAccessDynamicNames(cardTitle) : normalizeConfirmText(cardTitle)
+    let titleLower = normalizeSecurityText(effectiveTitle).lowercased()
+    var bodyTexts: [String] = []
+    if isRunCommandCard {
+        // For run-command cards, skip only the single command snippet immediately following
+        // the "命令"/"Command" section label (and never skip prose safety warnings).
+        var skipNextCommandSnippet = false
+        for t in staticTexts {
+            if isRunCommandSectionLabel(t) {
+                skipNextCommandSnippet = true
+                continue
+            }
+            if skipNextCommandSnippet {
+                skipNextCommandSnippet = false
+                if !looksLikeSafetyWarningProse(t) {
+                    continue
+                }
+            }
+            bodyTexts.append(normalizeSecurityText(normalizeConfirmText(t)).lowercased())
+        }
+    } else if isFolderAccessCard {
+        bodyTexts = staticTexts.map { normalizeSecurityText(stripFolderAccessDynamicNames($0)).lowercased() }.filter { !$0.isEmpty }
+    } else {
+        bodyTexts = staticTexts.map { normalizeSecurityText(normalizeConfirmText($0)).lowercased() }
+    }
+    let normalizedButtonLabels = buttonLabels.map { normalizeSecurityText($0).lowercased() }
+    let combined = ([titleLower] + bodyTexts + normalizedButtonLabels).filter { !$0.isEmpty }.joined(separator: "\n")
+
+    let authKeywords = [
+        "sign in", "log in", "login", "sign out", "log out", "password", "passkey",
+        "oauth", "two-factor", "2fa", "mfa", "verification code", "one-time code", "google sign-in",
+        "登录", "账号登录", "退出登录", "密码", "通行密钥", "两步验证", "双重认证", "验证码",
+    ]
+    if authKeywords.contains(where: { combined.contains($0) }) {
+        return "blocked:auth"
+    }
+
+    let systemPrivacyKeywords = [
+        "system settings", "privacy & security", "full disk access", "screen recording",
+        "background items", "accessibility (required)", "camera", "microphone", "media devices",
+        "bluetooth", "keychain",
+        "系统设置", "隐私与安全性", "完全磁盘访问", "屏幕录制", "后台项目", "辅助功能",
+        "相机", "麦克风", "媒体设备", "通讯录", "联系人",
+        "相册", "照片", "日历", "提醒事项", "定位", "蓝牙", "钥匙串",
+    ]
+    let systemPrivacyWordTokens = ["tcc", "accessibility", "contacts", "photos", "calendar", "reminders", "location"]
+    if systemPrivacyKeywords.contains(where: { combined.contains($0) })
+        || systemPrivacyWordTokens.contains(where: { containsWordBoundedToken(combined, token: $0) }) {
+        return "blocked:system_privacy"
+    }
+
+    let billingKeywords = [
+        "payment", "billing", "subscribe", "subscription", "purchase", "buy something",
+        "buying products", "transfer funds", "transferring funds", "credit card", "checkout",
+        "upgrade plan", "付款", "支付", "账单", "订阅", "购买", "转账", "信用卡", "结账", "升级方案",
+    ]
+    if billingKeywords.contains(where: { combined.contains($0) }) {
+        return "blocked:billing"
+    }
+
+    let destructivePhrases = [
+        "permanently delete", "delete this", "delete chat", "delete skill", "delete space",
+        "delete account", "remove permission", "clear browsing data", "move to trash",
+        "cannot be undone", "can't be undone", "erase", "uninstall",
+        "永久删除", "要删除", "确定要删除", "删除此", "移除权限", "要移除",
+        "清除浏览数据", "移至废纸篓", "无法撤销", "不可撤销", "抹掉", "卸载",
+    ]
+    let destructiveButtonLabels: Set<String> = [
+        "delete", "erase", "uninstall", "clear", "reset", "remove",
+        "删除", "抹掉", "卸载", "清除", "重置", "移除",
+    ]
+    let destructiveTitleWords = ["delete", "reset", "remove", "删除", "重置", "移除"]
+    if destructivePhrases.contains(where: { combined.contains($0) })
+        || buttonLabels.contains(where: { destructiveButtonLabels.contains($0) })
+        || destructiveTitleWords.contains(where: { titleLower.contains($0) }) {
+        return "blocked:destructive"
+    }
+
+    let unsafeOrErrorKeywords = [
+        "proceed anyway", "(unsafe)", "untrusted", "try again", "retry",
+        "invalid certificate", "untrusted certificate", "certificate error",
+        "certificate expired", "certificate has expired", "certificate is expired",
+        "certificate is invalid", "certificate is untrusted", "certificate is not trusted",
+        "certificate warning", "certificate verification failed",
+        "couldn't connect", "couldn't load",
+        "不安全", "不受信任", "重试", "无法关联", "无法连接",
+        "证书不受信任", "证书无效", "证书错误", "证书已过期", "证书校验失败",
+    ]
+    if unsafeOrErrorKeywords.contains(where: { combined.contains($0) }) {
+        return "blocked:unsafe_or_error"
+    }
+
+    return nil
+}
+
+func classifyConfirmationCard(cardTitle: String, staticTexts: [String]) -> String? {
+    let titleNorm = normalizeConfirmText(cardTitle)
+    let titleLower = titleNorm.lowercased()
+    let allLower = ([titleNorm] + staticTexts.map { normalizeConfirmText($0) })
+        .joined(separator: "\n")
+        .lowercased()
+
+    if runCommandConfirmationTitle(titleNorm) != nil
+        && (staticTexts.contains(where: { isRunCommandSectionLabel($0) })
+            || allLower.contains("network access")
+            || allLower.contains("网络访问权限")) {
+        return "run_command"
+    }
+    if allLower.contains("remote computer") || allLower.contains("远程计算机") || allLower.contains("/working_dir/") {
+        return "remote_sandbox"
+    }
+    if titleLower.contains("search your folders")
+        || titleLower.contains("search folders")
+        || titleLower.contains("搜索文件夹")
+        || allLower.contains("search file and folder names")
+        || allLower.contains("搜索文件和文件夹名称") {
+        return "folder_search"
+    }
+    let hasWorkspaceFolderBody = allLower.contains("see and control")
+        || allLower.contains("查看和控制")
+        || allLower.contains("macos_workspace_folders")
+    let titleHasOsPrivacyResource = [
+        "camera", "microphone", "photos", "calendar", "reminders", "location", "bluetooth",
+        "keychain", "full disk access", "screen recording", "background items", "system settings",
+        "通讯录", "联系人", "相机", "麦克风", "照片", "日历", "提醒事项", "定位", "蓝牙", "钥匙串",
+        "系统设置", "完全磁盘访问", "屏幕录制", "辅助功能",
+    ].contains(where: { titleLower.contains($0) })
+        || ["tcc", "accessibility", "contacts"].contains(where: { containsWordBoundedToken(titleLower, token: $0) })
+    if hasWorkspaceFolderBody
+        || ((titleLower.hasPrefix("allow access to ") || titleLower.contains("要授予对")) && !titleHasOsPrivacyResource) {
+        return "folder_access"
+    }
+    if allLower.contains("mcp")
+        || titleLower.hasPrefix("start local mcp server")
+        || titleLower.hasPrefix("要启动本地 mcp 服务器")
+        || titleLower.hasPrefix("let gemini connect to ")
+        || titleLower.hasPrefix("允许 gemini 连接到") {
+        return "mcp_consent"
+    }
+    if toolConfirmationName(titleNorm) != nil {
+        return "tool_confirmation"
+    }
+    if titleLower.hasPrefix("allow gemini to use ")
+        || titleLower.hasPrefix("let gemini use ")
+        || titleLower.hasPrefix("let gemini work with ")
+        || titleLower.hasPrefix("要允许 gemini 使用")
+        || allLower.contains("computer control")
+        || allLower.contains("电脑控制") {
+        return "tool_auth"
+    }
+    if allLower.contains("let gemini take this action to complete your task")
+        || allLower.contains("要让 gemini 执行此操作来完成任务")
+        || allLower.contains("review actions and info you may consider sensitive")
+        || allLower.contains("查看你可能认为敏感的操作和信息") {
+        return "guardian_action"
+    }
+    return nil
+}
+
+func evaluateConfirmationCard(
+    cardTitle: String,
+    staticTexts: [String],
+    buttons: [ConfirmButtonMeta],
+    hasWaitingContext: Bool = false,
+    allowAllCards: Bool = false
+) -> ConfirmationCardEvaluation {
+    let titleNorm = normalizeConfirmText(cardTitle)
+    let nonEmptyTexts = staticTexts.map { normalizeConfirmText($0) }.filter { !$0.isEmpty }
+    let displayTitle = !titleNorm.isEmpty ? titleNorm : (nonEmptyTexts.first ?? "")
+    let totalTextLen = titleNorm.count + nonEmptyTexts.reduce(0) { $0 + $1.count }
+    // Reject empty containers or huge chat transcript containers.
+    guard !displayTitle.isEmpty, totalTextLen <= 2000 else { return .noMatch }
+
+    let enabledButtons = buttons.enumerated().filter { $0.element.enabled && !isExcludedConfirmationButtonId($0.element.id) }
+    var negativeEntries: [(offset: Int, meta: ConfirmButtonMeta)] = []
+    var positiveEntries: [(offset: Int, meta: ConfirmButtonMeta)] = []
+
+    for entry in enabledButtons {
+        let b = entry.element
+        let isNeg = isNegativeConfirmationButton(id: b.id, title: b.title, desc: b.desc)
+        let posPri = genericAllowButtonPriority(id: b.id, title: b.title, desc: b.desc)
+        if isNeg && posPri > 0 {
+            return .noMatch
+        }
+        if isNeg {
+            negativeEntries.append((offset: entry.offset, meta: b))
+        } else if posPri > 0 {
+            positiveEntries.append((offset: entry.offset, meta: b))
+        }
+    }
+
+    // Require exactly one enabled negative button paired with a unique highest-priority positive button.
+    guard negativeEntries.count == 1 else { return .noMatch }
+    let denyMeta = negativeEntries[0].meta
+    let denyLabel = denyMeta.auditLabel
+
+    let semanticCategory = classifyConfirmationCard(cardTitle: titleNorm, staticTexts: nonEmptyTexts)
+    let isRunCmd = (semanticCategory == "run_command")
+    let isFolderAccess = (semanticCategory == "folder_access")
+
+    let blockReason = confirmationSafetyBlockReason(
+        cardTitle: titleNorm,
+        staticTexts: nonEmptyTexts,
+        buttons: buttons,
+        isRunCommandCard: isRunCmd,
+        isFolderAccessCard: isFolderAccess
+    )
+    if let blockReason = blockReason, !allowAllCards {
+        return .blocked(reason: blockReason, cardTitle: displayTitle, denyButtonLabel: denyLabel)
+    }
+
+    guard let localPosIdx = selectPreferredGenericAllowButtonIndex(positiveEntries.map { $0.meta }) else {
+        if let blockReason = blockReason {
+            return .blocked(reason: blockReason, cardTitle: displayTitle, denyButtonLabel: denyLabel)
+        }
+        return .noMatch
+    }
+    let chosenEntry = positiveEntries[localPosIdx]
+
+    let pairHasTabStop = normalizeConfirmText(denyMeta.id).lowercased().hasPrefix("tab_stop_")
+        || normalizeConfirmText(chosenEntry.meta.id).lowercased().hasPrefix("tab_stop_")
+    let allLower = ([titleNorm] + nonEmptyTexts).joined(separator: "\n").lowercased()
+    let hasPermissionCue = allLower.contains("allow") || allLower.contains("permission")
+        || allLower.contains("access") || allLower.contains("confirm")
+        || allLower.contains("允许") || allLower.contains("权限")
+        || allLower.contains("授权") || allLower.contains("确认")
+        || titleNorm.hasSuffix("?") || titleNorm.hasSuffix("？")
+
+    let structuralReason: String
+    if let cat = semanticCategory {
+        structuralReason = cat
+    } else if pairHasTabStop || (hasWaitingContext && hasPermissionCue) {
+        // Generic paired confirmation fallback requires either the matched button pair itself
+        // to carry a Gemini tab_stop_* identifier, or an active waiting-for-input context plus
+        // a permission/confirmation cue in the card text.
+        structuralReason = "generic_paired_card"
+    } else {
+        return .noMatch
+    }
+
+    let reason = blockReason ?? structuralReason
+    let overridden = (blockReason != nil && allowAllCards)
+    return .matched(ConfirmationCardMatch(
+        cardTitle: displayTitle,
+        selectedButtonIndex: chosenEntry.offset,
+        allowButtonLabel: chosenEntry.meta.auditLabel,
+        denyButtonLabel: denyLabel,
+        reason: reason,
+        allowAllOverride: overridden
+    ))
+}
+
+func isNeedsInputButtonElement(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+    for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
+        let text = normalizeConfirmText(axString(el, attr))
+        if text.isEmpty { continue }
+        let lower = text.lowercased()
+        if lower == "needs input"
+            || lower.hasPrefix("needs input:")
+            || text == "需要输入内容"
+            || text == "需要回应"
+            || text.hasPrefix("需要回应：") {
+            return true
+        }
+    }
+    return false
+}
+
+func isWaitingForInputStaticText(_ el: AXUIElement) -> Bool {
+    guard axString(el, kAXRoleAttribute) == "AXStaticText" else { return false }
+    for attr in [kAXValueAttribute, kAXDescriptionAttribute, kAXTitleAttribute] {
+        let text = normalizeConfirmText(axString(el, attr))
+        if text.isEmpty { continue }
+        let lower = text.lowercased()
+        if lower == "waiting for input" || text == "正在等待输入" || text == "等待输入" {
+            return true
+        }
+    }
+    return false
+}
+
+func hasEnabledNegativeButton(_ root: AXUIElement, maxDepth: Int) -> Bool {
+    var found = false
+    func walk(_ el: AXUIElement, depth: Int) {
+        if found || depth > maxDepth { return }
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXOutline" { return }
+        if role == "AXButton" && axBool(el, kAXEnabledAttribute) == true
+            && isNegativeConfirmationButton(
+                id: axString(el, kAXIdentifierAttribute),
+                title: axString(el, kAXTitleAttribute),
+                desc: axString(el, kAXDescriptionAttribute)
+            ) {
+            found = true
+            return
+        }
+        for c in axChildren(el) {
+            walk(c, depth: depth + 1)
+            if found { return }
+        }
+    }
+    walk(root, depth: 0)
+    return found
+}
+
+func hasInlineWaitingForInput(_ root: AXUIElement, maxDepth: Int = 18) -> Bool {
+    var found = false
+    func walk(_ el: AXUIElement, depth: Int) {
+        if found || depth > maxDepth { return }
+        let role = axString(el, kAXRoleAttribute)
+        if role == "AXOutline" { return }
+        if isNeedsInputButtonElement(el) {
+            found = true
+            return
+        }
+        if isWaitingForInputStaticText(el) {
+            // Require an enabled negative confirmation button inside the same local card/hosting
+            // container (1-2 levels up, stopping at scroll/window boundaries) so quoted prose
+            // "Waiting for input" cannot pair with an unrelated Cancel button elsewhere in the window.
+            var cur = axParent(el)
+            for _ in 0..<2 {
+                guard let container = cur else { break }
+                let cRole = axString(container, kAXRoleAttribute)
+                if cRole == "AXWindow" || cRole == "AXScrollArea" || cRole == "AXOutline" || cRole == "AXSplitGroup" {
+                    break
+                }
+                if hasEnabledNegativeButton(container, maxDepth: 4) {
+                    found = true
+                    return
+                }
+                cur = axParent(container)
+            }
+        }
+        for c in axChildren(el) {
+            walk(c, depth: depth + 1)
+            if found { return }
+        }
+    }
+    walk(root, depth: 0)
+    return found
+}
+
+func cardHasLocalWaitingContext(_ card: AXUIElement) -> Bool {
+    func hasIndicator(_ root: AXUIElement, maxDepth: Int) -> Bool {
+        var found = false
+        func walk(_ el: AXUIElement, depth: Int) {
+            if found || depth > maxDepth { return }
+            let role = axString(el, kAXRoleAttribute)
+            if role == "AXOutline" { return }
+            if isNeedsInputButtonElement(el) || isWaitingForInputStaticText(el) {
+                found = true
+                return
+            }
+            for c in axChildren(el) {
+                walk(c, depth: depth + 1)
+                if found { return }
+            }
+        }
+        walk(root, depth: 0)
+        return found
+    }
+    if hasIndicator(card, maxDepth: 4) { return true }
+    // Check immediate parent container (e.g. AXHostingView holding sibling Needs input / Waiting for input).
+    if let parent = axParent(card) {
+        let pRole = axString(parent, kAXRoleAttribute)
+        if pRole != "AXWindow" && pRole != "AXScrollArea" && pRole != "AXOutline" && pRole != "AXSplitGroup" {
+            for sibling in axChildren(parent) {
+                if CFEqual(sibling, card) { continue }
+                if isNeedsInputButtonElement(sibling) || isWaitingForInputStaticText(sibling) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+func confirmationScanRoots(_ window: AXUIElement) -> [AXUIElement] {
+    var scanRoots: [AXUIElement] = []
+    if let contentRoot = findContentContainer(window) {
+        scanRoots.append(contentRoot)
+    } else {
+        scanRoots.append(window)
+    }
+    for child in axChildren(window) {
+        if axString(child, kAXRoleAttribute) == "AXSheet" {
+            if !scanRoots.contains(where: { CFEqual($0, child) }) {
+                scanRoots.append(child)
+            }
+        }
+    }
+    return scanRoots
+}
+
+func allowGenericConfirmationCard(
+    _ window: AXUIElement,
+    dryRun: Bool = false,
+    convId: String = "",
+    blockedFingerprints: Set<String> = [],
+    allowAllCards: Bool = false
+) -> ConfirmationActionOutcome? {
+    // 依据: 与 conv-status 正文扫描同深度，覆盖正文与窗口级 AXSheet，同时跳过侧边栏 AXOutline。
+    let scanDepth = 18
+    let cardParentLimit = 3
+    let cardChildScanDepth = 4
+
+    let scanRoots = confirmationScanRoots(window)
+
+    var negButtons: [AXUIElement] = []
+    for root in scanRoots {
+        axFindAllSkippingOutline(root, maxDepth: scanDepth, pred: { el in
+            guard axString(el, kAXRoleAttribute) == "AXButton",
+                  axBool(el, kAXEnabledAttribute) == true else { return false }
+            return isNegativeConfirmationButton(
+                id: axString(el, kAXIdentifierAttribute),
+                title: axString(el, kAXTitleAttribute),
+                desc: axString(el, kAXDescriptionAttribute)
+            )
+        }, out: &negButtons)
+    }
+    guard !negButtons.isEmpty else { return nil }
+
+    // Walk up from each negative button to the tightest card container (AXGroup/AXSheet)
+    // that holds BOTH an enabled positive confirmation button AND card text (heading or static text),
+    // continuing past a button-only bar group while the container still has exactly 1 negative button.
+    var candidateCards: [AXUIElement] = []
+    for negBtn in negButtons {
+        var cur = axParent(negBtn)
+        var bestContainer: AXUIElement? = nil
+        for _ in 0..<cardParentLimit {
+            guard let container = cur, !CFEqual(container, window) else { break }
+            let role = axString(container, kAXRoleAttribute)
+            let subrole = axString(container, kAXSubroleAttribute)
+            if role == "AXWindow" || role == "AXScrollArea" || role == "AXOutline" || role == "AXSplitGroup" || subrole == "AXHostingView" {
+                break
+            }
+            if role == "AXGroup" || role == "AXSheet" {
+                var btns: [AXUIElement] = []
+                axFindAllSkippingOutline(container, maxDepth: cardChildScanDepth, pred: { el in
+                    axString(el, kAXRoleAttribute) == "AXButton" && axBool(el, kAXEnabledAttribute) == true
+                }, out: &btns)
+                let negCount = btns.filter { el in
+                    isNegativeConfirmationButton(
+                        id: axString(el, kAXIdentifierAttribute),
+                        title: axString(el, kAXTitleAttribute),
+                        desc: axString(el, kAXDescriptionAttribute)
+                    )
+                }.count
+                if negCount > 1 { break }
+                let hasPos = btns.contains { el in
+                    genericAllowButtonPriority(
+                        id: axString(el, kAXIdentifierAttribute),
+                        title: axString(el, kAXTitleAttribute),
+                        desc: axString(el, kAXDescriptionAttribute)
+                    ) > 0
+                }
+                if hasPos {
+                    var textNodes: [AXUIElement] = []
+                    axFindAllSkippingOutline(container, maxDepth: cardChildScanDepth, pred: { el in
+                        let r = axString(el, kAXRoleAttribute)
+                        return r == "AXHeading" || r == "AXStaticText"
+                    }, out: &textNodes)
+                    let hasCardText = !textNodes.isEmpty
+                        || !normalizeConfirmText(axString(container, kAXDescriptionAttribute)).isEmpty
+                        || !normalizeConfirmText(axString(container, kAXTitleAttribute)).isEmpty
+                    if hasCardText {
+                        // Continue walking up to cardParentLimit (within structural boundaries and
+                        // single-negative-button scope) so an inner action bar with a small hint
+                        // AXStaticText never truncates outer sibling headings or safety warnings.
+                        bestContainer = container
+                    }
+                }
+            }
+            cur = axParent(container)
+        }
+        if let chosen = bestContainer, !candidateCards.contains(where: { CFEqual($0, chosen) }) {
+            candidateCards.append(chosen)
+        }
+    }
+    guard !candidateCards.isEmpty else { return nil }
+
+    var validMatches: [(match: ConfirmationCardMatch, button: AXUIElement, detail: String)] = []
+    var blockedOutcome: ConfirmationActionOutcome? = nil
+
+    for card in candidateCards {
+        var headingEls: [AXUIElement] = []
+        axFindAllSkippingOutline(card, maxDepth: cardChildScanDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXHeading"
+        }, out: &headingEls)
+        var cardTitle = ""
+        var extraTexts: [String] = []
+        var seenTexts: Set<String> = []
+        func appendUnique(_ raw: String, asTitleIfEmpty: Bool = false) {
+            let s = normalizeConfirmText(raw)
+            guard !s.isEmpty else { return }
+            if asTitleIfEmpty && cardTitle.isEmpty {
+                cardTitle = s
+                seenTexts.insert(s)
+            } else if !seenTexts.contains(s) {
+                seenTexts.insert(s)
+                extraTexts.append(s)
+            }
+        }
+        for h in headingEls {
+            for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
+                appendUnique(axString(h, attr), asTitleIfEmpty: true)
+            }
+        }
+        for attr in [kAXDescriptionAttribute, kAXTitleAttribute] {
+            appendUnique(axString(card, attr), asTitleIfEmpty: true)
+        }
+
+        var textEls: [AXUIElement] = []
+        axFindAllSkippingOutline(card, maxDepth: cardChildScanDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXStaticText"
+        }, out: &textEls)
+        for t in textEls {
+            let primaryVal = normalizeConfirmText(axString(t, kAXValueAttribute))
+            if isRunCommandSectionLabel(primaryVal) {
+                appendUnique(primaryVal, asTitleIfEmpty: false)
+                continue
+            }
+            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                appendUnique(axString(t, attr), asTitleIfEmpty: false)
+            }
+        }
+
+        var btnEls: [AXUIElement] = []
+        axFindAllSkippingOutline(card, maxDepth: cardChildScanDepth, pred: { el in
+            axString(el, kAXRoleAttribute) == "AXButton"
+        }, out: &btnEls)
+        let btnMeta = btnEls.map { el in
+            ConfirmButtonMeta(
+                id: axString(el, kAXIdentifierAttribute),
+                title: axString(el, kAXTitleAttribute),
+                desc: axString(el, kAXDescriptionAttribute),
+                enabled: axBool(el, kAXEnabledAttribute) == true
+            )
+        }
+
+        let localWaitingCtx = cardHasLocalWaitingContext(card)
+        switch evaluateConfirmationCard(
+            cardTitle: cardTitle,
+            staticTexts: extraTexts,
+            buttons: btnMeta,
+            hasWaitingContext: localWaitingCtx,
+            allowAllCards: allowAllCards
+        ) {
+        case .matched(let m):
+            let targetBtn = btnEls[m.selectedButtonIndex]
+            let detailSummary = extraTexts.joined(separator: " | ")
+            if !validMatches.contains(where: { CFEqual($0.button, targetBtn) }) {
+                validMatches.append((match: m, button: targetBtn, detail: detailSummary))
+            }
+        case .blocked(let reason, let title, let denyLabel):
+            if blockedOutcome == nil {
+                blockedOutcome = ConfirmationActionOutcome(
+                    toolAllowed: nil,
+                    card: title.isEmpty ? nil : title,
+                    button: nil,
+                    denyButton: denyLabel.isEmpty ? nil : denyLabel,
+                    reason: reason
+                )
+            }
+        case .noMatch:
+            break
+        }
+    }
+
+    if validMatches.count == 1, let chosen = validMatches.first {
+        if dryRun {
+            return ConfirmationActionOutcome(
+                toolAllowed: chosen.match.cardTitle,
+                card: chosen.match.cardTitle,
+                button: chosen.match.allowButtonLabel,
+                denyButton: chosen.match.denyButtonLabel,
+                reason: chosen.match.reason,
+                detail: chosen.detail,
+                allowAllOverride: chosen.match.allowAllOverride
+            )
+        }
+        if !dryRun && !convId.isEmpty {
+            guard let cur = findSidebarConversationById(window, convId: convId) else { return nil }
+            let st = isElementOrRowSelected(cur.element)
+            guard st.btnSelected || st.btnValueSelected || st.parentRowSelected else { return nil }
+        }
+        if axPress(chosen.button) == .success {
+            return ConfirmationActionOutcome(
+                toolAllowed: chosen.match.cardTitle,
+                card: chosen.match.cardTitle,
+                button: chosen.match.allowButtonLabel,
+                denyButton: chosen.match.denyButtonLabel,
+                reason: chosen.match.reason,
+                detail: chosen.detail,
+                allowAllOverride: chosen.match.allowAllOverride
+            )
+        }
+        return nil
+    }
+    return blockedOutcome
+}
+
+func allowToolConfirmationDetailed(
+    _ window: AXUIElement,
+    dryRun: Bool = false,
+    convId: String = "",
+    blockedFingerprints: Set<String> = [],
+    allowAllCards: Bool = false
+) -> ConfirmationActionOutcome {
+    // Strategy 1: Unified structural confirmation card recognizer (paired negative + positive buttons,
+    // semantic classification + generic fallback, with safety exclusion blacklist).
+    if let genericOutcome = allowGenericConfirmationCard(
+        window,
+        dryRun: dryRun,
+        convId: convId,
+        blockedFingerprints: blockedFingerprints,
+        allowAllCards: allowAllCards
+    ) {
+        if genericOutcome.toolAllowed != nil || (genericOutcome.reason?.hasPrefix("blocked:") == true) {
+            return genericOutcome
+        }
+    }
+
+    // Strategy 2: Legacy exact tool-name confirmation card ("要运行“X”吗？" / "Do you want to run \"X\"?")
+    // kept as fallback ONLY for single-button tool cards that have no negative button,
+    // still enforcing full card-text safety blacklist and button conflict checks.
+    let promptDepth = 18
+    let scanRoot = findContentContainer(window) ?? window
     let isPrompt: (AXUIElement) -> Bool = { el in
         let role = axString(el, kAXRoleAttribute)
         if role != "AXStaticText" && role != "AXHeading" { return false }
@@ -4334,35 +5762,110 @@ func allowToolConfirmation(_ window: AXUIElement) -> String? {
         }
     }
     var titles: [AXUIElement] = []
-    axFindAll(window, maxDepth: promptDepth, pred: isPrompt, out: &titles)
-    guard titles.count == 1, let title = titles.first,
-          let name = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
-              toolConfirmationName(axString(title, $0))
-          }).first else { return nil }
-    var container = axParent(title)
-    // 依据: 标题、内容与操作区通常同卡或隔一层布局组；再向外可能碰到无关确认。
-    let cardParentLimit = 3
-    for _ in 0..<cardParentLimit {
-        guard let card = container, !CFEqual(card, window) else { return nil }
-        let role = axString(card, kAXRoleAttribute)
-        if role != "AXGroup" && role != "AXSheet" { return nil }
-        var buttons: [AXUIElement] = []
-        axFindAll(card, maxDepth: cardParentLimit, pred: { el in
-            guard axString(el, kAXRoleAttribute) == "AXButton",
-                  axBool(el, kAXEnabledAttribute) == true else { return false }
-            return isAllowConfirmationButton(
-                id: axString(el, kAXIdentifierAttribute),
-                title: axString(el, kAXTitleAttribute),
-                desc: axString(el, kAXDescriptionAttribute)
-            )
-        }, out: &buttons)
-        guard buttons.count <= 1 else { return nil }
-        if let button = buttons.first {
-            return axPress(button) == .success ? name : nil
+    axFindAllSkippingOutline(scanRoot, maxDepth: promptDepth, pred: isPrompt, out: &titles)
+    if titles.count == 1, let title = titles.first,
+       let name = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
+           toolConfirmationName(axString(title, $0))
+       }).first {
+        var container = axParent(title)
+        let cardParentLimit = 3
+        for _ in 0..<cardParentLimit {
+            guard let card = container, !CFEqual(card, window) else { break }
+            let role = axString(card, kAXRoleAttribute)
+            if role != "AXGroup" && role != "AXSheet" { break }
+            var allBtns: [AXUIElement] = []
+            axFindAllSkippingOutline(card, maxDepth: cardParentLimit, pred: { el in
+                axString(el, kAXRoleAttribute) == "AXButton" && axBool(el, kAXEnabledAttribute) == true
+            }, out: &allBtns)
+            let allBtnMetas = allBtns.map { el in
+                ConfirmButtonMeta(
+                    id: axString(el, kAXIdentifierAttribute),
+                    title: axString(el, kAXTitleAttribute),
+                    desc: axString(el, kAXDescriptionAttribute),
+                    enabled: true
+                )
+            }
+            // If this card has any negative button or conflicting button attributes, Strategy 1
+            // already adjudicated it — never bypass Strategy 1 here.
+            if allBtnMetas.contains(where: { isNegativeConfirmationButton(id: $0.id, title: $0.title, desc: $0.desc) }) {
+                break
+            }
+            let allowPairs = zip(allBtns, allBtnMetas).filter { _, m in
+                isAllowConfirmationButton(id: m.id, title: m.title, desc: m.desc)
+            }
+            if allowPairs.count > 1 { break }
+            if let (button, meta) = allowPairs.first {
+                var textEls: [AXUIElement] = []
+                axFindAllSkippingOutline(card, maxDepth: cardParentLimit, pred: { el in
+                    let r = axString(el, kAXRoleAttribute)
+                    return r == "AXStaticText" || r == "AXHeading"
+                }, out: &textEls)
+                var cardTexts: [String] = []
+                for attr in [kAXDescriptionAttribute, kAXTitleAttribute] {
+                    let s = normalizeConfirmText(axString(card, attr))
+                    if !s.isEmpty { cardTexts.append(s) }
+                }
+                for t in textEls {
+                    for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                        let s = normalizeConfirmText(axString(t, attr))
+                        if !s.isEmpty { cardTexts.append(s) }
+                    }
+                }
+                if let blockReason = confirmationSafetyBlockReason(
+                    cardTitle: name,
+                    staticTexts: cardTexts,
+                    buttons: allBtnMetas
+                ) {
+                    return ConfirmationActionOutcome(
+                        toolAllowed: nil,
+                        card: name,
+                        button: nil,
+                        denyButton: nil,
+                        reason: blockReason
+                    )
+                }
+                let legacyDetail = cardTexts.joined(separator: " | ")
+                if dryRun {
+                    return ConfirmationActionOutcome(
+                        toolAllowed: name,
+                        card: name,
+                        button: meta.auditLabel,
+                        denyButton: nil,
+                        reason: "tool_confirmation_legacy",
+                        detail: legacyDetail
+                    )
+                }
+                if !convId.isEmpty {
+                    guard let cur = findSidebarConversationById(window, convId: convId) else {
+                        return ConfirmationActionOutcome(toolAllowed: nil, card: nil, button: nil, denyButton: nil, reason: nil)
+                    }
+                    let st = isElementOrRowSelected(cur.element)
+                    guard st.btnSelected || st.btnValueSelected || st.parentRowSelected else {
+                        return ConfirmationActionOutcome(toolAllowed: nil, card: nil, button: nil, denyButton: nil, reason: nil)
+                    }
+                }
+                if axPress(button) == .success {
+                    return ConfirmationActionOutcome(
+                        toolAllowed: name,
+                        card: name,
+                        button: meta.auditLabel,
+                        denyButton: nil,
+                        reason: "tool_confirmation_legacy"
+                    )
+                }
+                return ConfirmationActionOutcome(toolAllowed: nil, card: nil, button: nil, denyButton: nil, reason: nil)
+            }
+            container = axParent(card)
         }
-        container = axParent(card)
     }
-    return nil
+
+    return ConfirmationActionOutcome(toolAllowed: nil, card: nil, button: nil, denyButton: nil, reason: nil)
+}
+
+func allowToolConfirmation(_ window: AXUIElement) -> String? {
+    let res = allowToolConfirmationDetailed(window)
+    gLastConfirmOutcome = res
+    return res.toolAllowed
 }
 
 
@@ -4429,10 +5932,15 @@ if cmd == "conv-status" {
             ]
         ))
     }
-    let needsAttention = isSidebarItemNeedsAttention(item.desc)
+    var needsAttention = isSidebarItemNeedsAttention(item.desc)
     let sidebarBusy = isSidebarItemBusy(item.desc)
     let sel = isElementOrRowSelected(item.element)
     let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
+    if !needsAttention && isSelected, let mwCheck = getMainWindow(axApp) {
+        if confirmationScanRoots(mwCheck).contains(where: { hasInlineWaitingForInput($0) }) {
+            needsAttention = true
+        }
+    }
     var toolAllowed: String?
     if needsAttention && allowTool {
         if !isSelected { axPress(item.element) }
@@ -4442,8 +5950,32 @@ if cmd == "conv-status" {
             let state = isElementOrRowSelected(current.element)
             return state.btnSelected || state.btnValueSelected || state.parentRowSelected
         }
-        if selected, let window = getMainWindow(axApp) {
-            toolAllowed = allowToolConfirmation(window)
+        if selected {
+            let isTargetStillSelected: (AXUIElement) -> Bool = { win in
+                guard let current = findSidebarConversationById(win, convId: convId) else { return false }
+                let state = isElementOrRowSelected(current.element)
+                return state.btnSelected || state.btnValueSelected || state.parentRowSelected
+            }
+            var confirmOutcome = ConfirmationActionOutcome(toolAllowed: nil, card: nil, button: nil, denyButton: nil, reason: nil)
+            if let window = getMainWindow(axApp), isTargetStillSelected(window) {
+                confirmOutcome = allowToolConfirmationDetailed(window, convId: convId)
+            }
+            let isBlocked = confirmOutcome.reason?.hasPrefix("blocked:") == true
+            if confirmOutcome.toolAllowed == nil && !isBlocked && !isSelected {
+                let deadline = CFAbsoluteTimeGetCurrent() + kToolConfirmAppearTimeoutSec
+                while CFAbsoluteTimeGetCurrent() < deadline {
+                    usleep(kDefaultPollIntervalMs * 1000)
+                    if CFAbsoluteTimeGetCurrent() >= deadline { break }
+                    guard let window = getMainWindow(axApp), isTargetStillSelected(window) else { break }
+                    let outcome = allowToolConfirmationDetailed(window, convId: convId)
+                    if outcome.toolAllowed != nil || (outcome.reason?.hasPrefix("blocked:") == true) {
+                        confirmOutcome = outcome
+                        break
+                    }
+                }
+            }
+            gLastConfirmOutcome = confirmOutcome
+            toolAllowed = confirmOutcome.toolAllowed
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()

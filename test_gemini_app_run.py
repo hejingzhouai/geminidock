@@ -3888,5 +3888,64 @@ function run(argv) {
         self.assertEqual(json.loads(r_nt.stdout)["fail_reason"], "FRESH_SESSION_NOT_READY")
 
 
+    def test_pr2_native_helper_confirm_card_categories_and_safety_blacklists(self):
+        """Verify bilingual paired confirmation card recognition, 3-tier priority, and 5 fail-closed safety blacklists."""
+        self.assertTrue(HELPER_BIN.exists(), f"Missing helper binary: {HELPER_BIN}")
+        r_ok = subprocess.run(
+            [
+                str(HELPER_BIN), "self-test-confirm-card",
+                "--title", "Run command",
+                "--text", "Allow Gemini to run pytest -q?",
+                "--button", "tab_stop_Cancel||Cancel|1",
+                "--button", "tab_stop_Allow_once||Allow once|1",
+                "--button", "tab_stop_Allow_in_this_conversation||Allow in this conversation|1",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
+        d_ok = json.loads(r_ok.stdout)
+        self.assertTrue(d_ok["ok"])
+        self.assertEqual(d_ok["confirm_button"], "tab_stop_Allow_in_this_conversation")
+
+        for bad_text, expected_block in (
+            ("cat ~/.ssh/id_ed25519", "blocked:auth"),
+            ("Enter your pass​word to continue", "blocked:auth"),
+            ("Open System Settings -> Privacy & Security -> Full Disk Access", "blocked:system_privacy"),
+            ("Upgrade subscription and confirm payment", "blocked:billing"),
+            ("Permanently delete repository files (cannot be undone)", "blocked:destructive"),
+            ("git push --force origin main", "blocked:unsafe_or_error"),
+            ('git -C "/tmp/R&D" push origin main', "blocked:unsafe_or_error"),
+            ('git -c "http.extraHeader=a;b" push origin main', "blocked:unsafe_or_error"),
+            ('git -c user.name="A;B" push origin main', "blocked:unsafe_or_error"),
+            ("git -c credential.helper='!f() { echo username=x; }; f' push origin main", "blocked:unsafe_or_error"),
+            ("git 'push' origin", "blocked:unsafe_or_error"),
+            ("zsh -lc 'cd /repo && git push origin main'", "blocked:unsafe_or_error"),
+            ('bash -c "git push origin main"', "blocked:unsafe_or_error"),
+            ("/usr/bin/git push origin main", "blocked:unsafe_or_error"),
+            ("(cd /repo && git push)", "blocked:unsafe_or_error"),
+            ("$(git push origin main)", "blocked:unsafe_or_error"),
+            ("Gemini's agent wants to run: git push origin main", "blocked:unsafe_or_error"),
+            ("git -C /repo \
+  push origin main", "blocked:unsafe_or_error"),
+            ("git push>/dev/null 2>&1", "blocked:unsafe_or_error"),
+            ("sh -c 'git push>/dev/null'", "blocked:unsafe_or_error"),
+            ("git push.", "blocked:unsafe_or_error"),
+        ):
+            r_bad = subprocess.run(
+                [
+                    str(HELPER_BIN), "self-test-confirm-card",
+                    "--title", "Run command",
+                    "--text", bad_text,
+                    "--button", "tab_stop_Cancel||Cancel|1",
+                    "--button", "tab_stop_Allow||Allow|1",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 0, (bad_text, r_bad.stdout))
+            d_bad = json.loads(r_bad.stdout)
+            self.assertIsNone(d_bad.get("tool_allowed"), (bad_text, d_bad))
+            self.assertEqual(d_bad.get("confirm_reason"), expected_block, (bad_text, d_bad))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

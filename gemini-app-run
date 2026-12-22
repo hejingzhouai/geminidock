@@ -203,6 +203,12 @@ def record_dispatch_telemetry(state: dict, resp: dict, *, reset_missing: bool = 
         state["available_models"] = [str(x) for x in raw_models if str(x).strip()]
     elif reset_missing:
         state.pop("available_models", None)
+# 依据: 活跃任务轮询期每 4 秒快检确认卡，确保首张与连锁确认弹窗在 1-5s 内快速响应，不受 60s 续跑巡检阻塞
+CONFIRM_RECHECK_INTERVAL_SEC = 4.0
+# 依据: 单任务最多自动点击确认卡 20 次，防止卡死弹窗触发无限自动点击循环
+MAX_AUTO_CONFIRM_COUNT = 20
+# 依据: 任务状态 JSON 中保留最近 20 条确认审计记录，避免状态文件无限膨胀
+MAX_AUTO_CONFIRM_AUDIT_EVENTS = 20
 # 依据: 续跑达到上限仍未出现 DONE 的独立退出码,与原超时退出码 124 明确区分; 未验证: 上游调用方分流策略
 EXIT_CODE_CONTINUE_EXHAUSTED = 16
 # 依据: 紧接续跑耗尽退出码 16，独立标识对话停在「需要注意」(等人确认)超时的失败退出码
@@ -1990,6 +1996,30 @@ def get_needs_attention_fail_sec() -> float:
     return NEEDS_ATTENTION_FAIL_SEC
 
 
+
+def get_confirm_recheck_interval_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_CONFIRM_RECHECK_SEC")
+    if raw:
+        try:
+            return max(MIN_CONTINUE_CHECK_INTERVAL_SEC, float(raw))
+        except ValueError:
+            pass
+    # Keep fast confirmation polling at <= CONFIRM_RECHECK_INTERVAL_SEC (4s) even when
+    # GEMINI_APP_RUN_CONTINUE_CHECK_SEC is raised (e.g. 60s), while still honoring
+    # smaller continue-check intervals used in unit tests.
+    return min(CONFIRM_RECHECK_INTERVAL_SEC, get_continue_check_interval_sec())
+
+
+def get_max_auto_confirm_count() -> int:
+    raw = os.environ.get("GEMINI_APP_RUN_MAX_AUTO_CONFIRM")
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return MAX_AUTO_CONFIRM_COUNT
+
+
 def touch_alive_file(task_dir: Path, ts: float | None = None) -> Path:
     """在任务目录写入/刷新 .alive 心跳时间戳，供外层沉默监控识别侧边栏 in_progress 仍在干活。"""
     now_ts = time.time() if ts is None else float(ts)
@@ -3052,9 +3082,61 @@ def cmd_run(args) -> int:
     backup_check_sec = get_backup_check_interval_sec()
     last_backup_check_ts = time.time()
     continue_check_sec = get_continue_check_interval_sec()
+    confirm_recheck_sec = get_confirm_recheck_interval_sec()
+    max_auto_confirm_count = get_max_auto_confirm_count()
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()
     needs_attention_fail_sec = get_needs_attention_fail_sec()
+    last_confirm_check_ts = time.time()
     last_continue_check_ts = time.time()
+    auto_confirm_count = 0
+    auto_confirm_cap_warned = False
+
+    def record_auto_confirm_event(
+        chk_data_obj: dict,
+        checked_ts_iso: str,
+        *,
+        uncertain: bool = False,
+    ) -> None:
+        nonlocal auto_confirm_count
+        auto_confirm_count += 1
+        state["auto_confirm_count"] = auto_confirm_count
+        state.pop("confirm_blocked_reason", None)
+        if uncertain:
+            confirm_card = ""
+            confirm_btn = ""
+            confirm_deny = ""
+            confirm_reason = "helper_timeout_or_error"
+            eprint(
+                f"[gemini-app-run] [{checked_ts_iso}] 警告：会话 {active_conv_id} 自动确认调用超时/失败，"
+                f"保守计入自动确认额度 ({auto_confirm_count}/{max_auto_confirm_count})。"
+            )
+        else:
+            confirm_card = str(chk_data_obj.get("confirm_card") or chk_data_obj.get("tool_allowed") or "")
+            confirm_btn = str(chk_data_obj.get("confirm_button") or "")
+            confirm_deny = str(chk_data_obj.get("confirm_deny_button") or "")
+            confirm_reason = str(chk_data_obj.get("confirm_reason") or "")
+            audit_parts = []
+            if confirm_btn:
+                audit_parts.append(f"button={confirm_btn}")
+            if confirm_deny:
+                audit_parts.append(f"deny={confirm_deny}")
+            if confirm_reason:
+                audit_parts.append(f"reason={confirm_reason}")
+            audit_parts.append(f"count={auto_confirm_count}/{max_auto_confirm_count}")
+            audit_suffix = f" ({', '.join(audit_parts)})" if audit_parts else ""
+            eprint(
+                f"[gemini-app-run] [{checked_ts_iso}] 会话 {active_conv_id} 已允许工具 "
+                f"{chk_data_obj['tool_allowed']}{audit_suffix}"
+            )
+        audit_events = list(state.get("auto_confirm_events") or [])
+        audit_events.append({
+            "ts": checked_ts_iso,
+            "card": confirm_card,
+            "button": confirm_btn,
+            "deny_button": confirm_deny,
+            "reason": confirm_reason,
+        })
+        state["auto_confirm_events"] = audit_events[-MAX_AUTO_CONFIRM_AUDIT_EVENTS:]
     conv_not_found_since: float | None = None
     needs_attention_since: float | None = None
     lock_busy_since: float | None = None
@@ -3227,9 +3309,23 @@ def cmd_run(args) -> int:
                     save_state(state_file, state)
                     eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份上限提示，已后台点击「继续」跳过备份。")
 
-            if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
-                last_continue_check_ts = now
-                chk_ok, chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True)
+            effective_status_check_sec = min(continue_check_sec, confirm_recheck_sec)
+            if active_conv_id and now - last_confirm_check_ts >= effective_status_check_sec:
+                last_confirm_check_ts = now
+                allow_continue_eval = (now - last_continue_check_ts) >= continue_check_sec
+                if allow_continue_eval:
+                    last_continue_check_ts = now
+                allow_tool_now = auto_confirm_count < max_auto_confirm_count
+                if not allow_tool_now and not auto_confirm_cap_warned:
+                    auto_confirm_cap_warned = True
+                    eprint(
+                        f"[gemini-app-run] 警告：任务 {task_id} 会话 {active_conv_id} 已达单任务自动确认上限 "
+                        f"({max_auto_confirm_count} 次)，停止自动点击并交由人工确认。"
+                    )
+                chk_ok, chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=allow_tool_now)
+                if not chk_ok and (chk_data.get("timeout") is True or chk_data.get("error") == "timeout") and allow_tool_now:
+                    record_auto_confirm_event(chk_data, datetime.datetime.now().isoformat(timespec="seconds"), uncertain=True)
+                    save_state(state_file, state)
                 if should_attempt_auto_restart():
                     with fair_lock("app-restart", LOCK_PRIORITY_LOW, wait_sec=get_status_lock_wait_sec()) as r_locked:
                         if r_locked:
@@ -3240,7 +3336,8 @@ def cmd_run(args) -> int:
                 work_file_at = read_json(Path(activity_file)).get("at", 0) if activity_file else 0
                 latest_file_activity = max(latest_task_dir_mtime(task_dir), work_file_at)
                 files_moved = latest_file_activity > last_checked_file_activity
-                last_checked_file_activity = latest_file_activity
+                if allow_continue_eval:
+                    last_checked_file_activity = latest_file_activity
                 checked_iso = datetime.datetime.now().isoformat(timespec="seconds")
                 if not chk_ok and chk_data.get("lock_busy"):
                     if lock_busy_since is None:
@@ -3298,7 +3395,7 @@ def cmd_run(args) -> int:
                             no_progress_continue_count = 0
                     state["continue_count"] = continue_count
                     if chk_data.get("tool_allowed"):
-                        eprint(f"[gemini-app-run] [{checked_iso}] 会话 {active_conv_id} 已允许工具 {chk_data['tool_allowed']}")
+                        record_auto_confirm_event(chk_data, checked_iso)
                         if no_progress_continue_count > 0:
                             no_progress_continue_count = 0
                         last_progress_file_activity = max(last_progress_file_activity, latest_file_activity)
@@ -3310,6 +3407,11 @@ def cmd_run(args) -> int:
                         save_state(state_file, state)
                     elif chk_data.get("needs_attention"):
                         state["app_state"] = "needs_attention"
+                        blocked_reason = str(chk_data.get("confirm_reason") or "")
+                        if blocked_reason.startswith("blocked:"):
+                            state["confirm_blocked_reason"] = blocked_reason
+                        else:
+                            state.pop("confirm_blocked_reason", None)
                         if needs_attention_since is None:
                             needs_attention_since = now
                             state["needs_attention_since"] = checked_iso
@@ -3350,9 +3452,13 @@ def cmd_run(args) -> int:
                         state["app_state"] = "working"
                         save_state(state_file, state)
                     else:
+                        state.pop("confirm_blocked_reason", None)
                         if needs_attention_since is not None:
                             needs_attention_since = None
                             state.pop("needs_attention_since", None)
+                        if not allow_continue_eval:
+                            save_state(state_file, state)
+                            continue
                         done_now, detail_now = check_result_done(result_path)
                         if done_now:
                             save_state(state_file, state)
@@ -3515,9 +3621,18 @@ def cmd_run(args) -> int:
                                         eprint(f"错误（退出码 {exit_code}）：{reason}")
                                         return exit_code
                         else:
-                            final_chk_ok, final_chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True)
+                            final_allow_tool = auto_confirm_count < max_auto_confirm_count
+                            final_chk_ok, final_chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=final_allow_tool)
+                            final_iso = datetime.datetime.now().isoformat(timespec="seconds")
+                            if not final_chk_ok and (final_chk_data.get("timeout") is True or final_chk_data.get("error") == "timeout") and final_allow_tool:
+                                record_auto_confirm_event(final_chk_data, final_iso, uncertain=True)
+                                save_state(state_file, state)
                             if final_chk_ok and final_chk_data.get("conv_found"):
                                 if final_chk_data.get("tool_allowed") or final_chk_data.get("in_progress"):
+                                    if final_chk_data.get("tool_allowed"):
+                                        record_auto_confirm_event(final_chk_data, final_iso)
+                                    else:
+                                        state.pop("confirm_blocked_reason", None)
                                     no_progress_continue_count = 0
                                     state["no_progress_continue_count"] = no_progress_continue_count
                                     state["app_state"] = "working"
