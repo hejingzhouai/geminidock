@@ -3448,6 +3448,29 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
+        // 新建的对话用的是 App 默认模型，发送前先切到指定的模型
+        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+        if !mRes.ok {
+            emitAndExit(JSONResult(
+                ok: false,
+                code: 14,
+                error: mRes.error ?? "切换模型失败",
+                folder_mode: folderMode,
+                mount_dir: conn.mountDir,
+                target_dir: absDir,
+                foreground_sec: 0.0,
+                prev_app: snapshot.prevAppName,
+                dispatch_mode: dispatchMode,
+                desktop_restored: r.restored,
+                gemini_prev_state: snapshot.geminiPrevState,
+                restore_steps: r.steps,
+                restore_sec: r.elapsedSec,
+                model_tier: mRes.currentModel,
+                model_readable: !mRes.currentModel.isEmpty,
+                model_changed: false,
+                available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+            ))
+        }
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
         if !sent.ok {
             emitAndExit(JSONResult(
@@ -3464,7 +3487,10 @@ if cmd == "dispatch" {
                 desktop_restored: r.restored,
                 gemini_prev_state: snapshot.geminiPrevState,
                 restore_steps: r.steps,
-                restore_sec: r.elapsedSec
+                restore_sec: r.elapsedSec,
+                model_tier: mRes.currentModel,
+                model_readable: !mRes.currentModel.isEmpty,
+                model_changed: mRes.changed
             ))
         }
         var newCid = ""
@@ -3493,7 +3519,10 @@ if cmd == "dispatch" {
             desktop_restored: r.restored,
             gemini_prev_state: snapshot.geminiPrevState,
             restore_steps: r.steps,
-            restore_sec: r.elapsedSec
+            restore_sec: r.elapsedSec,
+            model_tier: mRes.currentModel,
+            model_readable: !mRes.currentModel.isEmpty,
+            model_changed: mRes.changed
         ))
     } else {
         // 仅当目标目录的已登记槽位真实忙碌时才标 pool_all_busy=true，避免因无关会话或坏槽位触发上层循环重扫

@@ -215,7 +215,7 @@ if cmd == "dispatch":
         cnt += 1
         cnt_f.write_text(str(cnt), encoding="utf-8")
         conv_id = f"sidebar.conversation.c_new{cnt:03d}"
-        print(json.dumps({
+        new_menu_out = {
             "ok": True,
             "code": 0,
             "folder_mode": mode,
@@ -230,7 +230,11 @@ if cmd == "dispatch":
             "gemini_prev_state": os.environ.get("FAKE_GEMINI_PREV_STATE", "minimized"),
             "restore_steps": ["minimize_gemini", "reactivate_prev_app", "restore_prev_focus"],
             "restore_sec": 0.05,
-        }, ensure_ascii=False))
+        }
+        req_model = arg_val("--model")
+        if req_model:
+            new_menu_out.update({"model_tier": req_model, "model_readable": True, "model_changed": True})
+        print(json.dumps(new_menu_out, ensure_ascii=False))
         sys.exit(0)
 
     conv_id = preferred_convs[0] if (simulate_new_menu and preferred_convs) else os.environ.get("FAKE_CONV_ID", "sidebar.conversation.c_fake001")
@@ -4316,6 +4320,62 @@ function run(argv) {
         cs_block = src[cs_start:cs_end]
         self.assertIn("screen_locked: failure.snapshot.screenLocked", cs_block)
         self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
+
+    def test_ax_helper_dispatch_selects_model_before_send_in_both_branches(self):
+        """源码静态护栏：dispatch 的复用与新建两个分支都必须先切到 --model 指定的模型，切不到就返回 14，不发送。"""
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        start = src.index('if cmd == "dispatch" {')
+        block = src[start:src.index("func toolConfirmationName(", start)]
+        calls = re.findall(r"(selectModelIfNeeded|inputAndSendPromptBackground)\(", block)
+        self.assertEqual(calls, ["selectModelIfNeeded", "inputAndSendPromptBackground"] * 2)
+        new_menu = block[block.index('dispatchMode = "new_menu"'):]
+        before_send = new_menu[:new_menu.index("inputAndSendPromptBackground(")]
+        failure = before_send[before_send.index("if !mRes.ok {"):]
+        for expected in ("emitAndExit(", "code: 14", "available_models:"):
+            self.assertIn(expected, failure)
+
+    def _run_with_model(self, extra_env, *extra_args):
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", **extra_env})
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2",
+             "--model", "Helium", *extra_args],
+            env=env, capture_output=True, text=True,
+        )
+        dispatches = [e for e in self._read_logs() if e.get("cmd") == "dispatch"]
+        state = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        return proc, dispatches, state
+
+    def test_new_menu_dispatch_records_model(self):
+        """新建对话派发成功时，任务状态要记下实际使用的模型。"""
+        proc, dispatches, st = self._run_with_model({"FAKE_REDISPATCH_DONE": "1"}, "--allow-folder-menu")
+        self.assertEqual([e["model"] for e in dispatches], ["Helium"], (proc.stdout, proc.stderr))
+        self.assertEqual((st.get("dispatch_mode"), st.get("model_tier")), ("new_menu", "Helium"), st)
+
+    def test_new_menu_model_failure_exits_14_without_redispatch(self):
+        """新建对话里切不到指定模型：直接退 14，不再开第二个对话。"""
+        proc, dispatches, st = self._run_with_model({
+            "FAKE_DISPATCH_FAIL_ON_CALLS": "[1]",
+            "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps({"error": "无法切换到模型", "available_models": ["Neon"]}, ensure_ascii=False),
+        }, "--allow-folder-menu")
+        self.assertEqual(proc.returncode, 14, (proc.stdout, proc.stderr))
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertEqual(st.get("status"), "failed")
+
+    def test_redispatch_after_continue_failures_keeps_model(self):
+        """续跑连续失败后改开新对话重派，也必须带上 --model。"""
+        cid = "sidebar.conversation.c_stuck_model"
+        self._seed_pool_with_conv(cid)
+        proc, dispatches, st = self._run_with_model({
+            "FAKE_CONV_ID": cid,
+            "FAKE_INITIAL_PARTIAL_RESULT": "第一段已完成，未写 DONE\n",
+            "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+            "FAKE_CONTINUE_FAIL_CODE0": "1",
+            "FAKE_REDISPATCH_DONE": "1",
+            "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+        })
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual([e["model"] for e in dispatches], ["Helium", "Helium"], dispatches)
+        self.assertEqual((st.get("redispatch_count"), st.get("model_tier")), (1, "Helium"), st)
 
 
 if __name__ == "__main__":

@@ -1763,6 +1763,7 @@ def dispatch_new_conversation_locked(
     allow_open_panel: bool,
     conv_title: str = "",
     app_tag: str = "",
+    model: str = "",
 ) -> tuple[int, dict, str]:
     """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
     ensure_state_dirs()
@@ -1775,6 +1776,8 @@ def dispatch_new_conversation_locked(
         helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
+        if model:
+            helper_args += ["--model", model]
         for cid in all_excluded:
             helper_args += ["--exclude-conv", cid]
         helper_args.append("--allow-folder-menu")
@@ -3356,8 +3359,12 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
+                                            model=effective_model,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
+                                            if r_resp.get("model_tier"):
+                                                state["model_tier"] = str(r_resp.get("model_tier"))
+                                                state["model_readable"] = bool(r_resp.get("model_readable", True))
                                             leased_conv_id = new_cid
                                             active_conv_id = new_cid or r_resp.get("conv_id") or ""
                                             actual_mount = r_resp.get("mount_dir") or actual_mount
