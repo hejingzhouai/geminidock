@@ -3886,6 +3886,45 @@ function run(argv) {
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertIn("原地运行", p.stdout)
 
+    def test_native_helper_model_selection_exact_match_and_english_labels(self):
+        """切模型：可解析英文「Choose model」；优先完全一致，不把 "Neon High" 当成 "Neon"；找不到时切回原模型；读不到或切不动时及时停止。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+
+        def select(labels, target, *extra):
+            p = subprocess.run(
+                [str(HELPER_BIN), "self-test-select-model", "--labels-json", json.dumps(labels), "--target", target, *extra],
+                capture_output=True, text=True,
+            )
+            d = json.loads(p.stdout.strip())
+            return p.returncode, d["model_tier"], int(d["step_timings_ms"]["steps"])
+
+        many = [f"Model {c}" for c in "ABCDEFGHIJKL"]
+        cases = [
+            # (说明, 按钮文案, 目标, 额外参数, 期望(退出码, 最终模型, 切换步数))
+            ("当前是 Neon High，要 Neon", ["Neon High, Choose model", "Helium, Choose model", "Neon, Choose model"], "Neon", (), (0, "Neon", 2)),
+            ("途中先遇到 Neon High", ["Helium", "Neon High", "Neon"], "Neon", (), (0, "Neon", 2)),
+            ("已经是目标模型", ["Neon, Choose model", "Helium, Choose model"], "neon", (), (0, "Neon", 0)),
+            ("中文文案", ["Neon，选择模型", "Helium，选择模型"], "Helium", (), (0, "Helium", 1)),
+            ("旧英文文案", ["Neon, Select model", "Helium, Select model"], "Helium", (), (0, "Helium", 1)),
+            ("只有包含匹配，转一圈后停在它", ["Helium", "Neon High", "Hydrogen"], "Neon", (), (0, "Neon High", 4)),
+            ("当前模型就是唯一的包含匹配", ["Neon High", "Helium"], "Neon", (), (0, "Neon High", 2)),
+            ("档位超过 8 个", many, "Model L", (), (0, "Model L", 11)),
+            ("没有这个模型，停回原模型", ["Neon High", "Helium", "Neon"], "Argon", (), (14, "Neon High", 3)),
+            ("起点读不到，转完一圈就停", ["", "Neon", "Helium", "Neon"], "Argon", (), (14, "Neon", 3)),
+            ("途中读不到，立即停止", ["Neon", "", "Helium"], "Argon", (), (14, "", 1)),
+            ("切不动，不空按 16 次", ["Neon", "Helium", "Hydrogen"], "Argon", ("--stuck-after", "1"), (14, "Helium", 3)),
+            ("中途卡在 Neon High，不当成 Neon", ["Helium", "Neon High", "Neon"], "Neon", ("--stuck-after", "1"), (14, "Neon High", 3)),
+            ("一步都切不动，沿用包含目标名称的当前模型", ["Neon High"], "Neon", ("--stuck-after", "0"), (0, "Neon High", 2)),
+        ]
+        for name, labels, target, extra, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(select(labels, target, *extra), expected)
+
+        # 没有「下一个模型」菜单项时，仍沿用包含目标名称的当前模型，不报错
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        body = src[src.index("guard let nextItem = findNextModelMenuItem(axApp) else {"):][:400]
+        self.assertLess(body.index("modelMatches(startModel, target: target)"), body.index("return (false"))
+
     def test_native_helper_wake_transition_race_and_fail_safe(self):
         """原生 helper 唤醒状态机：入口严格 fail-safe、解盾过渡期瞬态 nil 防抖不误早退、明确真锁屏零延迟中止、持续 nil 超时 fail-safe 中止且保留权威诊断。"""
         self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")

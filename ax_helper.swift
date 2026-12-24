@@ -1895,7 +1895,7 @@ func findModelSelectorButton(_ window: AXUIElement) -> AXUIElement? {
         guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
         let desc = axString(el, kAXDescriptionAttribute).lowercased()
         let help = axString(el, kAXHelpAttribute).lowercased()
-        return desc.contains("选择模型") || desc.contains("select model") ||
+        return desc.contains("选择模型") || desc.contains("select model") || desc.contains("choose model") ||
             help.contains("下一个模型") || help.contains("next model")
     }
     if let hit = axFind(root, maxDepth: depthLimit, pred: matchById)
@@ -1915,9 +1915,14 @@ func parseModelNameFromSelector(_ btn: AXUIElement) -> String {
         axString(btn, kAXTitleAttribute),
         axString(btn, kAXValueAttribute),
     ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+    return parseModelNameFromLabel(raw)
+}
+
+/// 纯函数：从模型按钮文案（如 "Neon，选择模型" / "Neon, Choose model"）取出模型名。
+func parseModelNameFromLabel(_ raw: String) -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "" }
-    let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "选择模型", "Select model"]
+    let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "，Choose model", ", Choose model", "选择模型", "Select model", "Choose model"]
     for s in suffixes {
         if let r = trimmed.range(of: s, options: [.caseInsensitive]) {
             let head = String(trimmed[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,，\t\n"))
@@ -1948,7 +1953,7 @@ func findNextModelMenuItem(_ axApp: AXUIElement) -> AXUIElement? {
     let menuBar = mbObj as! AXUIElement
     return axFind(menuBar, maxDepth: 6, pred: { el in
         let t = axString(el, kAXTitleAttribute)
-        return t == "下一个模型" || t == "Next Model"
+        return t == "下一个模型" || t.lowercased() == "next model"
     })
 }
 
@@ -1968,48 +1973,77 @@ func pressNextModelAndWait(_ axApp: AXUIElement, nextItem: AXUIElement, prevMode
     return cur
 }
 
+let kMaxModelSteps = 16 // 依据: 实测 Gemini.app 1.159 有 7 个模型档位，原上限 8 步余量不足; 转回起点会提前停止，不会空转
+let kMaxModelStalls = 2 // 依据: pressNextModelAndWait 每次已等 1.5s，连续 2 次没变化视为切不动
+
+/// 名称完全一致。"Neon" 与 "Neon High" 是两个档位，不能只看包含关系。
+func modelIsExactly(_ actual: String, target: String) -> Bool {
+    let a = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !a.isEmpty && a == target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+}
+
+/// 纯逻辑：沿「下一个模型」逐个切换。先找完全一致的名称；转完一圈都没有时，才退回包含匹配；仍没有则切回原模型。
+/// 读不到模型名，或连续 kMaxModelStalls 次按了没变化时立即停止，不盲按。
+func runModelSelectionLoop(
+    startModel: String,
+    target: String,
+    pressNext: (String) -> String
+) -> (matched: Bool, currentModel: String, availableModels: [String]) {
+    if modelIsExactly(startModel, target: target) { return (true, startModel, []) }
+    var seen: [String] = startModel.isEmpty ? [] : [startModel]
+    var cur = startModel
+    var origin = startModel
+    var stalls = 0
+    /// 切一步；返回 false 表示已无法继续。
+    func step() -> Bool {
+        let nxt = pressNext(cur)
+        stalls = (nxt == cur) ? stalls + 1 : 0
+        cur = nxt
+        return !cur.isEmpty && stalls < kMaxModelStalls
+    }
+    for _ in 0..<kMaxModelSteps {
+        guard step() else { break }
+        if modelIsExactly(cur, target: target) { return (true, cur, seen.contains(cur) ? seen : seen + [cur]) }
+        if stalls > 0 { continue }
+        if cur == origin { break }
+        if origin.isEmpty { origin = cur } // 起点没读到时，以第一个读到的模型作为一圈的起点
+        if !seen.contains(cur) { seen.append(cur) }
+    }
+    if cur.isEmpty || stalls >= kMaxModelStalls {
+        // 一步都没切动（例如只有一个模型）才接受包含匹配；中途卡住时可能还有更精确的名称没看到，按失败处理
+        return (seen.count <= 1 && modelMatches(cur, target: target), cur, seen)
+    }
+    let loose = seen.first(where: { modelMatches($0, target: target) })
+    if let goal = loose ?? (startModel.isEmpty ? nil : startModel) {
+        for _ in 0..<kMaxModelSteps where cur != goal {
+            guard step() else { break }
+        }
+    }
+    return (loose != nil && cur == loose, cur, seen)
+}
+
 func selectModelIfNeeded(
     _ axApp: AXUIElement,
     targetModel: String
 ) -> (ok: Bool, currentModel: String, changed: Bool, availableModels: [String], error: String?) {
     let target = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let startModel = readCurrentModelName(axApp) ?? ""
-    if target.isEmpty {
-        return (true, startModel, false, [], nil)
-    }
-    if !startModel.isEmpty && modelMatches(startModel, target: target) {
+    if target.isEmpty || modelIsExactly(startModel, target: target) {
         return (true, startModel, false, [], nil)
     }
     guard let nextItem = findNextModelMenuItem(axApp) else {
+        // 没有切换菜单项时无法再找更精确的名称：当前模型包含目标名称就沿用
+        if modelMatches(startModel, target: target) { return (true, startModel, false, [], nil) }
         return (false, startModel, false, [], "未在 Gemini 菜单栏找到「下一个模型 / Next Model」菜单项")
     }
-    var seen: [String] = []
-    if !startModel.isEmpty { seen.append(startModel) }
-    var cur = startModel
-    var matched = false
-    for _ in 0..<8 {
-        let nxt = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
-        cur = nxt
-        if !nxt.isEmpty && !seen.contains(nxt) {
-            seen.append(nxt)
-        }
-        if !nxt.isEmpty && modelMatches(nxt, target: target) {
-            matched = true
-            break
-        }
-        if nxt.isEmpty || nxt == startModel {
-            break
-        }
+    let res = runModelSelectionLoop(startModel: startModel, target: target) { prev in
+        pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: prev)
     }
-    if !matched {
-        // 恢复原模型，避免残留状态变更
-        for _ in 0..<8 where !startModel.isEmpty && cur != startModel {
-            cur = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
-        }
-        let avail = seen.joined(separator: ", ")
-        return (false, cur, false, seen, "当前模式/账号无法切换到模型「\(target)」，当前可切换模型：\(avail)")
+    if !res.matched {
+        let avail = res.availableModels.joined(separator: ", ")
+        return (false, res.currentModel, false, res.availableModels, "当前模式/账号无法切换到模型「\(target)」，当前可切换模型：\(avail)")
     }
-    return (true, cur, true, seen, nil)
+    return (true, res.currentModel, res.currentModel != startModel, res.availableModels, nil)
 }
 
 func withBackgroundFolderMenu<T>(
@@ -2804,6 +2838,45 @@ if cmd == "self-test-rename-fixture" {
         code: 0,
         message: matched ? "matched" : "not_matched",
         renamed: matched
+    ))
+}
+
+if cmd == "self-test-select-model" {
+    // --labels-json 是按切换顺序排列的模型按钮文案，从第一个开始循环；空字符串表示那一步读不到模型名
+    var labelsRaw = ""
+    var target = ""
+    var stuckAfter = Int.max // 切换这么多步之后，再按「下一个模型」也没有变化
+    var i = 1
+    while i < args.count {
+        if args[i] == "--labels-json", i + 1 < args.count {
+            labelsRaw = args[i + 1]; i += 2
+        } else if args[i] == "--target", i + 1 < args.count {
+            target = args[i + 1]; i += 2
+        } else if args[i] == "--stuck-after", i + 1 < args.count {
+            stuckAfter = Int(args[i + 1]) ?? stuckAfter; i += 2
+        } else {
+            i += 1
+        }
+    }
+    guard let data = labelsRaw.data(using: .utf8),
+          let labels = try? JSONDecoder().decode([String].self, from: data), !labels.isEmpty else {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "self-test-select-model 需要非空合法 --labels-json"))
+    }
+    let ring = labels.map { parseModelNameFromLabel($0) }
+    var pos = 0
+    var steps = 0
+    let res = runModelSelectionLoop(startModel: ring[0], target: target) { _ in
+        steps += 1
+        if steps <= stuckAfter { pos = (pos + 1) % ring.count }
+        return ring[pos]
+    }
+    emitAndExit(JSONResult(
+        ok: res.matched,
+        code: res.matched ? 0 : 14,
+        model_tier: res.currentModel,
+        model_changed: res.currentModel != ring[0],
+        available_models: res.availableModels,
+        step_timings_ms: ["steps": Double(steps)]
     ))
 }
 
