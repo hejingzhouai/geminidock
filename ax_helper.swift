@@ -1607,21 +1607,8 @@ struct SidebarScrollSearchResult {
     var scrollBefore: Double?
 }
 
-/// 在侧边栏查找目标会话：先查当前可视区；找不到时用 AXVerticalScrollBar 逐屏扫描（绝不截屏、不抢焦点、不切前台）。
-/// 调用方结束操作后须调用 restoreSidebarScrollPosition 还原滚动位置。
-func findSidebarConversationWithScroll(_ axApp: AXUIElement, convId: String) -> SidebarScrollSearchResult {
-    guard let mw = getMainWindow(axApp) else {
-        return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
-    }
-    let scrollBefore = readSidebarScrollPos(mw)
-    if let direct = findSidebarConversationById(mw, convId: convId) {
-        return SidebarScrollSearchResult(item: direct, scrolled: false, scrollBefore: scrollBefore)
-    }
-    guard let origPos = scrollBefore else {
-        return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
-    }
-
-    // 生成全量扫描位置序列：先从当前位置向下到底，再从顶部回到当前位置，覆盖 [0.0, 1.0] 全范围
+/// 纯函数：生成全量扫描位置序列：先从当前位置向下到底，再从顶部回到当前位置，覆盖 [0.0, 1.0] 全范围
+func sidebarScrollTargets(from origPos: Double) -> [Double] {
     var targets: [Double] = []
     var pos = origPos + kSidebarScrollStep
     while pos < 1.0 && targets.count < kSidebarMaxScrollSteps {
@@ -1638,7 +1625,24 @@ func findSidebarConversationWithScroll(_ axApp: AXUIElement, convId: String) -> 
             topPos += kSidebarScrollStep
         }
     }
+    return targets
+}
 
+/// 在侧边栏查找目标会话：先查当前可视区；找不到时用 AXVerticalScrollBar 逐屏扫描（绝不截屏、不抢焦点、不切前台）。
+/// 调用方结束操作后须调用 restoreSidebarScrollPosition 还原滚动位置。
+func findSidebarConversationWithScroll(_ axApp: AXUIElement, convId: String) -> SidebarScrollSearchResult {
+    guard let mw = getMainWindow(axApp) else {
+        return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
+    }
+    let scrollBefore = readSidebarScrollPos(mw)
+    if let direct = findSidebarConversationById(mw, convId: convId) {
+        return SidebarScrollSearchResult(item: direct, scrolled: false, scrollBefore: scrollBefore)
+    }
+    guard let origPos = scrollBefore else {
+        return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
+    }
+
+    let targets = sidebarScrollTargets(from: origPos)
     var didScroll = false
     for target in targets {
         guard let wNow = getMainWindow(axApp) else { break }
@@ -1664,6 +1668,42 @@ func restoreSidebarScrollPosition(_ axApp: AXUIElement, scrollBefore: Double?, d
         }
     }
     return readSidebarScrollPos(mw)
+}
+
+/// 纯函数：刚发送的新对话一定是侧边栏里「选中」的那个。侧边栏只列出看得见的行，
+/// 所以「之前没见过」的行可能只是刚滚进来的旧聊天（例如用户置顶的），不能当成新对话。
+func pickNewConversationId(_ items: [(id: String, selected: Bool)], beforeIds: Set<String>) -> String? {
+    return items.first(where: { $0.selected && !beforeIds.contains($0.id) })?.id
+}
+
+/// 找到刚新建的对话。置顶聊天太多时它会排在可视区下面，需要逐屏往下找；
+/// 调用方用完后须调用 restoreSidebarScrollPosition 还原滚动位置。
+func findNewConversationId(
+    _ axApp: AXUIElement,
+    beforeIds: Set<String>,
+    timeoutSec: Double
+) -> (id: String, scrolled: Bool, scrollBefore: Double?) {
+    func selectedNewId() -> String? {
+        guard let w = getMainWindow(axApp) else { return nil }
+        let items = listSidebarConversations(w).filter { !beforeIds.contains($0.id) }.map { item -> (id: String, selected: Bool) in
+            let sel = isElementOrRowSelected(item.element)
+            return (item.id, sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected)
+        }
+        return pickNewConversationId(items, beforeIds: beforeIds)
+    }
+    var found: String? = nil
+    if waitUntil(timeoutSec: timeoutSec, intervalMs: 120, { found = selectedNewId(); return found != nil }) {
+        return (found ?? "", false, nil)
+    }
+    guard let mw = getMainWindow(axApp), let origPos = readSidebarScrollPos(mw) else { return ("", false, nil) }
+    var didScroll = false
+    for target in sidebarScrollTargets(from: origPos) {
+        guard let w = getMainWindow(axApp), setSidebarScrollPos(w, value: target) else { break }
+        didScroll = true
+        usleep(kSidebarScrollSettleUs)
+        if let id = selectedNewId() { return (id, didScroll, origPos) }
+    }
+    return ("", didScroll, origPos)
 }
 
 struct ReuseSelectionOutcome {
@@ -2748,6 +2788,37 @@ func isMatchingConversationContextMenu(
     return frameWidth > 0 && hasRenameItem
 }
 
+if cmd == "self-test-scroll-targets" {
+    let targets = sidebarScrollTargets(from: Double(args.last ?? "") ?? 0.0)
+    print(targets.map { String(format: "%.2f", $0) }.joined(separator: " "))
+    exit(0)
+}
+
+if cmd == "self-test-new-conversation" {
+    struct SidebarRow: Decodable {
+        let id: String
+        let selected: Bool
+    }
+    var rowsRaw = ""
+    var beforeIds: Set<String> = []
+    var i = 1
+    while i < args.count {
+        if args[i] == "--rows-json", i + 1 < args.count {
+            rowsRaw = args[i + 1]; i += 2
+        } else if args[i] == "--before", i + 1 < args.count {
+            beforeIds.insert(args[i + 1]); i += 2
+        } else {
+            i += 1
+        }
+    }
+    guard let data = rowsRaw.data(using: .utf8),
+          let rows = try? JSONDecoder().decode([SidebarRow].self, from: data) else {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "self-test-new-conversation 需要合法 --rows-json"))
+    }
+    let picked = pickNewConversationId(rows.map { (id: $0.id, selected: $0.selected) }, beforeIds: beforeIds)
+    emitAndExit(JSONResult(ok: picked != nil, code: picked != nil ? 0 : 13, conv_id: picked))
+}
+
 if cmd == "self-test-rename-fixture" {
     var mode = ""
     var convId = ""
@@ -3206,16 +3277,8 @@ if cmd == "prepare-pool-slot" {
     if !sent.ok {
         emitAndExit(JSONResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mount_dir: bestRoot, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    var newConvId = ""
-    _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
-        guard let w2 = getMainWindow(axApp) else { return false }
-        let items = listSidebarConversations(w2)
-        if let added = items.first(where: { !beforeIds.contains($0.id) }) {
-            newConvId = added.id
-            return true
-        }
-        return false
-    }
+    let newConv = findNewConversationId(axApp, beforeIds: beforeIds, timeoutSec: 5.0)
+    let newConvId = newConv.id
     var slotIdleReady = false
     if !newConvId.isEmpty {
         let idleWaitSec: Double = {
@@ -3246,6 +3309,8 @@ if cmd == "prepare-pool-slot" {
             }
         }
     }
+    // 等空闲时要能看见新对话那一行，所以等完才还原滚动位置
+    _ = restoreSidebarScrollPosition(axApp, scrollBefore: newConv.scrollBefore, didScroll: newConv.scrolled)
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
@@ -3467,15 +3532,9 @@ if cmd == "dispatch" {
                 restore_sec: r.elapsedSec
             ))
         }
-        var newCid = ""
-        _ = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
-            guard let w2 = getMainWindow(axApp) else { return false }
-            if let added = listSidebarConversations(w2).first(where: { !beforeIds.contains($0.id) }) {
-                newCid = added.id
-                return true
-            }
-            return false
-        }
+        let newConv = findNewConversationId(axApp, beforeIds: beforeIds, timeoutSec: 3.0)
+        _ = restoreSidebarScrollPosition(axApp, scrollBefore: newConv.scrollBefore, didScroll: newConv.scrolled)
+        let newCid = newConv.id
         let title = getMainWindow(axApp).map { axString($0, kAXTitleAttribute) } ?? ""
         emitAndExit(JSONResult(
             ok: true,

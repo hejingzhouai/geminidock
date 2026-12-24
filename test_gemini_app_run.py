@@ -3875,6 +3875,45 @@ function run(argv) {
             self.assertIn("原文件已备份", p_bad.stderr + p_bad.stdout)
             self.assertTrue(agy_cfg.with_suffix(".json.bak").is_file())
 
+    def test_native_helper_new_conversation_ignores_unselected_old_rows(self):
+        """新建对话后认领 conv_id：刚滚进可视区的旧聊天（如置顶）不能被当成新对话，只认选中且之前没有的那一行。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+
+        def pick(rows, before=()):
+            cmd = [str(HELPER_BIN), "self-test-new-conversation", "--rows-json",
+                   json.dumps([{"id": i, "selected": s} for i, s in rows])]
+            for b in before:
+                cmd += ["--before", b]
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            return p.returncode, json.loads(p.stdout.strip()).get("conv_id")
+
+        # 1) 置顶旧聊天排在前面、之前没列出来：仍要认到后面选中的新对话
+        self.assertEqual(pick([("pinned_old", False), ("known", False), ("new", True)], ["known"]), (0, "new"))
+        # 2) 新行还没画出来：宁可返回空，也不认错
+        self.assertEqual(pick([("pinned_old", False), ("known", False)], ["known"]), (13, None))
+        # 3) 选中的仍是派发前就有的对话：不算新对话
+        self.assertEqual(pick([("known", True)], ["known"]), (13, None))
+        # 4) 派发前侧边栏一行都没读到：仍只认选中的
+        self.assertEqual(pick([("old", False), ("new", True)]), (0, "new"))
+
+        # 两处建槽入口都必须走同一套判断
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"= findNewConversationId\(axApp, beforeIds: beforeIds", src)), 2)
+
+        # prepare-pool-slot 要等到新对话空闲后才能还原滚动位置，否则那一行又滚出可视区，会空等到超时
+        block = src[src.index('if cmd == "prepare-pool-slot" {'):src.index('if cmd == "dismiss-backup-prompt" {')]
+        self.assertLess(block.index("slotIdleReady = waitUntil("), block.index("restoreSidebarScrollPosition("))
+
+    def test_native_helper_sidebar_scroll_targets_cover_bottom_and_top(self):
+        """侧边栏逐屏查找必须覆盖最底部，并从起点以上的位置补扫，相邻两屏不留空隙。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        for start in (0.0, 0.03, 0.5, 1.0):
+            with self.subTest(start):
+                p = subprocess.run([str(HELPER_BIN), "self-test-scroll-targets", str(start)], capture_output=True, text=True)
+                got = sorted([start] + [float(x) for x in p.stdout.split()])
+                self.assertEqual((got[0], got[-1]), (0.0, 1.0), got)
+                self.assertLessEqual(max(b - a for a, b in zip(got, got[1:])), 0.09, got)
+
     def test_install_sh_inplace_dry_run_skips_self_copy(self):
         """在安装目录原地运行 install.sh 时应识别同目录并跳过覆盖/删除子目录。"""
         install_sh = WORK_DIR / "install.sh"
