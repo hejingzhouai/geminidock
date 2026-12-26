@@ -39,7 +39,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] 将删除目录: $INSTALL_DIR"
   if [[ "$REMOVE_ALL" -eq 1 ]]; then
     echo "[dry-run] 将清理 ~/.agents/skills/gemini-app、~/.codex/skills/gemini-app、~/.claude/skills/gemini-app 及 colab-gpu Skill"
-    echo "[dry-run] 将从 ~/.gemini/config/mcp_config.json、~/.codex/config.toml、~/.cursor/mcp.json 移除 gemini-app 与 colab-mcp 条目"
+    echo "[dry-run] 将从 ~/.gemini/config/mcp_config.json、~/.codex/config.toml、~/.cursor/mcp.json 移除 gemini-app、colab-mcp 及 GeminiDock 托管的 desktop-commander 网关条目"
   fi
   exit 0
 fi
@@ -71,34 +71,56 @@ if [[ "$REMOVE_ALL" -eq 1 ]]; then
          "$HOME/.agents/skills/colab-gpu" "$HOME/.codex/skills/colab-gpu" "$HOME/.claude/skills/colab-gpu"
   for jf in "$HOME/.gemini/config/mcp_config.json" "$HOME/.cursor/mcp.json"; do
     if [[ -f "$jf" && -n "$PYTHON_BIN" ]]; then
-      "$PYTHON_BIN" - "$jf" <<'PY'
-import json, sys
+      "$PYTHON_BIN" - "$jf" "$INSTALL_DIR" "${GEMINI_APP_DC_PORT:-18765}" <<'PY'
+import json, re, shutil, sys
 from pathlib import Path
-p = Path(sys.argv[1])
+p, install_dir, port = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 try:
     d = json.loads(p.read_text(encoding="utf-8"))
 except Exception:
     sys.exit(0)
+servers = d.get("mcpServers") if isinstance(d, dict) else None
+if not isinstance(servers, dict):
+    sys.exit(0)
+
+def _is_geminidock_dc(entry):
+    if not isinstance(entry, dict):
+        return False
+    url = str(entry.get("url") or "").strip()
+    cmd = str(entry.get("command") or "")
+    args = [str(a) for a in (entry.get("args") or [])] if isinstance(entry.get("args"), list) else []
+    managed_url = url in {f"http://127.0.0.1:{port}/mcp", "http://127.0.0.1:18765/mcp"} or bool(
+        re.fullmatch(r"http://127\.0\.0\.1:\d+/mcp/?", url) and isinstance(entry.get("headers"), dict) and "Authorization" in entry["headers"]
+    )
+    managed_bridge = any((install_dir in s or "mcp-gateway/dc-bridge.sh" in s) for s in [cmd, *args])
+    return managed_url or managed_bridge
+
 changed = False
-for k in ("gemini-app", "desktop-commander", "colab-mcp"):
-    if isinstance(d, dict) and isinstance(d.get("mcpServers"), dict) and k in d["mcpServers"]:
-        del d["mcpServers"][k]
+for k in ("gemini-app", "colab-mcp"):
+    if k in servers:
+        del servers[k]
         changed = True
+if "desktop-commander" in servers and _is_geminidock_dc(servers["desktop-commander"]):
+    del servers["desktop-commander"]
+    changed = True
 if changed:
+    shutil.copy2(p, p.with_suffix(".json.bak"))
     p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
     fi
   done
   if [[ -f "$HOME/.codex/config.toml" && -n "$PYTHON_BIN" ]]; then
     "$PYTHON_BIN" - "$HOME/.codex/config.toml" <<'PY'
-import re, sys
+import re, shutil, sys
 from pathlib import Path
 p = Path(sys.argv[1])
 t = p.read_text(encoding="utf-8")
-nt = re.sub(r"(?ms)\n?\[mcp_servers\.gemini-app\]\s*\n.*?(?=^\[|\Z)", "", t)
-nt = re.sub(r"(?ms)\n?\[mcp_servers\.colab-mcp\]\s*\n.*?(?=^\[|\Z)", "", nt)
+nt = re.sub(r'(?ms)\n?\[mcp_servers\.(?:"gemini-app"|gemini-app)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)', "", t)
+nt = re.sub(r'(?ms)\n?\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)', "", nt)
 if nt != t:
-    p.write_text(nt.rstrip() + "\n", encoding="utf-8")
+    shutil.copy2(p, p.with_suffix(".toml.bak"))
+    cleaned = re.sub(r"\n{3,}", "\n\n", nt).strip()
+    p.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
 PY
   fi
   if command -v claude >/dev/null 2>&1; then

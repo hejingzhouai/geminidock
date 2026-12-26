@@ -137,10 +137,11 @@ import re, shutil, sys
 from pathlib import Path
 p = Path(sys.argv[1])
 t = p.read_text(encoding="utf-8")
-nt = re.sub(r"(?ms)\n?\[mcp_servers\.colab-mcp\]\s*\n.*?(?=^\[|\Z)", "", t)
+nt = re.sub(r'(?ms)\n?\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)', "", t)
 if nt != t:
     shutil.copy2(p, p.with_suffix(".toml.bak"))
-    p.write_text(nt.rstrip() + "\n", encoding="utf-8")
+    cleaned = re.sub(r"\n{3,}", "\n\n", nt).strip()
+    p.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
 PY
   fi
 
@@ -346,7 +347,10 @@ if cfg_path.is_file():
             raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+    data["mcpServers"] = servers
 servers["colab-mcp"] = {
     "command": py_bin,
     "args": [bridge_path],
@@ -379,17 +383,17 @@ setup_codex() {
   fi
   mkdir -p "$(dirname "$cfg")"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$BRIDGE_DST" "$MCP_PATH_ENV" "$COLAB_BIN" "$CLI_BIN" <<'PY'
-import re, shutil, sys
+import json, re, shutil, sys
 from pathlib import Path
 
 cfg_path, py_bin, bridge_path, env_path, colab_bin, cli_bin = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 block = (
     "[mcp_servers.colab-mcp]\n"
-    f'command = "{py_bin}"\n'
-    f'args = ["{bridge_path}"]\n'
+    f"command = {json.dumps(py_bin)}\n"
+    f"args = [{json.dumps(bridge_path)}]\n"
     "startup_timeout_sec = 30\n"
     "tool_timeout_sec = 900\n"
-    f'env = {{ PATH = "{env_path}", GEMINIDOCK_COLAB_CLI_BIN = "{cli_bin}", GEMINIDOCK_COLAB_MCP_BIN = "{colab_bin}" }}\n'
+    f"env = {{ PATH = {json.dumps(env_path)}, GEMINIDOCK_COLAB_CLI_BIN = {json.dumps(cli_bin)}, GEMINIDOCK_COLAB_MCP_BIN = {json.dumps(colab_bin)} }}\n"
 )
 
 if cfg_path.is_file():
@@ -398,9 +402,17 @@ if cfg_path.is_file():
 else:
     text = ""
 
-pattern = re.compile(r"(?ms)^\[mcp_servers\.colab-mcp\]\s*\n.*?(?=^\[|\Z)")
+pattern = re.compile(r'(?ms)^\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)')
 if pattern.search(text):
-    new_text = pattern.sub(block + "\n", text, count=1)
+    replaced = [False]
+
+    def _replace_once(_match):
+        if not replaced[0]:
+            replaced[0] = True
+            return block + "\n"
+        return ""
+
+    new_text = re.sub(r"\n{3,}", "\n\n", pattern.sub(_replace_once, text)).rstrip() + "\n"
 else:
     sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
     new_text = text + sep + block
@@ -458,7 +470,10 @@ if cfg_path.is_file():
             raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+    data["mcpServers"] = servers
 servers["colab-mcp"] = {
     "command": py_bin,
     "args": [bridge_path],
