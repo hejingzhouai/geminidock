@@ -78,18 +78,29 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   rm -f "$PLIST_PATH"
   rm -rf "$MCP_DIR"
   if [[ -f "$MCP_CONFIG" ]]; then
-    "$PYTHON_BIN" - "$MCP_CONFIG" <<'PY'
-import json, sys
+    "$PYTHON_BIN" - "$MCP_CONFIG" "$MCP_DIR" "$PORT" <<'PY'
+import json, re, shutil, sys
 from pathlib import Path
-p = Path(sys.argv[1])
+p, mcp_dir, port = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 try:
     d = json.loads(p.read_text(encoding="utf-8"))
 except Exception:
     sys.exit(0)
-if isinstance(d, dict) and isinstance(d.get("mcpServers"), dict) and "desktop-commander" in d["mcpServers"]:
-    del d["mcpServers"]["desktop-commander"]
-    p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("✓ 已从 mcp_config.json 移除 desktop-commander")
+servers = d.get("mcpServers") if isinstance(d, dict) else None
+entry = servers.get("desktop-commander") if isinstance(servers, dict) else None
+if isinstance(entry, dict):
+    url = str(entry.get("url") or "").strip()
+    cmd = str(entry.get("command") or "")
+    args = [str(a) for a in (entry.get("args") or [])] if isinstance(entry.get("args"), list) else []
+    managed_url = url in {f"http://127.0.0.1:{port}/mcp", "http://127.0.0.1:18765/mcp"} or bool(
+        re.fullmatch(r"http://127\.0\.0\.1:\d+/mcp/?", url) and isinstance(entry.get("headers"), dict) and "Authorization" in entry["headers"]
+    )
+    managed_bridge = any((mcp_dir in s or "mcp-gateway/dc-bridge.sh" in s) for s in [cmd, *args])
+    if managed_url or managed_bridge:
+        shutil.copy2(p, p.with_suffix(".json.bak"))
+        del servers["desktop-commander"]
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print("✓ 已从 mcp_config.json 移除 GeminiDock 托管的 desktop-commander")
 PY
   fi
   echo "✓ desktop-commander MCP 网关已卸载"
@@ -314,14 +325,16 @@ api_key = sys.argv[3]
 data = {}
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
+    if not isinstance(data, dict):
         data = {}
 
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
 if not isinstance(servers, dict):
     servers = {}
     data["mcpServers"] = servers

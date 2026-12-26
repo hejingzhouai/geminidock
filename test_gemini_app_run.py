@@ -3835,6 +3835,140 @@ function run(argv) {
         finally:
             mod.run_helper_json = orig
 
+    def test_setup_and_uninstall_preserve_toml_subtables_null_mcpservers_and_user_dc(self):
+        """setup-agent.sh / uninstall.sh 应兼容 mcpServers=null、清理 Codex 子表防重复键、且卸载时不误删用户自有 desktop-commander。"""
+        setup_script = WORK_DIR / "scripts" / "setup-agent.sh"
+        uninstall_script = WORK_DIR / "uninstall.sh"
+        with tempfile.TemporaryDirectory(prefix="gapp-setup-hardening-") as td:
+            fake_home = Path(td)
+            agy_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+            cur_cfg = fake_home / ".cursor" / "mcp.json"
+            codex_cfg = fake_home / ".codex" / "config.toml"
+            agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cur_cfg.parent.mkdir(parents=True, exist_ok=True)
+            codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1) mcpServers 为 null 时不应抛 AttributeError，并保留其他顶层键
+            agy_cfg.write_text(json.dumps({"theme": "dark", "mcpServers": None}), encoding="utf-8")
+            cur_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "desktop-commander": {
+                                "command": "npx",
+                                "args": ["-y", "@wonderwhy-er/desktop-commander"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            codex_cfg.write_text(
+                '[mcp_servers.other]\ncommand = "other-bin"\n\n'
+                '[mcp_servers.gemini-app]\ncommand = "/old/python3"\nargs = ["/old/mcp.py"]\n\n'
+                '[mcp_servers.gemini-app.env]\nPATH = "/usr/bin"\n\n'
+                '[mcp_servers.gemini-app-custom]\ncommand = "keep-me"\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            fake_bin = fake_home / "fake-bin"
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            for stub_name in ("launchctl", "claude"):
+                stub = fake_bin / stub_name
+                stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env["HOME"] = str(fake_home)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["GEMINIDOCK_DIR"] = str(fake_home / ".local" / "share" / "geminidock")
+
+            p_agy = subprocess.run(["bash", str(setup_script), "--agent", "antigravity"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_agy.returncode, 0, (p_agy.stdout, p_agy.stderr))
+            d_agy = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(d_agy["theme"], "dark")
+            self.assertIn("gemini-app", d_agy["mcpServers"])
+
+            # 2) Codex 更新应移除旧 [mcp_servers.gemini-app.env] 子表（避免与行内 env 冲突），且不伤同名 prefix 的其他配置
+            p_codex = subprocess.run(["bash", str(setup_script), "--agent", "codex", "--no-agents-md"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_codex.returncode, 0, (p_codex.stdout, p_codex.stderr))
+            toml_after_setup = codex_cfg.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.gemini-app]", toml_after_setup)
+            self.assertNotIn("[mcp_servers.gemini-app.env]", toml_after_setup)
+            self.assertIn("[mcp_servers.other]", toml_after_setup)
+            self.assertIn("[mcp_servers.gemini-app-custom]", toml_after_setup)
+            if sys.version_info >= (3, 11):
+                import tomllib
+                parsed = tomllib.loads(toml_after_setup)
+                self.assertIn("gemini-app", parsed["mcp_servers"])
+                self.assertIn("gemini-app-custom", parsed["mcp_servers"])
+
+            # 3) 卸载 --all：应移除 GeminiDock 托管的网关 desktop-commander 与 Codex 子表，同时保留用户自有 desktop-commander
+            d_agy["mcpServers"]["desktop-commander"] = {
+                "url": "http://127.0.0.1:18765/mcp",
+                "headers": {"Authorization": "Bearer test-token"},
+            }
+            d_agy["mcpServers"]["colab-mcp"] = {"command": "/usr/bin/python3", "args": ["bridge.py"]}
+            agy_cfg.write_text(json.dumps(d_agy), encoding="utf-8")
+            codex_cfg.write_text(
+                toml_after_setup
+                + '\n[mcp_servers.colab-mcp]\ncommand = "/usr/bin/python3"\n\n'
+                + '[mcp_servers.colab-mcp.env]\nPATH = "/usr/bin"\n',
+                encoding="utf-8",
+            )
+
+            p_un = subprocess.run(["bash", str(uninstall_script), "--all"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_un.returncode, 0, (p_un.stdout, p_un.stderr))
+
+            d_agy_after = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("gemini-app", d_agy_after["mcpServers"])
+            self.assertNotIn("colab-mcp", d_agy_after["mcpServers"])
+            self.assertNotIn("desktop-commander", d_agy_after["mcpServers"])
+
+            d_cur_after = json.loads(cur_cfg.read_text(encoding="utf-8"))
+            self.assertIn("desktop-commander", d_cur_after["mcpServers"])
+            self.assertEqual(d_cur_after["mcpServers"]["desktop-commander"]["command"], "npx")
+
+            toml_after_un = codex_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.gemini-app]", toml_after_un)
+            self.assertNotIn("[mcp_servers.colab-mcp]", toml_after_un)
+            self.assertNotIn("[mcp_servers.colab-mcp.env]", toml_after_un)
+            self.assertIn("[mcp_servers.other]", toml_after_un)
+            self.assertIn("[mcp_servers.gemini-app-custom]", toml_after_un)
+            self.assertTrue(codex_cfg.with_suffix(".toml.bak").is_file())
+            self.assertTrue(agy_cfg.with_suffix(".json.bak").is_file())
+
+            # 4) setup-colab.sh --uninstall 同样应清理 [mcp_servers.colab-mcp.env] 子表
+            colab_script = WORK_DIR / "setup-colab.sh"
+            codex_cfg.write_text(
+                '[mcp_servers.other]\ncommand = "other-bin"\n\n'
+                '[mcp_servers.colab-mcp]\ncommand = "/usr/bin/python3"\n\n'
+                '[mcp_servers.colab-mcp.env]\nPATH = "/usr/bin"\n',
+                encoding="utf-8",
+            )
+            p_cu = subprocess.run(["bash", str(colab_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_cu.returncode, 0, (p_cu.stdout, p_cu.stderr))
+            toml_after_cu = codex_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.colab-mcp]", toml_after_cu)
+            self.assertNotIn("[mcp_servers.colab-mcp.env]", toml_after_cu)
+            self.assertIn("[mcp_servers.other]", toml_after_cu)
+
+            # 5) setup-mcp.sh --uninstall 仅移除 GeminiDock 托管的网关条目，保留用户自有 desktop-commander
+            mcp_script = WORK_DIR / "setup-mcp.sh"
+            agy_cfg.write_text(
+                json.dumps({"mcpServers": {"desktop-commander": {"command": "npx", "args": ["-y", "@wonderwhy-er/desktop-commander"]}}}),
+                encoding="utf-8",
+            )
+            p_mu_keep = subprocess.run(["bash", str(mcp_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_mu_keep.returncode, 0, (p_mu_keep.stdout, p_mu_keep.stderr))
+            self.assertIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
+
+            agy_cfg.write_text(
+                json.dumps({"mcpServers": {"desktop-commander": {"url": "http://127.0.0.1:18765/mcp", "headers": {"Authorization": "Bearer k"}}}}),
+                encoding="utf-8",
+            )
+            p_mu_rm = subprocess.run(["bash", str(mcp_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_mu_rm.returncode, 0, (p_mu_rm.stdout, p_mu_rm.stderr))
+            self.assertNotIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
+
     def test_setup_agent_handles_empty_and_invalid_mcp_json(self):
         """setup-agent.sh 遇到空的 Antigravity/Cursor MCP 配置文件应视为空对象，遇损坏 JSON 应保留备份并明确报错。"""
         setup_script = WORK_DIR / "scripts" / "setup-agent.sh"
