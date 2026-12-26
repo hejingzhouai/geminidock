@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import concurrent.futures
+import glob
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -183,11 +185,29 @@ def _read_json_safe(path: Path) -> dict:
         return {}
 
 
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _is_safe_task_token(tid: str) -> bool:
+    return bool(tid) and tid not in (".", "..") and "/" not in tid and "\\" not in tid and "\x00" not in tid
+
+
+def _is_within_dir(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().parent == root
+    except OSError:
+        return False
+
+
 def _find_task_by_pid(pid: int) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
         return {}
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
         data = _read_json_safe(path)
         if data.get("pid") == pid:
             return data
@@ -198,7 +218,7 @@ def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not result_path:
         return ""
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
         data = _read_json_safe(path)
         if data.get("result_path") == result_path and data.get("conv_id"):
             return str(data["conv_id"])
@@ -234,9 +254,11 @@ def _resolve_timeout_minutes(args: dict) -> float:
         raw = args.get("timeout")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return 15.0
+    if isinstance(raw, bool):
+        raise ValueError("timeout/timeout_min 不能为布尔值")
     val = float(raw)
-    if val <= 0:
-        raise ValueError("timeout/timeout_min 必须大于 0")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("timeout/timeout_min 必须为大于 0 的有限数值")
     return val
 
 
@@ -244,7 +266,41 @@ def _resolve_wait_seconds(args: dict) -> float:
     raw = args.get("wait_seconds")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return DEFAULT_WAIT_SECONDS
-    return float(raw)
+    if isinstance(raw, bool):
+        raise ValueError("wait_seconds 不能为布尔值")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0:
+        raise ValueError("wait_seconds 必须为非负有限数值")
+    return val
+
+
+def _resolve_bool_arg(args: dict, key: str, default: bool = False) -> bool:
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no", ""):
+            return False
+        raise ValueError(f"布尔参数 {key} 取值无效: {raw!r}")
+    raise ValueError(f"参数 {key} 必须为布尔值")
+
+
+def _optional_str_arg(args: dict, key: str, *, allow_int: bool = False) -> str:
+    raw = args.get(key)
+    if raw is None:
+        return ""
+    if isinstance(raw, bool):
+        raise ValueError(f"参数 {key} 不能为布尔值")
+    if allow_int and isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, str):
+        return raw
+    raise ValueError(f"参数 {key} 必须为字符串")
 
 
 def _require_str_arg(args: dict, key: str) -> str:
@@ -390,14 +446,24 @@ def _find_task_by_id(tid: str) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not tid:
         return {}
-    exact = tasks_dir / f"{tid}.json"
-    if exact.is_file():
-        return _read_json_safe(exact)
-    for path in sorted(tasks_dir.glob(f"{tid}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        data = _read_json_safe(path)
-        if str(data.get("task_id") or "") == tid:
-            return data
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    try:
+        tasks_root = tasks_dir.resolve()
+    except OSError:
+        return {}
+    if _is_safe_task_token(tid):
+        exact = tasks_dir / f"{tid}.json"
+        if exact.is_file() and _is_within_dir(exact, tasks_root):
+            return _read_json_safe(exact)
+        escaped = glob.escape(tid)
+        for path in sorted(tasks_dir.glob(f"{escaped}*.json"), key=_safe_mtime, reverse=True):
+            if not _is_within_dir(path, tasks_root):
+                continue
+            data = _read_json_safe(path)
+            if str(data.get("task_id") or "") == tid:
+                return data
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
+        if not _is_within_dir(path, tasks_root):
+            continue
         data = _read_json_safe(path)
         if str(data.get("task_id") or "") == tid or str(data.get("pid") or "") == tid:
             return data
@@ -457,12 +523,22 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
 
 
 def handle_request(req: dict) -> dict | None:
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: request must be an object"}}
+
     method = req.get("method")
     req_id = req.get("id")
-    params = req.get("params") or {}
+    raw_params = req.get("params")
 
     if method == "notifications/initialized" or req_id is None:
         return None
+
+    if raw_params is None:
+        params = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
     if method == "initialize":
         return {
@@ -493,9 +569,9 @@ def handle_request(req: dict) -> dict | None:
                     _require_str_arg(args, "dir"),
                     _require_str_arg(args, "brief_text"),
                     _resolve_timeout_minutes(args),
-                    background=bool(args.get("background", False)),
+                    background=_resolve_bool_arg(args, "background", False),
                     wait_seconds=_resolve_wait_seconds(args),
-                    model=str(args.get("model") or ""),
+                    model=_optional_str_arg(args, "model"),
                 )
             elif name == "followup":
                 res = _run_dispatch(
@@ -503,14 +579,14 @@ def handle_request(req: dict) -> dict | None:
                     _require_str_arg(args, "text"),
                     _resolve_timeout_minutes(args),
                     conv_id=_require_str_arg(args, "conv_id"),
-                    background=bool(args.get("background", False)),
+                    background=_resolve_bool_arg(args, "background", False),
                     wait_seconds=_resolve_wait_seconds(args),
-                    model=str(args.get("model") or ""),
+                    model=_optional_str_arg(args, "model"),
                 )
             elif name == "status":
                 res = _run_status(
-                    bool(args.get("all", False)),
-                    task_id=str(args.get("task_id") or ""),
+                    _resolve_bool_arg(args, "all", False),
+                    task_id=_optional_str_arg(args, "task_id", allow_int=True),
                 )
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
@@ -551,6 +627,9 @@ def main() -> int:
                 req = json.loads(line)
             except json.JSONDecodeError as exc:
                 _emit_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                continue
+            if not isinstance(req, dict):
+                _emit_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: request must be an object"}})
                 continue
             method = req.get("method")
             if method == "tools/call":
