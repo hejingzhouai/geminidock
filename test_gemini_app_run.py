@@ -3690,6 +3690,65 @@ function run(argv) {
             if t["name"] in ("dispatch", "followup"):
                 self.assertIn("model", t["inputSchema"]["properties"])
                 self.assertNotIn("model", t["inputSchema"]["required"])
+                self.assertIn("fresh", t["inputSchema"]["properties"])
+                self.assertNotIn("fresh", t["inputSchema"]["required"])
+
+    def test_fresh_flag_forces_new_conv_from_first_dispatch(self):
+        """传 --fresh 时从第一次派发起 force_new_conv=True：不挑旧槽、排除池内会话、开启 --allow-folder-menu 且跳过候选预检。"""
+        mount = os.path.realpath(str(self.parent_a))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_idle": {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_CONV_ID": "sidebar.conversation.c_fresh_new"},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        dispatches = [r for r in logs if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertEqual(dispatches[0]["preferred_convs"], [])
+        self.assertIn("sidebar.conversation.c_idle", dispatches[0]["excluded_convs"])
+        self.assertTrue(dispatches[0]["allow_folder_menu"])
+        prechecks = [r for r in logs if r["cmd"] == "conv-status"]
+        self.assertEqual(prechecks, [], prechecks)
+
+    def test_without_fresh_flag_reuses_idle_pool_slot_as_before(self):
+        """不传 --fresh 时保持原有行为：复用池内同目录空闲槽位且不自动开 --allow-folder-menu。"""
+        mount = os.path.realpath(str(self.parent_a))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_idle": {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_CONV_ID": "sidebar.conversation.c_idle"},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertEqual(dispatches[0]["preferred_convs"], ["sidebar.conversation.c_idle"])
+        self.assertNotIn("sidebar.conversation.c_idle", dispatches[0]["excluded_convs"])
+        self.assertFalse(dispatches[0]["allow_folder_menu"])
 
     def test_pool_all_busy_stops_after_max_retries(self):
         """Issue #10: 连续 pool_all_busy 达到最大重试上限后应快速退出 13，避免死循环高频扫侧边栏。"""

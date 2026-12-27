@@ -45,6 +45,7 @@ if "FAIL_FAST" in brief_text:
 
 model_val = arg_val("--model")
 timeout_val = arg_val("--timeout")
+fresh_flag = "--fresh" in args
 
 task_id = f"T-{os.getpid()}"
 task_path = state_dir / "tasks" / f"{task_id}-{os.getpid()}.json"
@@ -67,7 +68,7 @@ if "SLOW" in brief_text:
 if "NOISY_STDERR" in brief_text:
     sys.stderr.write("[gemini-app-run] 模拟尾部 stderr 日志\\n")
 
-res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
+res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\nfresh={int(fresh_flag)}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
 meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
@@ -107,11 +108,17 @@ class McpServerTests(unittest.TestCase):
 
     def test_tools_list_schema(self) -> None:
         resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        tools = {t["name"]: set(t["inputSchema"]["properties"].keys()) for t in resp["result"]["tools"]}
+        tools_by_name = {t["name"]: t for t in resp["result"]["tools"]}
+        tools = {name: set(t["inputSchema"]["properties"].keys()) for name, t in tools_by_name.items()}
         self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status"})
-        self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["dispatch"]))
-        self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["followup"]))
+        self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "fresh", "background", "wait_seconds"}.issubset(tools["dispatch"]))
+        self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "fresh", "background", "wait_seconds"}.issubset(tools["followup"]))
         self.assertTrue({"all", "task_id"}.issubset(tools["status"]))
+        for name in ("dispatch", "followup"):
+            fresh_prop = tools_by_name[name]["inputSchema"]["properties"]["fresh"]
+            self.assertEqual(fresh_prop.get("type"), "boolean")
+            self.assertIs(fresh_prop.get("default"), False)
+            self.assertNotIn("fresh", tools_by_name[name]["inputSchema"]["required"])
 
     def test_sync_fast_task_returns_done(self) -> None:
         res = mcp_server._run_dispatch(str(self.tmp), "FAST_TASK", 5, wait_seconds=5)
@@ -350,6 +357,65 @@ class McpServerTests(unittest.TestCase):
             }
         )
         self.assertEqual(bad_req["error"]["code"], -32602, bad_req)
+
+    def test_fresh_param_forwarding_and_default(self) -> None:
+        """传 fresh=true 时命令行含 --fresh；不传或传 false/null 时不加 --fresh，保持向后兼容。"""
+        resp_fresh = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch",
+                    "arguments": {
+                        "dir": str(self.tmp),
+                        "brief_text": "FAST_TASK",
+                        "fresh": True,
+                        "wait_seconds": 5,
+                    },
+                },
+            }
+        )
+        self.assertFalse(resp_fresh["result"].get("isError"), resp_fresh)
+        data_fresh = json.loads(resp_fresh["result"]["content"][0]["text"])
+        self.assertEqual(data_fresh["status"], "done")
+        self.assertIn("fresh=1", data_fresh["result"])
+
+        resp_followup_fresh = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "followup",
+                    "arguments": {
+                        "conv_id": "conv.mock.123",
+                        "dir": str(self.tmp),
+                        "text": "FAST_TASK",
+                        "fresh": True,
+                        "wait_seconds": 5,
+                    },
+                },
+            }
+        )
+        self.assertFalse(resp_followup_fresh["result"].get("isError"), resp_followup_fresh)
+        data_followup_fresh = json.loads(resp_followup_fresh["result"]["content"][0]["text"])
+        self.assertIn("fresh=1", data_followup_fresh["result"])
+
+        for req_id, extra_args in ((33, {}), (34, {"fresh": False}), (35, {"fresh": None})):
+            args = {"dir": str(self.tmp), "brief_text": "FAST_TASK", "wait_seconds": 5}
+            args.update(extra_args)
+            resp_default = mcp_server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": "dispatch", "arguments": args},
+                }
+            )
+            self.assertFalse(resp_default["result"].get("isError"), resp_default)
+            data_default = json.loads(resp_default["result"]["content"][0]["text"])
+            self.assertIn("fresh=0", data_default["result"])
 
 
 if __name__ == "__main__":
