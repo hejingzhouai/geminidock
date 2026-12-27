@@ -2811,7 +2811,7 @@ def cmd_run(args) -> int:
         found, rec_cid, rec_data = recover_task_conv_by_task_id(
             task_id,
             mount_dir=target_mount_for_wait,
-            timeout_sec=min(20.0, max(2.0, get_helper_call_timeout_sec())),
+            timeout_sec=20.0,
         )
         if found and rec_cid:
             with fair_lock("recover-conv-lease", LOCK_PRIORITY_HIGH, wait_sec=5.0) as r_locked:

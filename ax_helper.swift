@@ -4849,10 +4849,26 @@ if cmd == "find-task-conv" {
         }
     }
 
+    let taskPathMarker = ".gemini-task/\(taskId)/"
+    func bodyMatchesTaskId(_ text: String) -> Bool {
+        if text.contains(taskPathMarker) { return true }
+        var searchStart = text.startIndex
+        while let range = text.range(of: taskId, range: searchStart..<text.endIndex) {
+            let afterOk: Bool = {
+                if range.upperBound == text.endIndex { return true }
+                let ch = text[range.upperBound]
+                return !(ch.isLetter || ch.isNumber || ch == "-" || ch == "_")
+            }()
+            if afterOk { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
     // 1) 零点击优先检查当前已打开会话正文
     var curTexts: [String] = []
     collectNonSidebarTexts(mw, maxDepth: 20, out: &curTexts)
-    if curTexts.joined(separator: "\n").contains(taskId) {
+    if bodyMatchesTaskId(curTexts.joined(separator: "\n")) {
         if let hit = selectedItem ?? items.first {
             let busyNow = isSidebarItemBusy(hit.desc) || (findStopButton(mw) != nil)
             emitAndExit(JSONResult(
@@ -4871,7 +4887,7 @@ if cmd == "find-task-conv" {
 
     // 2) 零点击检查侧栏标题/描述是否直接含 task_id
     for it in items.prefix(maxScan) {
-        if it.desc.contains(taskId) {
+        if bodyMatchesTaskId(it.desc) {
             emitAndExit(JSONResult(
                 ok: true,
                 code: 0,
@@ -4910,7 +4926,7 @@ if cmd == "find-task-conv" {
         if let w2 = getMainWindow(axApp) {
             var bodyTexts: [String] = []
             collectNonSidebarTexts(w2, maxDepth: 20, out: &bodyTexts)
-            if bodyTexts.joined(separator: "\n").contains(taskId) {
+            if bodyMatchesTaskId(bodyTexts.joined(separator: "\n")) {
                 let busyNow = isSidebarItemBusy(cand.desc) || (findStopButton(w2) != nil)
                 emitAndExit(JSONResult(
                     ok: true,
