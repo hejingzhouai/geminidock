@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 ]]; then echo "错误：--agent 需要指定目标" >&2; exit 2; fi
       AGENT="$2"; shift 2 ;;
     --prefix)
-      if [[ $# -lt 2 ]]; then echo "错误：--prefix 需要指定目录" >&2; exit 2; fi
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then echo "错误：--prefix 需要指定非空目录" >&2; exit 2; fi
       INSTALL_DIR="$2"; shift 2 ;;
     --headless-only) HEADLESS_ONLY=1; shift ;;
     --upgrade) UPGRADE=1; shift ;;
@@ -52,21 +52,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COLAB_DIR="$INSTALL_DIR/colab-mcp"
-VENV_DIR="$COLAB_DIR/.venv"
-CLI_VENV_DIR="$COLAB_DIR/.cli-venv"
-COLAB_BIN="$VENV_DIR/bin/colab-mcp"
-CLI_BIN="$CLI_VENV_DIR/bin/colab"
-CLI_LINK="$HOME/.local/bin/colab"
-BRIDGE_SRC="$SCRIPT_DIR/colab_mcp_bridge.py"
-BRIDGE_DST="$INSTALL_DIR/colab_mcp_bridge.py"
-SKILL_SRC="$SCRIPT_DIR/skills/colab-gpu"
-if [[ ! -d "$SKILL_SRC" && -d "$INSTALL_DIR/skills/colab-gpu" ]]; then
-  SKILL_SRC="$INSTALL_DIR/skills/colab-gpu"
-fi
-if [[ ! -f "$BRIDGE_SRC" && -f "$BRIDGE_DST" ]]; then
-  BRIDGE_SRC="$BRIDGE_DST"
-fi
 
 resolve_python3() {
   for p in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
@@ -90,6 +75,38 @@ resolve_uv() {
 }
 
 PYTHON_BIN="$(resolve_python3)"
+INSTALL_DIR="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$INSTALL_DIR")"
+HOME_REAL="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME")"
+is_unsafe_target_dir() {
+  local d="$1"
+  case "$d" in
+    ""|"/"|"$HOME"|"$HOME_REAL"|"$HOME/.local"|"$HOME/.local/bin"|"$HOME/.local/share"|"$HOME_REAL/.local"|"$HOME_REAL/.local/bin"|"$HOME_REAL/.local/share"|"$HOME/Library"|"$HOME/Library/"*|"$HOME_REAL/Library"|"$HOME_REAL/Library/"*|"$HOME/Desktop"|"$HOME/Documents"|"$HOME/Downloads"|"/Users"|"/Applications"|"/tmp"|"/private/tmp"|"/usr"|"/usr/local"|"/opt"|"/opt/homebrew"|"/etc"|"/var"|"/Library"|"/System"|"/private"|"/bin"|"/sbin")
+      return 0 ;;
+  esac
+  if [[ "$d" =~ ^/Users/[^/]+$ ]]; then
+    return 0
+  fi
+  return 1
+}
+if is_unsafe_target_dir "$INSTALL_DIR"; then
+  echo "错误：安装目录不安全，请指定独立子目录（当前: ${INSTALL_DIR}）" >&2
+  exit 2
+fi
+COLAB_DIR="$INSTALL_DIR/colab-mcp"
+VENV_DIR="$COLAB_DIR/.venv"
+CLI_VENV_DIR="$COLAB_DIR/.cli-venv"
+COLAB_BIN="$VENV_DIR/bin/colab-mcp"
+CLI_BIN="$CLI_VENV_DIR/bin/colab"
+CLI_LINK="$HOME/.local/bin/colab"
+BRIDGE_SRC="$SCRIPT_DIR/colab_mcp_bridge.py"
+BRIDGE_DST="$INSTALL_DIR/colab_mcp_bridge.py"
+SKILL_SRC="$SCRIPT_DIR/skills/colab-gpu"
+if [[ ! -d "$SKILL_SRC" && -d "$INSTALL_DIR/skills/colab-gpu" ]]; then
+  SKILL_SRC="$INSTALL_DIR/skills/colab-gpu"
+fi
+if [[ ! -f "$BRIDGE_SRC" && -f "$BRIDGE_DST" ]]; then
+  BRIDGE_SRC="$BRIDGE_DST"
+fi
 MCP_PATH_ENV="$(dirname "${PYTHON_BIN}"):/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
@@ -109,6 +126,11 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
       rm -f "$CLI_LINK"
     fi
   fi
+  if [[ -d "$COLAB_DIR" ]] && [[ -n "$(ls -A "$COLAB_DIR" 2>/dev/null || true)" ]] && \
+     [[ ! -d "$COLAB_DIR/.cli-venv" && ! -d "$COLAB_DIR/.venv" && ! -e "$COLAB_DIR/run-colab-mcp.sh" ]]; then
+    echo "错误：目录 ${COLAB_DIR} 不包含 Colab 扩展特征文件，为防止误删已中止卸载。" >&2
+    exit 2
+  fi
   rm -rf "$COLAB_DIR"
   rm -f "$BRIDGE_DST"
   rm -rf "$HOME/.agents/skills/colab-gpu" "$HOME/.codex/skills/colab-gpu" "$HOME/.claude/skills/colab-gpu"
@@ -116,31 +138,61 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   for jf in "$HOME/.gemini/config/mcp_config.json" "$HOME/.cursor/mcp.json"; do
     if [[ -f "$jf" ]]; then
       "$PYTHON_BIN" - "$jf" <<'PY'
-import json, shutil, sys
+import json, os, shutil, stat, sys
 from pathlib import Path
 p = Path(sys.argv[1])
+target = p.resolve() if p.is_symlink() else p
 try:
-    d = json.loads(p.read_text(encoding="utf-8"))
+    d = json.loads(target.read_text(encoding="utf-8"))
 except Exception:
     sys.exit(0)
 if isinstance(d, dict) and isinstance(d.get("mcpServers"), dict) and "colab-mcp" in d["mcpServers"]:
-    shutil.copy2(p, p.with_suffix(".json.bak"))
+    shutil.copy2(target, target.with_suffix(".json.bak"))
     del d["mcpServers"]["colab-mcp"]
-    p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    mode = stat.S_IMODE(target.stat().st_mode)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(d, ensure_ascii=False, indent=2) + "\n")
+        os.chmod(tmp, mode)
+        tmp.replace(target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 PY
     fi
   done
 
   if [[ -f "$HOME/.codex/config.toml" ]]; then
     "$PYTHON_BIN" - "$HOME/.codex/config.toml" <<'PY'
-import re, shutil, sys
+import os, re, shutil, stat, sys
 from pathlib import Path
 p = Path(sys.argv[1])
-t = p.read_text(encoding="utf-8")
-nt = re.sub(r"(?ms)\n?\[mcp_servers\.colab-mcp\]\s*\n.*?(?=^\[|\Z)", "", t)
+target = p.resolve() if p.is_symlink() else p
+t = target.read_text(encoding="utf-8")
+nt = re.sub(r'(?ms)\n?\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)', "", t)
 if nt != t:
-    shutil.copy2(p, p.with_suffix(".toml.bak"))
-    p.write_text(nt.rstrip() + "\n", encoding="utf-8")
+    shutil.copy2(target, target.with_suffix(".toml.bak"))
+    cleaned = re.sub(r"\n{3,}", "\n\n", nt).strip()
+    out_text = (cleaned + "\n") if cleaned else ""
+    mode = stat.S_IMODE(target.stat().st_mode)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(out_text)
+        os.chmod(tmp, mode)
+        tmp.replace(target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 PY
   fi
 
@@ -247,15 +299,22 @@ else
     fi
   fi
 
-  cat > "$COLAB_DIR/run-colab-mcp.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="${MCP_PATH_ENV}:\${PATH:-}"
-export GEMINIDOCK_COLAB_CLI_BIN="${CLI_BIN}"
-export GEMINIDOCK_COLAB_MCP_BIN="${COLAB_BIN}"
-exec "${PYTHON_BIN}" "${BRIDGE_DST}" "\$@"
-EOF
-  chmod +x "$COLAB_DIR/run-colab-mcp.sh"
+  "$PYTHON_BIN" - "$COLAB_DIR/run-colab-mcp.sh" "$MCP_PATH_ENV" "$CLI_BIN" "$COLAB_BIN" "$PYTHON_BIN" "$BRIDGE_DST" <<'PY'
+import os, shlex, sys
+from pathlib import Path
+out_p, env_path, cli_bin, colab_bin, py_bin, bridge_dst = sys.argv[1:7]
+content = (
+    "#!/usr/bin/env bash\n"
+    "set -euo pipefail\n"
+    f"export PATH={shlex.quote(env_path)}:\"${{PATH:-}}\"\n"
+    f"export GEMINIDOCK_COLAB_CLI_BIN={shlex.quote(cli_bin)}\n"
+    f"export GEMINIDOCK_COLAB_MCP_BIN={shlex.quote(colab_bin)}\n"
+    f"exec {shlex.quote(py_bin)} {shlex.quote(bridge_dst)} \"$@\"\n"
+)
+p = Path(out_p)
+p.write_text(content, encoding="utf-8")
+os.chmod(p, 0o755)
+PY
   echo "✓ 本地 Colab 双模式运行时与桥接脚本就绪"
 
   echo "正在验证 colab-mcp 桥接层 stdio 握手..."
@@ -332,21 +391,27 @@ setup_antigravity() {
   fi
   mkdir -p "$(dirname "$cfg")"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$BRIDGE_DST" "$MCP_PATH_ENV" "$COLAB_BIN" "$CLI_BIN" <<'PY'
-import json, shutil, sys
+import json, os, shutil, stat, sys
 from pathlib import Path
 cfg_path, py_bin, bridge_path, env_path, colab_bin, cli_bin = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 data = {}
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    raw = cfg_path.read_text(encoding="utf-8").strip()
+orig_mode = None
+if target.is_file():
+    orig_mode = stat.S_IMODE(target.stat().st_mode)
+    shutil.copy2(target, target.with_suffix(".json.bak"))
+    raw = target.read_text(encoding="utf-8").strip()
     if raw:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {target.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+    data["mcpServers"] = servers
 servers["colab-mcp"] = {
     "command": py_bin,
     "args": [bridge_path],
@@ -356,7 +421,21 @@ servers["colab-mcp"] = {
         "GEMINIDOCK_COLAB_MCP_BIN": colab_bin,
     },
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+target.parent.mkdir(parents=True, exist_ok=True)
+mode = orig_mode if orig_mode is not None else 0o600
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}（重启 Antigravity 生效）"
 }
@@ -379,33 +458,58 @@ setup_codex() {
   fi
   mkdir -p "$(dirname "$cfg")"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$BRIDGE_DST" "$MCP_PATH_ENV" "$COLAB_BIN" "$CLI_BIN" <<'PY'
-import re, shutil, sys
+import json, os, re, shutil, stat, sys
 from pathlib import Path
 
 cfg_path, py_bin, bridge_path, env_path, colab_bin, cli_bin = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 block = (
     "[mcp_servers.colab-mcp]\n"
-    f'command = "{py_bin}"\n'
-    f'args = ["{bridge_path}"]\n'
+    f"command = {json.dumps(py_bin)}\n"
+    f"args = [{json.dumps(bridge_path)}]\n"
     "startup_timeout_sec = 30\n"
     "tool_timeout_sec = 900\n"
-    f'env = {{ PATH = "{env_path}", GEMINIDOCK_COLAB_CLI_BIN = "{cli_bin}", GEMINIDOCK_COLAB_MCP_BIN = "{colab_bin}" }}\n'
+    f"env = {{ PATH = {json.dumps(env_path)}, GEMINIDOCK_COLAB_CLI_BIN = {json.dumps(cli_bin)}, GEMINIDOCK_COLAB_MCP_BIN = {json.dumps(colab_bin)} }}\n"
 )
 
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.bak"))
-    text = cfg_path.read_text(encoding="utf-8")
+orig_mode = None
+if target.is_file():
+    orig_mode = stat.S_IMODE(target.stat().st_mode)
+    shutil.copy2(target, target.with_suffix(".toml.bak"))
+    text = target.read_text(encoding="utf-8")
 else:
     text = ""
 
-pattern = re.compile(r"(?ms)^\[mcp_servers\.colab-mcp\]\s*\n.*?(?=^\[|\Z)")
+pattern = re.compile(r'(?ms)^\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)')
 if pattern.search(text):
-    new_text = pattern.sub(block + "\n", text, count=1)
+    replaced = [False]
+
+    def _replace_once(_match):
+        if not replaced[0]:
+            replaced[0] = True
+            return block + "\n"
+        return ""
+
+    new_text = re.sub(r"\n{3,}", "\n\n", pattern.sub(_replace_once, text)).rstrip() + "\n"
 else:
     sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
     new_text = text + sep + block
 
-cfg_path.write_text(new_text, encoding="utf-8")
+target.parent.mkdir(parents=True, exist_ok=True)
+mode = orig_mode if orig_mode is not None else 0o600
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(new_text)
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
   echo "✓ 已写入 Codex MCP: ${cfg}（重启 Codex / ChatGPT 桌面端生效）"
 }
@@ -444,21 +548,27 @@ setup_cursor() {
   fi
   mkdir -p "$(dirname "$cfg")"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$BRIDGE_DST" "$MCP_PATH_ENV" "$COLAB_BIN" "$CLI_BIN" <<'PY'
-import json, shutil, sys
+import json, os, shutil, stat, sys
 from pathlib import Path
 cfg_path, py_bin, bridge_path, env_path, colab_bin, cli_bin = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 data = {}
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    raw = cfg_path.read_text(encoding="utf-8").strip()
+orig_mode = None
+if target.is_file():
+    orig_mode = stat.S_IMODE(target.stat().st_mode)
+    shutil.copy2(target, target.with_suffix(".json.bak"))
+    raw = target.read_text(encoding="utf-8").strip()
     if raw:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {target.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+    data["mcpServers"] = servers
 servers["colab-mcp"] = {
     "command": py_bin,
     "args": [bridge_path],
@@ -468,7 +578,21 @@ servers["colab-mcp"] = {
         "GEMINIDOCK_COLAB_MCP_BIN": colab_bin,
     },
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+target.parent.mkdir(parents=True, exist_ok=True)
+mode = orig_mode if orig_mode is not None else 0o600
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
 }

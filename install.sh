@@ -31,8 +31,8 @@ while [[ $# -gt 0 ]]; do
     --no-compile) NO_COMPILE=1; shift ;;
     --add-path) ADD_PATH=1; shift ;;
     --prefix)
-      if [[ $# -lt 2 ]]; then
-        echo "错误：--prefix 需要指定目录路径" >&2
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "错误：--prefix 需要指定非空目录路径" >&2
         exit 2
       fi
       INSTALL_DIR="$2"
@@ -100,6 +100,24 @@ fi
 PY_VER="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null || echo 'unknown')"
 echo "✓ 检测到 Python ${PY_VER} (${PYTHON_BIN})"
 
+INSTALL_DIR="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$INSTALL_DIR")"
+HOME_REAL="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME")"
+is_unsafe_target_dir() {
+  local d="$1"
+  case "$d" in
+    ""|"/"|"$HOME"|"$HOME_REAL"|"$HOME/.local"|"$HOME/.local/bin"|"$HOME/.local/share"|"$HOME_REAL/.local"|"$HOME_REAL/.local/bin"|"$HOME_REAL/.local/share"|"$HOME/Library"|"$HOME/Library/"*|"$HOME_REAL/Library"|"$HOME_REAL/Library/"*|"$HOME/Desktop"|"$HOME/Documents"|"$HOME/Downloads"|"/Users"|"/Applications"|"/tmp"|"/private/tmp"|"/usr"|"/usr/local"|"/opt"|"/opt/homebrew"|"/etc"|"/var"|"/Library"|"/System"|"/private"|"/bin"|"/sbin")
+      return 0 ;;
+  esac
+  if [[ "$d" =~ ^/Users/[^/]+$ ]]; then
+    return 0
+  fi
+  return 1
+}
+if is_unsafe_target_dir "$INSTALL_DIR"; then
+  echo "错误：安装目录不安全，请指定独立子目录（当前: ${INSTALL_DIR}）" >&2
+  exit 2
+fi
+
 if [[ ! -d "/Applications/Gemini.app" ]]; then
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] 提示：未检测到 /Applications/Gemini.app（正式使用前请安装 Gemini 桌面版）。"
@@ -163,8 +181,11 @@ else
     done
     for d in skills scripts examples docs; do
       if [[ -d "$SCRIPT_DIR/$d" ]]; then
+        TMP_SUBDIR="$INSTALL_DIR/.${d}.tmp.$$"
+        rm -rf "$TMP_SUBDIR"
+        cp -R "$SCRIPT_DIR/$d" "$TMP_SUBDIR"
         rm -rf "$INSTALL_DIR/$d"
-        cp -R "$SCRIPT_DIR/$d" "$INSTALL_DIR/$d"
+        mv "$TMP_SUBDIR" "$INSTALL_DIR/$d"
       fi
     done
   fi
@@ -192,12 +213,13 @@ if [[ "$HAS_SWIFTC" -eq 1 && "$NO_COMPILE" -eq 0 ]]; then
   else
     echo "检测到 swiftc，正在为 ${ARCH_NAME} 从源码编译 gemini-ax-helper..."
     TMP_HELPER="$INSTALL_DIR/.gemini-ax-helper.tmp.$$"
+    trap 'rm -f "${TMP_HELPER:-}"' EXIT
     rm -f "$TMP_HELPER"
     swiftc -O -framework Cocoa -framework ApplicationServices \
       "$INSTALL_DIR/ax_helper.swift" -o "$TMP_HELPER"
     chmod +x "$TMP_HELPER"
-    rm -f "$INSTALL_DIR/gemini-ax-helper"
     mv -f "$TMP_HELPER" "$INSTALL_DIR/gemini-ax-helper"
+    TMP_HELPER=""
     echo "✓ gemini-ax-helper (${ARCH_NAME}) 编译完成（本机干净构建，无 Gatekeeper 拦截）"
   fi
 else

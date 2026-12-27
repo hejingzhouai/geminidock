@@ -13,6 +13,7 @@ import os
 import plistlib
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3834,6 +3835,287 @@ function run(argv) {
             self.assertIn("120s", buf3.getvalue())
         finally:
             mod.run_helper_json = orig
+
+    def test_setup_and_uninstall_preserve_toml_subtables_null_mcpservers_and_user_dc(self):
+        """setup-agent.sh / uninstall.sh 应兼容 mcpServers=null、清理 Codex 子表防重复键、且卸载时不误删用户自有 desktop-commander。"""
+        setup_script = WORK_DIR / "scripts" / "setup-agent.sh"
+        uninstall_script = WORK_DIR / "uninstall.sh"
+        with tempfile.TemporaryDirectory(prefix="gapp-setup-hardening-") as td:
+            fake_home = Path(td)
+            agy_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+            cur_cfg = fake_home / ".cursor" / "mcp.json"
+            codex_cfg = fake_home / ".codex" / "config.toml"
+            agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cur_cfg.parent.mkdir(parents=True, exist_ok=True)
+            codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1) mcpServers 为 null 时不应抛 AttributeError，并保留其他顶层键
+            agy_cfg.write_text(json.dumps({"theme": "dark", "mcpServers": None}), encoding="utf-8")
+            cur_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "desktop-commander": {
+                                "command": "npx",
+                                "args": ["-y", "@wonderwhy-er/desktop-commander"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            codex_cfg.write_text(
+                '[mcp_servers.other]\ncommand = "other-bin"\n\n'
+                '[mcp_servers.gemini-app]\ncommand = "/old/python3"\nargs = ["/old/mcp.py"]\n\n'
+                '[mcp_servers.gemini-app.env]\nPATH = "/usr/bin"\n\n'
+                '[mcp_servers.gemini-app-custom]\ncommand = "keep-me"\n',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            fake_bin = fake_home / "fake-bin"
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            for stub_name in ("launchctl", "claude"):
+                stub = fake_bin / stub_name
+                stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env["HOME"] = str(fake_home)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["GEMINIDOCK_DIR"] = str(fake_home / ".local" / "share" / "geminidock")
+
+            p_agy = subprocess.run(["bash", str(setup_script), "--agent", "antigravity"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_agy.returncode, 0, (p_agy.stdout, p_agy.stderr))
+            d_agy = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(d_agy["theme"], "dark")
+            self.assertIn("gemini-app", d_agy["mcpServers"])
+
+            # 2) Codex 更新应移除旧 [mcp_servers.gemini-app.env] 子表（避免与行内 env 冲突），且不伤同名 prefix 的其他配置
+            p_codex = subprocess.run(["bash", str(setup_script), "--agent", "codex", "--no-agents-md"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_codex.returncode, 0, (p_codex.stdout, p_codex.stderr))
+            toml_after_setup = codex_cfg.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.gemini-app]", toml_after_setup)
+            self.assertNotIn("[mcp_servers.gemini-app.env]", toml_after_setup)
+            self.assertIn("[mcp_servers.other]", toml_after_setup)
+            self.assertIn("[mcp_servers.gemini-app-custom]", toml_after_setup)
+            if sys.version_info >= (3, 11):
+                import tomllib
+                parsed = tomllib.loads(toml_after_setup)
+                self.assertIn("gemini-app", parsed["mcp_servers"])
+                self.assertIn("gemini-app-custom", parsed["mcp_servers"])
+
+            # 3) 卸载 --all：应移除 GeminiDock 托管的网关 desktop-commander 与 Codex 子表，同时保留用户自有 desktop-commander
+            d_agy["mcpServers"]["desktop-commander"] = {
+                "url": "http://127.0.0.1:18765/mcp",
+                "headers": {"Authorization": "Bearer test-token"},
+            }
+            d_agy["mcpServers"]["colab-mcp"] = {"command": "/usr/bin/python3", "args": ["bridge.py"]}
+            agy_cfg.write_text(json.dumps(d_agy), encoding="utf-8")
+            codex_cfg.write_text(
+                toml_after_setup
+                + '\n[mcp_servers.colab-mcp]\ncommand = "/usr/bin/python3"\n\n'
+                + '[mcp_servers.colab-mcp.env]\nPATH = "/usr/bin"\n',
+                encoding="utf-8",
+            )
+
+            p_un = subprocess.run(["bash", str(uninstall_script), "--all"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_un.returncode, 0, (p_un.stdout, p_un.stderr))
+
+            d_agy_after = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("gemini-app", d_agy_after["mcpServers"])
+            self.assertNotIn("colab-mcp", d_agy_after["mcpServers"])
+            self.assertNotIn("desktop-commander", d_agy_after["mcpServers"])
+
+            d_cur_after = json.loads(cur_cfg.read_text(encoding="utf-8"))
+            self.assertIn("desktop-commander", d_cur_after["mcpServers"])
+            self.assertEqual(d_cur_after["mcpServers"]["desktop-commander"]["command"], "npx")
+
+            toml_after_un = codex_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.gemini-app]", toml_after_un)
+            self.assertNotIn("[mcp_servers.colab-mcp]", toml_after_un)
+            self.assertNotIn("[mcp_servers.colab-mcp.env]", toml_after_un)
+            self.assertIn("[mcp_servers.other]", toml_after_un)
+            self.assertIn("[mcp_servers.gemini-app-custom]", toml_after_un)
+            self.assertTrue(codex_cfg.with_suffix(".toml.bak").is_file())
+            self.assertTrue(agy_cfg.with_suffix(".json.bak").is_file())
+
+            # 4) setup-colab.sh --uninstall 同样应清理 [mcp_servers.colab-mcp.env] 子表
+            colab_script = WORK_DIR / "setup-colab.sh"
+            codex_cfg.write_text(
+                '[mcp_servers.other]\ncommand = "other-bin"\n\n'
+                '[mcp_servers.colab-mcp]\ncommand = "/usr/bin/python3"\n\n'
+                '[mcp_servers.colab-mcp.env]\nPATH = "/usr/bin"\n',
+                encoding="utf-8",
+            )
+            p_cu = subprocess.run(["bash", str(colab_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_cu.returncode, 0, (p_cu.stdout, p_cu.stderr))
+            toml_after_cu = codex_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.colab-mcp]", toml_after_cu)
+            self.assertNotIn("[mcp_servers.colab-mcp.env]", toml_after_cu)
+            self.assertIn("[mcp_servers.other]", toml_after_cu)
+
+            # 5) setup-mcp.sh --uninstall 仅移除 GeminiDock 托管的网关条目，保留用户自有 desktop-commander
+            mcp_script = WORK_DIR / "setup-mcp.sh"
+            agy_cfg.write_text(
+                json.dumps({"mcpServers": {"desktop-commander": {"command": "npx", "args": ["-y", "@wonderwhy-er/desktop-commander"]}}}),
+                encoding="utf-8",
+            )
+            p_mu_keep = subprocess.run(["bash", str(mcp_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_mu_keep.returncode, 0, (p_mu_keep.stdout, p_mu_keep.stderr))
+            self.assertIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
+
+            agy_cfg.write_text(
+                json.dumps({"mcpServers": {"desktop-commander": {"url": "http://127.0.0.1:18765/mcp", "headers": {"Authorization": "Bearer k"}}}}),
+                encoding="utf-8",
+            )
+            p_mu_rm = subprocess.run(["bash", str(mcp_script), "--uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_mu_rm.returncode, 0, (p_mu_rm.stdout, p_mu_rm.stderr))
+            self.assertNotIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
+
+    def test_shell_scripts_safety_and_spaces_in_prefix(self):
+        """离线校验 install.sh / uninstall.sh / setup-mcp.sh / setup-colab.sh / setup-agent.sh 的安全护栏、含空格路径与 JSON/TOML 边界。"""
+        fake_home = self.root / "fake home with space"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        base_env = dict(os.environ, HOME=str(fake_home))
+        base_env.pop("GEMINIDOCK_DIR", None)
+        base_env.pop("GEMINI_APP_KIT_DIR", None)
+
+        # 1) install.sh: 拒绝空 prefix、根目录、$HOME、~/.local、/Users/<other>；接受相对含空格路径并转为绝对路径
+        for bad_prefix in ("", "/", str(fake_home), str(fake_home / ".local"), str(fake_home / ".local" / "share"), "/Users/some_other_user"):
+            p = subprocess.run(["bash", str(WORK_DIR / "install.sh"), "--dry-run", "--prefix", bad_prefix], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 2, (bad_prefix, p.stdout, p.stderr))
+
+        p_rel = subprocess.run(
+            ["bash", str(WORK_DIR / "install.sh"), "--dry-run", "--prefix", "./rel dir/geminidock"],
+            cwd=str(self.root),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_rel.returncode, 0, p_rel.stderr + p_rel.stdout)
+        self.assertIn(str((self.root / "rel dir" / "geminidock").resolve()), p_rel.stdout)
+
+        # 2) uninstall.sh: 严禁删除 $HOME / ~/.local / /Users/<other> / 带尾斜杠 $HOME/，且非空非 GeminiDock 目录无哨兵文件必须拒删
+        for bad_env, extra_args in (
+            (dict(base_env, GEMINIDOCK_DIR="/"), ["--dry-run"]),
+            (base_env, ["--dry-run", "--prefix", str(fake_home)]),
+            (base_env, ["--dry-run", "--prefix", f"{fake_home}/"]),
+            (base_env, ["--dry-run", "--prefix", str(fake_home / ".local")]),
+            (base_env, ["--dry-run", "--prefix", "/Users/some_other_user"]),
+        ):
+            p = subprocess.run(["bash", str(WORK_DIR / "uninstall.sh"), *extra_args], env=bad_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 2, (extra_args, p.stdout, p.stderr))
+
+        # 无哨兵文件的用户目录即使非 dry-run 也绝不可被 uninstall.sh 误删
+        user_project = fake_home / "my-precious-project"
+        user_project.mkdir(parents=True, exist_ok=True)
+        precious_file = user_project / "important.txt"
+        precious_file.write_text("do not delete", encoding="utf-8")
+        p_sentinel = subprocess.run(
+            ["bash", str(WORK_DIR / "uninstall.sh"), "--prefix", str(user_project)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_sentinel.returncode, 2, p_sentinel.stdout + p_sentinel.stderr)
+        self.assertTrue(precious_file.is_file(), "uninstall.sh must not delete non-GeminiDock directory")
+
+        # 3) setup-mcp.sh: 拒绝非法端口、命令注入与危险 GEMINI_APP_MCP_DIR 卸载路径
+        for bad_port in ("0", "70000", "abc", "18765;id"):
+            p = subprocess.run(["bash", str(WORK_DIR / "setup-mcp.sh"), "--dry-run", "--port", bad_port], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 2, (bad_port, p.stdout, p.stderr))
+        for bad_mcp_dir in ("/", str(fake_home), str(fake_home / ".local")):
+            p = subprocess.run(
+                ["bash", str(WORK_DIR / "setup-mcp.sh"), "--uninstall", "--dry-run"],
+                env=dict(base_env, GEMINI_APP_MCP_DIR=bad_mcp_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p.returncode, 2, (bad_mcp_dir, p.stdout, p.stderr))
+
+        # 4) setup-agent.sh & uninstall.sh: 兼容 mcpServers=null、保住 Dotfiles 软链且保留 0600 权限不被降级为 0644
+        dotfiles_dir = fake_home / "dotfiles"
+        dotfiles_dir.mkdir(parents=True, exist_ok=True)
+        real_ag_cfg = dotfiles_dir / "mcp_config.json"
+        real_ag_cfg.write_text('{"mcpServers": null}\n', encoding="utf-8")
+        os.chmod(real_ag_cfg, 0o600)
+        ag_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+        ag_cfg.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_ag_cfg, ag_cfg)
+
+        real_cx_cfg = dotfiles_dir / "config.toml"
+        real_cx_cfg.write_text("# dotfiles codex\n", encoding="utf-8")
+        os.chmod(real_cx_cfg, 0o600)
+        cx_cfg = fake_home / ".codex" / "config.toml"
+        cx_cfg.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_cx_cfg, cx_cfg)
+
+        space_prefix = fake_home / "custom dir" / "geminidock"
+        space_prefix.mkdir(parents=True, exist_ok=True)
+        (space_prefix / "mcp_server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (space_prefix / "skills" / "gemini-app").mkdir(parents=True, exist_ok=True)
+        (space_prefix / "skills" / "gemini-app" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+
+        p_ag = subprocess.run(
+            ["bash", str(WORK_DIR / "scripts" / "setup-agent.sh"), "--agent", "antigravity", "--prefix", str(space_prefix)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_ag.returncode, 0, p_ag.stderr + p_ag.stdout)
+        self.assertTrue(ag_cfg.is_symlink(), "setup-agent.sh must preserve dotfiles symlink for mcp_config.json")
+        self.assertEqual(stat.S_IMODE(real_ag_cfg.stat().st_mode), 0o600, "mcp_config.json 0600 mode must not be downgraded")
+        ag_data = json.loads(real_ag_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(ag_data["mcpServers"]["gemini-app"]["args"], [str(space_prefix / "mcp_server.py")])
+
+        # Codex TOML 幂等写两次，校验保留软链、0600 权限、转义路径且不重复生成节
+        for _ in range(2):
+            p_cx = subprocess.run(
+                ["bash", str(WORK_DIR / "scripts" / "setup-agent.sh"), "--agent", "codex", "--no-agents-md", "--prefix", str(space_prefix)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_cx.returncode, 0, p_cx.stderr + p_cx.stdout)
+        self.assertTrue(cx_cfg.is_symlink(), "setup-agent.sh must preserve dotfiles symlink for config.toml")
+        self.assertEqual(stat.S_IMODE(real_cx_cfg.stat().st_mode), 0o600, "config.toml 0600 mode must not be downgraded")
+        toml_text = real_cx_cfg.read_text(encoding="utf-8")
+        self.assertEqual(toml_text.count("[mcp_servers.gemini-app]"), 1, toml_text)
+        self.assertIn(json.dumps(str(space_prefix / "mcp_server.py")), toml_text)
+
+        # 隔离 launchctl / claude 防止非 dry-run 卸载测试影响宿主机真实 LaunchAgent 或 Claude 配置
+        stub_bin = self.root / "stub_bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        for tool in ("launchctl", "claude"):
+            tb = stub_bin / tool
+            tb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            tb.chmod(0o755)
+        base_env["PATH"] = f"{stub_bin}:{base_env.get('PATH', '')}"
+
+        # 含哨兵文件的目录允许正常卸载 --all，且同样保住 dotfiles 软链与 0600 权限
+        p_un = subprocess.run(
+            ["bash", str(WORK_DIR / "uninstall.sh"), "--all", "--prefix", str(space_prefix)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_un.returncode, 0, p_un.stderr + p_un.stdout)
+        self.assertFalse(space_prefix.exists())
+        self.assertTrue(ag_cfg.is_symlink())
+        self.assertTrue(cx_cfg.is_symlink())
+        self.assertEqual(stat.S_IMODE(real_ag_cfg.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(real_cx_cfg.stat().st_mode), 0o600)
+        self.assertNotIn("gemini-app", json.loads(real_ag_cfg.read_text(encoding="utf-8")).get("mcpServers", {}))
+        self.assertNotIn("[mcp_servers.gemini-app]", real_cx_cfg.read_text(encoding="utf-8"))
+
+        # 5) setup-colab.sh: 拒绝根目录与 ~/.local prefix
+        for bad_cb in ("/", str(fake_home / ".local")):
+            p_cb = subprocess.run(["bash", str(WORK_DIR / "setup-colab.sh"), "--dry-run", "--prefix", bad_cb], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_cb.returncode, 2, p_cb.stdout + p_cb.stderr)
 
     def test_setup_agent_handles_empty_and_invalid_mcp_json(self):
         """setup-agent.sh 遇到空的 Antigravity/Cursor MCP 配置文件应视为空对象，遇损坏 JSON 应保留备份并明确报错。"""

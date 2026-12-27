@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --no-agents-md) NO_AGENTS_MD=1; shift ;;
     --prefix)
-      if [[ $# -lt 2 ]]; then echo "错误：--prefix 需要指定目录" >&2; exit 2; fi
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then echo "错误：--prefix 需要指定非空目录" >&2; exit 2; fi
       INSTALL_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1（使用 --help 查看用法）" >&2; exit 2 ;;
@@ -50,17 +50,6 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# 优先使用已安装目录中的 mcp_server.py，若尚未运行 install.sh 则回退仓库目录
-if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
-  MCP_SERVER_PATH="$INSTALL_DIR/mcp_server.py"
-  SKILL_SRC="$INSTALL_DIR/skills/gemini-app"
-  SNIPPET_SRC="$INSTALL_DIR/AGENTS-snippet.md"
-else
-  MCP_SERVER_PATH="$REPO_DIR/mcp_server.py"
-  SKILL_SRC="$REPO_DIR/skills/gemini-app"
-  SNIPPET_SRC="$REPO_DIR/AGENTS-snippet.md"
-fi
-
 # 选择最合适的 python3 绝对路径（避免 GUI 应用默认最小 PATH 找不到 Homebrew Python）
 resolve_python3() {
   for p in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
@@ -74,7 +63,19 @@ resolve_python3() {
 }
 
 PYTHON_BIN="$(resolve_python3)"
+INSTALL_DIR="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$INSTALL_DIR")"
 MCP_PATH_ENV="$(dirname "${PYTHON_BIN}"):/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# 优先使用已安装目录中的 mcp_server.py，若尚未运行 install.sh 则回退仓库目录
+if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
+  MCP_SERVER_PATH="$INSTALL_DIR/mcp_server.py"
+  SKILL_SRC="$INSTALL_DIR/skills/gemini-app"
+  SNIPPET_SRC="$INSTALL_DIR/AGENTS-snippet.md"
+else
+  MCP_SERVER_PATH="$REPO_DIR/mcp_server.py"
+  SKILL_SRC="$REPO_DIR/skills/gemini-app"
+  SNIPPET_SRC="$REPO_DIR/AGENTS-snippet.md"
+fi
 
 echo "=== GeminiDock 宿主 Agent 接入 ==="
 echo "Python: $PYTHON_BIN"
@@ -102,27 +103,47 @@ setup_antigravity() {
   fi
   mkdir -p "$(dirname "$cfg")"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" <<'PY'
-import json, shutil, sys
+import json, os, shutil, stat, sys
 from pathlib import Path
 cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 data = {}
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    raw = cfg_path.read_text(encoding="utf-8").strip()
+orig_mode = None
+if target.is_file():
+    orig_mode = stat.S_IMODE(target.stat().st_mode)
+    shutil.copy2(target, target.with_suffix(".json.bak"))
+    raw = target.read_text(encoding="utf-8").strip()
     if raw:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {target.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+    data["mcpServers"] = servers
 servers["gemini-app"] = {
     "command": py_bin,
     "args": [srv_path],
     "env": {"PATH": env_path},
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+target.parent.mkdir(parents=True, exist_ok=True)
+mode = orig_mode if orig_mode is not None else 0o600
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}（重启 Antigravity 生效）"
 }
@@ -144,37 +165,62 @@ setup_codex() {
     return
   fi
 
-  mkdir -p "$HOME/.codex/skills"
+  mkdir -p "$HOME/.codex/skills" "$(dirname "$cfg")"
   ln -sfn "$HOME/.agents/skills/gemini-app" "$skill_link"
   echo "✓ 已创建 Codex Skill 软链: $skill_link"
 
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" <<'PY'
-import re, shutil, sys
+import json, os, re, shutil, stat, sys
 from pathlib import Path
 
 cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 block = (
     "[mcp_servers.gemini-app]\n"
-    f'command = "{py_bin}"\n'
-    f'args = ["{srv_path}"]\n'
-    f'env = {{ PATH = "{env_path}" }}\n'
+    f"command = {json.dumps(py_bin)}\n"
+    f"args = [{json.dumps(srv_path)}]\n"
+    f"env = {{ PATH = {json.dumps(env_path)} }}\n"
     "tool_timeout_sec = 3600\n"
 )
 
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.bak"))
-    text = cfg_path.read_text(encoding="utf-8")
+orig_mode = None
+if target.is_file():
+    orig_mode = stat.S_IMODE(target.stat().st_mode)
+    shutil.copy2(target, target.with_suffix(".toml.bak"))
+    text = target.read_text(encoding="utf-8")
 else:
     text = ""
 
-pattern = re.compile(r"(?ms)^\[mcp_servers\.gemini-app\]\s*\n.*?(?=^\[|\Z)")
+pattern = re.compile(r'(?ms)^\[mcp_servers\.(?:"gemini-app"|gemini-app)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)')
 if pattern.search(text):
-    new_text = pattern.sub(block + "\n", text, count=1)
+    replaced = [False]
+
+    def _replace_once(_match):
+        if not replaced[0]:
+            replaced[0] = True
+            return block + "\n"
+        return ""
+
+    new_text = re.sub(r"\n{3,}", "\n\n", pattern.sub(_replace_once, text)).rstrip() + "\n"
 else:
     sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
     new_text = text + sep + block
 
-cfg_path.write_text(new_text, encoding="utf-8")
+target.parent.mkdir(parents=True, exist_ok=True)
+mode = orig_mode if orig_mode is not None else 0o600
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(new_text)
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
   echo "✓ 已写入 Codex MCP: ${cfg}（重启 Codex / ChatGPT 桌面端生效）"
 
@@ -224,27 +270,47 @@ setup_cursor() {
   fi
   mkdir -p "$(dirname "$cfg")"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" <<'PY'
-import json, shutil, sys
+import json, os, shutil, stat, sys
 from pathlib import Path
 cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 data = {}
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    raw = cfg_path.read_text(encoding="utf-8").strip()
+orig_mode = None
+if target.is_file():
+    orig_mode = stat.S_IMODE(target.stat().st_mode)
+    shutil.copy2(target, target.with_suffix(".json.bak"))
+    raw = target.read_text(encoding="utf-8").strip()
     if raw:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {target.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+    data["mcpServers"] = servers
 servers["gemini-app"] = {
     "command": py_bin,
     "args": [srv_path],
     "env": {"PATH": env_path},
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+target.parent.mkdir(parents=True, exist_ok=True)
+mode = orig_mode if orig_mode is not None else 0o600
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
 }

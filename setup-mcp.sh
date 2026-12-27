@@ -50,6 +50,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  echo "错误：--port 必须是 1-65535 的整数端口号（当前: ${PORT}）" >&2
+  exit 2
+fi
+PORT=$((10#$PORT))
+
 resolve_python3() {
   for p in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
     if [[ -n "$p" && -x "$p" ]] && "${p}" --version >/dev/null 2>&1; then
@@ -66,6 +72,24 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
+MCP_DIR="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$MCP_DIR")"
+HOME_REAL="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME")"
+is_unsafe_target_dir() {
+  local d="$1"
+  case "$d" in
+    ""|"/"|"$HOME"|"$HOME_REAL"|"$HOME/.local"|"$HOME/.local/bin"|"$HOME/.local/share"|"$HOME_REAL/.local"|"$HOME_REAL/.local/bin"|"$HOME_REAL/.local/share"|"$HOME/Library"|"$HOME/Library/"*|"$HOME_REAL/Library"|"$HOME_REAL/Library/"*|"$HOME/Desktop"|"$HOME/Documents"|"$HOME/Downloads"|"/Users"|"/Applications"|"/tmp"|"/private/tmp"|"/usr"|"/usr/local"|"/opt"|"/opt/homebrew"|"/etc"|"/var"|"/Library"|"/System"|"/private"|"/bin"|"/sbin")
+      return 0 ;;
+  esac
+  if [[ "$d" =~ ^/Users/[^/]+$ ]]; then
+    return 0
+  fi
+  return 1
+}
+if is_unsafe_target_dir "$MCP_DIR"; then
+  echo "错误：网关目录不安全（当前: ${MCP_DIR}），请检查 GEMINI_APP_MCP_DIR 环境变量。" >&2
+  exit 2
+fi
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "=== 卸载 desktop-commander MCP 网关 ==="
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -74,22 +98,52 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     echo "[dry-run] 将从 $MCP_CONFIG 移除 desktop-commander 条目"
     exit 0
   fi
+  if [[ -d "$MCP_DIR" ]] && [[ -n "$(ls -A "$MCP_DIR" 2>/dev/null || true)" ]] && \
+     [[ ! -e "$MCP_DIR/dc-nohint.mjs" && ! -e "$MCP_DIR/run-gateway.sh" && ! -e "$MCP_DIR/dc-bridge.sh" && ! -e "$MCP_DIR/package.json" ]]; then
+    echo "错误：目录 ${MCP_DIR} 不包含 desktop-commander 网关特征文件，为防止误删已中止卸载。" >&2
+    exit 2
+  fi
   launchctl bootout "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
   rm -f "$PLIST_PATH"
   rm -rf "$MCP_DIR"
   if [[ -f "$MCP_CONFIG" ]]; then
-    "$PYTHON_BIN" - "$MCP_CONFIG" <<'PY'
-import json, sys
+    "$PYTHON_BIN" - "$MCP_CONFIG" "$MCP_DIR" "$PORT" <<'PY'
+import json, os, re, shutil, stat, sys
 from pathlib import Path
-p = Path(sys.argv[1])
+p, mcp_dir, port = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+target = p.resolve() if p.is_symlink() else p
 try:
-    d = json.loads(p.read_text(encoding="utf-8"))
+    d = json.loads(target.read_text(encoding="utf-8"))
 except Exception:
     sys.exit(0)
-if isinstance(d, dict) and isinstance(d.get("mcpServers"), dict) and "desktop-commander" in d["mcpServers"]:
-    del d["mcpServers"]["desktop-commander"]
-    p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("✓ 已从 mcp_config.json 移除 desktop-commander")
+servers = d.get("mcpServers") if isinstance(d, dict) else None
+entry = servers.get("desktop-commander") if isinstance(servers, dict) else None
+if isinstance(entry, dict):
+    url = str(entry.get("url") or "").strip()
+    cmd = str(entry.get("command") or "")
+    args = [str(a) for a in (entry.get("args") or [])] if isinstance(entry.get("args"), list) else []
+    managed_url = url in {f"http://127.0.0.1:{port}/mcp", "http://127.0.0.1:18765/mcp"} or bool(
+        re.fullmatch(r"http://127\.0\.0\.1:\d+/mcp/?", url) and isinstance(entry.get("headers"), dict) and "Authorization" in entry["headers"]
+    )
+    managed_bridge = any((mcp_dir in s or "mcp-gateway/dc-bridge.sh" in s) for s in [cmd, *args])
+    if managed_url or managed_bridge:
+        shutil.copy2(target, target.with_suffix(".json.bak"))
+        del servers["desktop-commander"]
+        mode = stat.S_IMODE(target.stat().st_mode)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(d, ensure_ascii=False, indent=2) + "\n")
+            os.chmod(tmp, mode)
+            tmp.replace(target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        print("✓ 已从 mcp_config.json 移除 GeminiDock 托管的 desktop-commander")
 PY
   fi
   echo "✓ desktop-commander MCP 网关已卸载"
@@ -258,70 +312,93 @@ child.on('exit', (c) => process.exit(c ?? 0));
 process.on('SIGTERM', () => child.kill('SIGTERM'));
 EOF
 
-cat > "$MCP_DIR/run-gateway.sh" <<EOF
-#!/usr/bin/env bash
-export HOME="$HOME"
-export PATH="$NODE_DIR:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-D="$MCP_DIR"
-exec "$NODE_BIN" "\$D/node_modules/supergateway/dist/index.js" \\
-  --stdio "$NODE_BIN \$D/dc-nohint.mjs" \\
-  --outputTransport streamableHttp --stateful --host 127.0.0.1 --port "$PORT" --streamableHttpPath /mcp \\
-  --apiKeyFile "\$D/apikey" --logLevel none
-EOF
-chmod +x "$MCP_DIR/run-gateway.sh"
+"$PYTHON_BIN" - "$MCP_DIR" "$HOME" "$NODE_DIR" "$NODE_BIN" "$PORT" "$PLIST_PATH" "$PLIST_LABEL" <<'PY'
+import os
+import plistlib
+import shlex
+import sys
+from pathlib import Path
 
-cat > "$MCP_DIR/dc-bridge.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$NODE_DIR:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-D="$MCP_DIR"
-KEY="\$(tr -d '\\r\\n' < "\$D/apikey")"
-exec "$NODE_BIN" "\$D/node_modules/supergateway/dist/index.js" \\
-  --streamableHttp "http://127.0.0.1:$PORT/mcp" \\
-  --outputTransport stdio \\
-  --oauth2Bearer "\$KEY" \\
-  --logLevel none
-EOF
-chmod +x "$MCP_DIR/dc-bridge.sh"
+mcp_dir, home_dir, node_dir, node_bin, port, plist_path, plist_label = sys.argv[1:8]
+mcp_p = Path(mcp_dir)
+path_val = f"{node_dir}:{home_dir}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+stdio_cmd = f"{shlex.quote(node_bin)} {shlex.quote(str(mcp_p / 'dc-nohint.mjs'))}"
 
-cat > "$PLIST_PATH" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>$PLIST_LABEL</string>
-  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$MCP_DIR/run-gateway.sh</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>$MCP_DIR/gateway.log</string>
-  <key>StandardErrorPath</key><string>$MCP_DIR/gateway.log</string>
-</dict></plist>
-EOF
+run_gw = (
+    "#!/usr/bin/env bash\n"
+    "set -euo pipefail\n"
+    f"export HOME={shlex.quote(home_dir)}\n"
+    f"export PATH={shlex.quote(path_val)}\n"
+    f"D={shlex.quote(mcp_dir)}\n"
+    f"exec {shlex.quote(node_bin)} \"$D/node_modules/supergateway/dist/index.js\" \\\n"
+    f"  --stdio {shlex.quote(stdio_cmd)} \\\n"
+    f"  --outputTransport streamableHttp --stateful --host 127.0.0.1 --port {shlex.quote(port)} --streamableHttpPath /mcp \\\n"
+    "  --apiKeyFile \"$D/apikey\" --logLevel none\n"
+)
+gw_path = mcp_p / "run-gateway.sh"
+gw_path.write_text(run_gw, encoding="utf-8")
+os.chmod(gw_path, 0o755)
+
+dc_bridge = (
+    "#!/usr/bin/env bash\n"
+    "set -euo pipefail\n"
+    f"export PATH={shlex.quote(path_val)}\n"
+    f"D={shlex.quote(mcp_dir)}\n"
+    "KEY=\"$(tr -d '\\r\\n' < \"$D/apikey\")\"\n"
+    f"exec {shlex.quote(node_bin)} \"$D/node_modules/supergateway/dist/index.js\" \\\n"
+    f"  --streamableHttp {shlex.quote(f'http://127.0.0.1:{port}/mcp')} \\\n"
+    "  --outputTransport stdio \\\n"
+    "  --oauth2Bearer \"$KEY\" \\\n"
+    "  --logLevel none\n"
+)
+bridge_path = mcp_p / "dc-bridge.sh"
+bridge_path.write_text(dc_bridge, encoding="utf-8")
+os.chmod(bridge_path, 0o755)
+
+plist_obj = {
+    "Label": plist_label,
+    "ProgramArguments": ["/bin/bash", str(gw_path)],
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "ThrottleInterval": 10,
+    "StandardOutPath": str(mcp_p / "gateway.log"),
+    "StandardErrorPath": str(mcp_p / "gateway.log"),
+}
+pp = Path(plist_path)
+tmp_plist = pp.with_name(f".{pp.name}.{os.getpid()}.tmp")
+with tmp_plist.open("wb") as fh:
+    plistlib.dump(plist_obj, fh)
+tmp_plist.replace(pp)
+PY
 
 launchctl bootout "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH"
 
 "$PYTHON_BIN" - "$MCP_CONFIG" "$PORT" "$API_KEY" <<'PY'
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
+target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
 port = sys.argv[2]
 api_key = sys.argv[3]
 
 data = {}
-if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
+if target.is_file():
+    shutil.copy2(target, target.with_suffix(".json.bak"))
+    raw = target.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {target.with_suffix('.json.bak')}: {exc}")
+    if not isinstance(data, dict):
         data = {}
 
-servers = data.setdefault("mcpServers", {})
+servers = data.get("mcpServers")
 if not isinstance(servers, dict):
     servers = {}
     data["mcpServers"] = servers
@@ -332,13 +409,27 @@ servers["desktop-commander"] = {
         "Authorization": f"Bearer {api_key}",
     },
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+# 含明文 Bearer Token（具备宿主机命令执行权限），强制锁定 0600 权限且保留软链指向
+target.parent.mkdir(parents=True, exist_ok=True)
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(target)
+finally:
+    if tmp.exists():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 PY
 
 # 实时健康检查（最多等待 8 秒）
-"$PYTHON_BIN" - "$PORT" "$API_KEY" <<'PY'
+"$PYTHON_BIN" - "$PORT" "$API_KEY" "$MCP_DIR" <<'PY'
 import json, sys, time, urllib.request
-port, key = sys.argv[1], sys.argv[2]
+port, key, mcp_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 url = f"http://127.0.0.1:{port}/mcp"
 payload = json.dumps({
     "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -359,7 +450,7 @@ for _ in range(16):
     except Exception as e:
         last_err = e
         time.sleep(0.5)
-print(f"警告：网关进程已注册，但尚未在 8 秒内响应 HTTP 200（{last_err}），请查看日志：$MCP_DIR/gateway.log", file=sys.stderr)
+print(f"警告：网关进程已注册，但尚未在 8 秒内响应 HTTP 200（{last_err}），请查看日志：{mcp_dir}/gateway.log", file=sys.stderr)
 PY
 
 echo "✓ desktop-commander MCP 网关已启动并写入 $MCP_CONFIG"

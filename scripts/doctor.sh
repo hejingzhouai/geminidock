@@ -34,12 +34,22 @@ else
   fail "非 macOS 系统 (${OS_NAME})"
 fi
 
-if command -v python3 >/dev/null 2>&1; then
-  PY_BIN="$(command -v python3)"
-  PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
-  ok "Python ${PY_VER} (${PY_BIN})"
+resolve_python3() {
+  for p in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
+    if [[ -n "$p" && -x "$p" ]] && "${p}" --version >/dev/null 2>&1; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PYTHON_BIN="$(resolve_python3 || true)"
+if [[ -n "$PYTHON_BIN" ]]; then
+  PY_VER="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null || echo 'unknown')"
+  ok "Python ${PY_VER} (${PYTHON_BIN})"
 else
-  fail "未找到 python3"
+  fail "未找到可运行的 python3"
 fi
 
 if command -v swiftc >/dev/null 2>&1; then
@@ -137,9 +147,9 @@ fi
 
 echo ""
 echo "5. 已连接文件夹与会话复用池"
-if [[ -x "$HELPER_BIN" ]]; then
+if [[ -x "$HELPER_BIN" && -n "$PYTHON_BIN" ]]; then
   MOUNT_JSON="$("$HELPER_BIN" resolve-mount --dir "$HOME" 2>/dev/null || true)"
-  python3 - "$MOUNT_JSON" <<'PY' || true
+  "$PYTHON_BIN" - "$MOUNT_JSON" <<'PY' || true
 import json, sys
 try:
     d = json.loads(sys.argv[1])
@@ -190,9 +200,9 @@ else
   warn "Codex MCP 未配置（运行 bash scripts/setup-agent.sh --agent codex）"
 fi
 
-if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
+if [[ -f "$INSTALL_DIR/mcp_server.py" && -n "$PYTHON_BIN" ]]; then
   set +e
-  MCP_TEST="$(python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' 2>&1
+  MCP_TEST="$("$PYTHON_BIN" - "$INSTALL_DIR/mcp_server.py" <<'PY' 2>&1
 import json, subprocess, sys
 reqs = [
     {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"1.0"}}},
@@ -220,9 +230,9 @@ echo "7. 可选联网网关 (desktop-commander)"
 if launchctl list "com.gemini-app.mcp-gateway" >/dev/null 2>&1; then
   ok "LaunchAgent com.gemini-app.mcp-gateway 运行中"
   KEY_FILE="$INSTALL_DIR/mcp-gateway/apikey"
-  if [[ -f "$KEY_FILE" ]]; then
+  if [[ -f "$KEY_FILE" && -n "$PYTHON_BIN" ]]; then
     KEY="$(tr -d '\r\n' < "$KEY_FILE")"
-    if python3 - "$PORT" "$KEY" <<'PY' >/dev/null 2>&1
+    if "$PYTHON_BIN" - "$PORT" "$KEY" <<'PY' >/dev/null 2>&1
 import json, sys, urllib.request
 req = urllib.request.Request(
     f"http://127.0.0.1:{sys.argv[1]}/mcp",
@@ -270,8 +280,9 @@ if [[ ( -x "$COLAB_CLI" || -x "$COLAB_BIN" ) && -f "$COLAB_BRIDGE" ]]; then
   if [[ -f "$HOME/.agents/skills/colab-gpu/SKILL.md" ]]; then
     ok "colab-gpu Skill 已安装 (~/.agents/skills/colab-gpu/SKILL.md)"
   fi
-  set +e
-  COLAB_TEST="$(python3 - "$COLAB_BRIDGE" "$COLAB_BIN" "$COLAB_CLI" <<'PY' 2>&1
+  if [[ -n "$PYTHON_BIN" ]]; then
+    set +e
+    COLAB_TEST="$("$PYTHON_BIN" - "$COLAB_BRIDGE" "$COLAB_BIN" "$COLAB_CLI" <<'PY' 2>&1
 import json, os, subprocess, sys
 bridge, colab_bin, colab_cli = sys.argv[1], sys.argv[2], sys.argv[3]
 env = os.environ.copy()
@@ -319,6 +330,7 @@ PY
     fi
   else
     fail "colab_mcp_bridge.py 握手失败: ${COLAB_TEST}"
+  fi
   fi
 else
   info "未安装可选 Colab GPU 扩展（如需将 GPU/Python 算力任务无头卸载到 Colab 可运行 bash setup-colab.sh）"
