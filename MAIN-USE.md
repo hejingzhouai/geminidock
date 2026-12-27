@@ -37,3 +37,15 @@
 - **给宿主 Agent（Antigravity / Codex）用的 `gemini-app` Skill**：放在 `~/.agents/skills/gemini-app/`（运行 `bash scripts/setup-agent.sh --agent all` 会自动处理），**不要**放到 `~/.gemini/config/skills/`，避免 Gemini App 自己误读导致套娃。
 - **给 Gemini App 自己用的技能**：放 `~/.gemini/config/skills/`。
 - **项目规则**：在具体项目根目录放 `GEMINI.md` 或 `AGENTS.md`。
+
+---
+
+## 四、独立新对话隔离（`--fresh` / MCP `fresh`）
+
+- **默认行为（`fresh=false`）**：派发任务默认从会话复用池（`conv_pool.json`）挑选空闲旧对话以实现零弹窗派发。
+- **按需强制新开对话**：当多个独立任务不想共享同一对话历史、避免串上下文时，可显式开启 `fresh`（从首次派发起直接新建 Gemini 对话，不挑旧槽）：
+  - **CLI 用法**：
+    ```bash
+    gemini-app-run --dir ~/projects/my-app --brief /tmp/gemini-brief.md --fresh --timeout 20
+    ```
+  - **MCP 用法**：调用 `dispatch(dir=..., brief_text=..., fresh=true)`（`fresh` 为可选布尔参数，默认 `false`，保持向后兼容）。

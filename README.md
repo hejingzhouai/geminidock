@@ -141,8 +141,8 @@ bash scripts/doctor.sh
 
 | MCP 工具 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
-| `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型与异步返回 |
+| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `fresh`（布尔，默认 `false`）, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；`fresh=true` 时强制新开对话不复用池中旧槽（避免串上下文）；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
+| `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `fresh`（布尔，默认 `false`）, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型、透传 `fresh` 与异步返回 |
 | `status` | `all`（默认 `false`）, `task_id`（任务 ID 或 PID） | 查全局状态或按 `task_id` 直接取结构化进度与最新 `result.md`；长任务等待期间同连接不阻塞 |
 
 ### 通过 CLI 直接调用
@@ -150,6 +150,9 @@ bash scripts/doctor.sh
 ```bash
 # 派发新任务并等待结果（退出码 0 时 stdout 末行为 result.md 绝对路径）
 geminidock --dir ~/projects/my-app --brief examples/brief-template.md --model Neon --timeout 20
+
+# 强制新开独立对话（不复用会话池旧槽，避免多任务串上下文；默认关闭）
+geminidock --dir ~/projects/my-app --brief examples/brief-template.md --fresh --timeout 20
 
 # 在同一对话里追问
 geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
@@ -237,6 +240,7 @@ bash install.sh && bash scripts/doctor.sh
 - **合盖或休眠中断长任务**：在 Gemini.app **设置 → 任务** 开启「让此 Mac 保持唤醒状态以运行任务」；长批处理可在接电散热良好时另开终端跑 `caffeinate -dimsu`。
 - **多账号登录需要切号吗**：不需要，自动读取 `account_config` 当前激活账号并严格隔离目录；也可用 `GEMINI_APP_RUN_USER_ALIAS=user2` 显式指定。
 - **如何指定模型**：CLI 传 `--model Neon`、设置 `GEMINI_APP_DEFAULT_MODEL=Neon` 或在 MCP 中传 `model` 参数，后台零弹窗切换；不可用时自动恢复原模型并列出可选模型。
+- **如何每次强制新开对话（不复用旧槽）**：默认复用会话池以保持零弹窗（`fresh=false`）；若希望每个任务完全隔离上下文，CLI 加 `--fresh` 或 MCP 传 `fresh: true`，将跳过旧槽直接新建对话。
 - **如何彻底卸载**：运行 `bash uninstall.sh`（加 `--all` 同时清理各宿主中的 `gemini-app` / `colab-mcp` 配置与 Skill）。
 
 | 现象 / 退出码 | 根因 | 处理方式 |

@@ -7,8 +7,8 @@
 ## 1. CLI 子命令一览（`gemini-app-run`）
 
 ```bash
-# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时）
-gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
+# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时；加 --fresh 强制新开对话不复用旧槽）
+gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--fresh] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
 
 # 在已有 Gemini App 对话中追问续做
 gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--model <模型名>] [--timeout 15]
@@ -68,11 +68,11 @@ bash uninstall.sh [--dry-run] [--all]
 
 1. **`dispatch`**
    - 必填：`dir`（目标项目绝对路径）、`brief_text`（任务书正文）
-   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
+   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`fresh`（布尔值，默认 `false`；设为 `true` 时透传 `--fresh` 强制新开对话而不复用会话池旧槽）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
    - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
 2. **`followup`**
    - 必填：`conv_id`（已有对话 ID）、`dir`（项目绝对路径）、`text`（追问内容）
-   - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`）
+   - 可选：`timeout` / `timeout_min`、`model`、`fresh`（布尔值，默认 `false`）、`background`、`wait_seconds`（含义同 `dispatch`）
    - 返回结构同 `dispatch`
 3. **`status`**
    - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态与最新 `result.md` 正文）

@@ -21,18 +21,18 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
 4. **交接约定**（`gemini-app-run` 开场词会自动补充，任务书里也可重申）：把结果写进任务目录的 `result.md`，全部完成后最后一行写 `DONE`。
 
 ## 怎么派活、读结果与追问
-1. **派一件新活并等待结果**（默认超时 15 分钟，退出码 0 时 stdout 最后一行就是 `result.md` 绝对路径；可用 `--model` 指定模型）：
+1. **派一件新活并等待结果**（默认超时 15 分钟，退出码 0 时 stdout 最后一行就是 `result.md` 绝对路径；可用 `--model` 指定模型；默认复用会话池旧槽，传 `--fresh` 可强制新开独立对话避免串上下文）：
    ```bash
-   gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --timeout 20 [--model Neon]
+   gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --timeout 20 [--model Neon] [--fresh]
    ```
-   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout_min, model, background, wait_seconds)`；长任务若返回 `status: "running"` 与 `task_id`，**切勿重派**，稍后调用 `status(task_id=...)` 回收结果即可。
+   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout_min, model, fresh, background, wait_seconds)`（`fresh` 默认 `false`，设为 `true` 时强制新开对话不复用旧槽）；长任务若返回 `status: "running"` 与 `task_id`，**切勿重派**，稍后调用 `status(task_id=...)` 回收结果即可。
 
 2. **在同一对话里继续追问**（补改、接着修测试、要求补充说明）：
    从 `gemini-app-run status --all` 或状态文件里拿到该任务的 `conv_id`，把追问写进新文件再调：
    ```bash
    gemini-app-run --dir /path/to/project --conv-id <conv_id> --brief /tmp/followup.md
    ```
-   或直接调 MCP 的 `followup(conv_id, dir, text, model, background, wait_seconds)`。
+   或直接调 MCP 的 `followup(conv_id, dir, text, model, fresh, background, wait_seconds)`。
 
 3. **查运行状态与按 ID 回收结果**：
    ```bash
