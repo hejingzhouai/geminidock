@@ -351,6 +351,195 @@ class McpServerTests(unittest.TestCase):
         )
         self.assertEqual(bad_req["error"]["code"], -32602, bad_req)
 
+    def test_malformed_jsonrpc_objects_and_invalid_params_do_not_crash(self) -> None:
+        mcp_script = Path(__file__).resolve().parent / "mcp_server.py"
+        env = os.environ.copy()
+        env["GEMINI_APP_RUN_BIN"] = str(self.mock_bin)
+        env["GEMINI_APP_RUN_STATE_DIR"] = str(self.state_dir)
+        env["TEST_STATE_DIR"] = str(self.state_dir)
+        env["TEST_WORK_DIR"] = str(self.tmp)
+
+        payloads = [
+            "[]",
+            "null",
+            "123",
+            "{}",
+            json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 9}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled"}),
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": ["not-a-dict"]}),
+            json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping", "params": {}}),
+        ]
+        proc = subprocess.run(
+            [sys.executable, str(mcp_script)],
+            input="\n".join(payloads) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        resps = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        # notifications/cancelled 无 id 静默不回包，其余 8 条均有响应
+        self.assertEqual(len(resps), 8, resps)
+        for i in range(6):
+            self.assertEqual(resps[i]["error"]["code"], -32600, resps[i])
+        self.assertEqual(resps[5]["id"], 9)
+        self.assertEqual(resps[6]["id"], 10)
+        self.assertEqual(resps[6]["error"]["code"], -32602)
+        self.assertEqual(resps[7], {"jsonrpc": "2.0", "id": 11, "result": {}})
+
+    def test_boolean_string_and_non_finite_numeric_args(self) -> None:
+        # background="false" 不应被 bool("false") 错判成 True；同时校验整数 0/1 与空串回退 default
+        self.assertTrue(mcp_server._parse_bool_arg({"flag": 1}, "flag", False))
+        self.assertFalse(mcp_server._parse_bool_arg({"flag": 0}, "flag", True))
+        self.assertTrue(mcp_server._parse_bool_arg({"flag": ""}, "flag", True))
+        with self.assertRaises(ValueError):
+            mcp_server._parse_bool_arg({"flag": 2}, "flag", False)
+
+        # background="false" 不应被 bool("false") 错判成 True（SLOW_SYNC 耗时 1.5s > 0.8s 探测窗口，必须同步等到 done）
+        resp_sync = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch",
+                    "arguments": {
+                        "dir": str(self.tmp),
+                        "brief_text": "SLOW_SYNC",
+                        "background": "false",
+                        "wait_seconds": 5,
+                    },
+                },
+            }
+        )
+        self.assertFalse(resp_sync["result"].get("isError"), resp_sync)
+        self.assertEqual(json.loads(resp_sync["result"]["content"][0]["text"])["status"], "done")
+
+        # bool / NaN / Inf / 负 wait_seconds / 非法类型参数均返回 -32602
+        bad_cases = [
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "timeout": True}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "timeout": "nan"}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "timeout_min": "inf"}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "wait_seconds": "nan"}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "wait_seconds": -1}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "wait_seconds": False}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "background": "maybe"}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "model": ["Neon"]}),
+            ("status", {"all": "invalid-bool"}),
+            ("status", {"task_id": True}),
+            ("status", {"task_id": {"bad": 1}}),
+        ]
+        for idx, (tool_name, args) in enumerate(bad_cases, start=31):
+            r = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+            )
+            self.assertEqual(r["error"]["code"], -32602, (tool_name, args, r))
+
+    def test_option_injection_and_task_id_path_traversal_blocked(self) -> None:
+        # 以 '-' 开头的 dir / model / conv_id 必须拒绝，防止 argparse 选项注入
+        for name, args in (
+            ("dispatch", {"dir": "-weird", "brief_text": "x"}),
+            ("dispatch", {"dir": str(self.tmp), "brief_text": "x", "model": "--allow-open-panel"}),
+            ("followup", {"dir": str(self.tmp), "text": "x", "conv_id": "--allow-open-panel"}),
+        ):
+            r = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": 40, "method": "tools/call", "params": {"name": name, "arguments": args}}
+            )
+            self.assertEqual(r["error"]["code"], -32602, (name, args, r))
+
+        # 路径遍历、绝对路径、符号链接逃逸与 glob 通配符不得越权读取 tasks/ 之外的 JSON 文件
+        outside_result = self.tmp / "secret.txt"
+        outside_result.write_text("TOP_SECRET_DATA", encoding="utf-8")
+        outside = self.state_dir / "secret.json"
+        outside.write_text(
+            json.dumps({"task_id": "secret", "status": "done", "result_path": str(outside_result)}),
+            encoding="utf-8",
+        )
+        symlink_escape = self.state_dir / "tasks" / "symlink-escape.json"
+        symlink_escape.symlink_to(outside)
+
+        valid_task = self.state_dir / "tasks" / "T-valid-999.json"
+        valid_task.write_text(
+            json.dumps({"task_id": "T-valid", "pid": 999999, "status": "done", "conv_id": "conv.ok"}),
+            encoding="utf-8",
+        )
+
+        for evil_tid in ("../secret", "..\\secret", str(outside.with_suffix("")), "symlink-escape", "secret", "*", "T-*", "[T]*"):
+            st = mcp_server._run_status(task_id=evil_tid)
+            self.assertTrue(st.get("isError"), (evil_tid, st))
+            self.assertNotIn("TOP_SECRET_DATA", st["content"][0]["text"])
+
+        # 合法整数 PID 仍正常命中
+        ok_resp = mcp_server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "tools/call",
+                "params": {"name": "status", "arguments": {"task_id": 999999}},
+            }
+        )
+        self.assertFalse(ok_resp["result"].get("isError"), ok_resp)
+        self.assertEqual(json.loads(ok_resp["result"]["content"][0]["text"])["task_id"], "T-valid")
+
+    def test_missing_cli_binary_cleans_up_temp_files_and_returns_tool_error(self) -> None:
+        mcp_server.CLI_BIN = self.tmp / "nonexistent-gemini-app-run"
+        res_d = mcp_server._run_dispatch(str(self.tmp), "FAST_TASK", 5, wait_seconds=2)
+        self.assertTrue(res_d.get("isError"), res_d)
+        self.assertEqual(list((self.state_dir / "mcp-briefs").glob("brief-*")), [])
+        self.assertEqual(list((self.state_dir / "mcp-logs").glob("*")), [])
+
+        res_s = mcp_server._run_status(show_all=False)
+        self.assertTrue(res_s.get("isError"), res_s)
+
+    def test_status_subprocess_does_not_steal_stdio_stdin_and_handles_invalid_utf8(self) -> None:
+        noisy_bin = self.tmp / "mock-status-stdin"
+        noisy_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "data = sys.stdin.read()\n"
+            "sys.stdout.buffer.write(b'stdin_len=' + str(len(data)).encode() + b' raw=\\xff\\xfe\\n')\n",
+            encoding="utf-8",
+        )
+        noisy_bin.chmod(0o755)
+        mcp_script = Path(__file__).resolve().parent / "mcp_server.py"
+        env = os.environ.copy()
+        env["GEMINI_APP_RUN_BIN"] = str(noisy_bin)
+        env["GEMINI_APP_RUN_STATE_DIR"] = str(self.state_dir)
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+        ]
+        proc = subprocess.run(
+            [sys.executable, str(mcp_script)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        resps = {r["id"]: r for r in (json.loads(line) for line in proc.stdout.strip().splitlines())}
+        self.assertIn("stdin_len=0", resps[1]["result"]["content"][0]["text"])
+        self.assertEqual(resps[2]["result"], {})
+
+    def test_detached_background_process_reaps_and_cleans_brief_file(self) -> None:
+        mcp_server.BACKGROUND_PROBE_SECONDS = 0.2
+        res = mcp_server._run_dispatch(str(self.tmp), "SLOW_CLEANUP", 5, background=True)
+        self.assertFalse(res.get("isError"), res)
+        data = json.loads(res["content"][0]["text"])
+        self.assertEqual(data["status"], "running")
+
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if not list((self.state_dir / "mcp-briefs").glob("brief-*")):
+                break
+            time.sleep(0.1)
+        self.assertEqual(list((self.state_dir / "mcp-briefs").glob("brief-*")), [])
+        self.assertEqual(list((self.state_dir / "mcp-logs").glob("out-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
