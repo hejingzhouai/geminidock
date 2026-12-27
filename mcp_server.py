@@ -100,6 +100,11 @@ TOOLS = [
                     "type": "string",
                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
                 },
+                "fresh": {
+                    "type": "boolean",
+                    "description": "是否强制新开 Gemini 对话而不复用会话池中的旧对话，默认 false",
+                    "default": False,
+                },
                 "background": {
                     "type": "boolean",
                     "description": "是否异步后台派发（仅短检不阻塞），默认 false",
@@ -134,6 +139,11 @@ TOOLS = [
                 "model": {
                     "type": "string",
                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "description": "是否强制新开 Gemini 对话而不复用会话池中的旧对话，默认 false（透传 --fresh）",
+                    "default": False,
                 },
                 "background": {
                     "type": "boolean",
@@ -276,6 +286,7 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
+    fresh: bool = False,
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -295,6 +306,8 @@ def _run_dispatch(
         cmd.extend(["--conv-id", conv_id])
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
+    if fresh:
+        cmd.append("--fresh")
 
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
@@ -496,6 +509,7 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
+                    fresh=bool(args.get("fresh", False)),
                 )
             elif name == "followup":
                 res = _run_dispatch(
@@ -506,6 +520,7 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
+                    fresh=bool(args.get("fresh", False)),
                 )
             elif name == "status":
                 res = _run_status(
