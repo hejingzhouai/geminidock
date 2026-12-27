@@ -49,3 +49,19 @@
     gemini-app-run --dir ~/projects/my-app --brief /tmp/gemini-brief.md --fresh --timeout 20
     ```
   - **MCP 用法**：调用 `dispatch(dir=..., brief_text=..., fresh=true)`（`fresh` 为可选布尔参数，默认 `false`，保持向后兼容）。
+- **全程串行 + 自动重试**：`--fresh` 新开对话全过程（新建对话→选文件夹→切任务模式→拿 `conv_id`→入池）在单一 `dispatch.lock`（`fresh-dispatch`）下全程原子串行；遇到退出码 `12` 或「派发未拿到 `conv_id`」时，自动退避 `5~10` 秒重试 `1` 次（可用环境变量 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖）。
+- **重试仍失败自动退回复用**：若 `--fresh` 重试后仍失败，会自动改走复用空闲槽（无空闲槽时进入下方 FCFS 排队等待），任务状态记录 `fresh_fallback=reuse` 并在 stderr 明确提示，不再整单失败。
+
+---
+
+## 五、高并发排队、槽位上限与防迟到写入
+
+- **无空闲槽 FCFS 排队等待（`--wait-slot` / MCP `wait_slot_minutes`）**：
+  - 无空闲可复用会话且不允许建槽时，不再立刻以退出码 `13` 失败，改为按先来先服务（FCFS）排队等待槽位释放。
+  - CLI 新增 `--wait-slot <分钟>`（默认 `30`；环境变量 `GEMINI_APP_RUN_WAIT_SLOT_MIN` 可覆盖；`0` 表示旧行为立刻失败）；等待期间每 60 秒向 stderr 打印一行心跳（含当前第几位、已等待时长）；超时仍以退出码 `13` 失败并写明「等待 N 分钟无空闲槽」。
+  - MCP `dispatch` 新增可选整数参数 `wait_slot_minutes`（默认 `30`，最小 `0`）并透传给 `--wait-slot`。
+- **每目录空闲槽默认上限 `3 → 6`**：
+  - `MAX_IDLE_CONVS_PER_MOUNT` 默认上限已由 `3` 提升至 `6`（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量仍可覆盖），以适配多 Agent 并发派活场景。
+- **防迟到写入（回查恢复与 `ABANDONED` 标记）**：
+  - 派发超时或未拿到 `conv_id` 时不会直接报失败，而是先按 `task_id` 回查侧边栏/会话正文（`find-task-conv`）确认是否已启动；命中则回填 `conv_id` 转入正常等待 `result.md`。
+  - 确认未启动才报失败，并尝试停掉可疑会话、在任务目录写入 `.abandoned` 标记且在 `result.md` 末行追加 `ABANDONED`，防止调用方重派后出现迟到写入。

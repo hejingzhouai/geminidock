@@ -4,13 +4,25 @@
 
 ## [Unreleased]
 
-### 改进
-- **每目录空闲槽位默认上限由 `3` 提升至 `6`**：`MAX_IDLE_CONVS_PER_MOUNT` 默认值改为 `6`（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量仍可覆盖），原因：多 Agent 并发派活时 3 个不够。
-
 ### 新增
+- **无空闲槽 FCFS 排队等待（`--wait-slot` / MCP `wait_slot_minutes`）**：
+  - 无空闲可复用会话且不允许建槽时，不再立刻退出码 `13`，改为基于按目录隔离的票据队列（`slot_queue/`）按先来先服务（FCFS）排队等待槽位释放。
+  - CLI 新增 `--wait-slot <分钟>` 参数（默认 `30`；环境变量 `GEMINI_APP_RUN_WAIT_SLOT_MIN` 可覆盖；`0` 表示旧行为立刻失败）；等待期间每 60 秒向 stderr 输出一行心跳（当前第几位、已等待多久），超时仍按退出码 `13` 失败并写明「等待 N 分钟无空闲槽」。
+  - `mcp_server.py` 的 `dispatch` 工具 Schema 新增可选非负整数参数 `wait_slot_minutes`（默认 `30`）并透传 `--wait-slot`。
+- **`--fresh` 失败自动退回复用空闲槽（`fresh_fallback=reuse`）**：
+  - `--fresh` 新开对话重试后仍失败时，自动改走复用空闲槽（无空闲槽时衔接 FCFS 等槽排队），在任务状态 JSON 与 MCP 响应中记录 `fresh_fallback=reuse` 并在 stderr 写明，不再整单失败。
 - **强制新开对话开关（`--fresh` / MCP `fresh`）**：
   - `gemini-app-run` 新增 `--fresh` 参数（默认关闭，向后兼容）：传入后从首次派发起即置 `force_new_conv=True`，跳过会话池旧槽预检与复用、自动新建独立 Gemini 对话，避免多任务共用同一对话串上下文。
   - `mcp_server.py` 的 `dispatch` 工具 Schema 新增可选布尔参数 `fresh`（默认 `false`），为 `true` 时透传 `--fresh` 给 `gemini-app-run`（`followup` 固定续接 `conv_id`，不暴露 `fresh`）。
+
+### 改进
+- **每目录空闲槽位默认上限由 `3` 提升至 `6`**：`MAX_IDLE_CONVS_PER_MOUNT` 默认值改为 `6`（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量仍可覆盖），原因：多 Agent 并发派活时 3 个不够。
+
+### 修复
+- **新开对话全程串行与自动重试**：`--fresh` 新开对话全过程（新建对话→选文件夹→切任务模式→拿 `conv_id`→入池）合并为单一 `fresh-dispatch` 排他锁避免并发抢 UI；`ax_helper.swift` 等待新 `conv_id` 窗口由 `3s` 延至 `5s`；遇到退出码 `12` 或「派发未拿到 `conv_id`」自动退避 `5~10` 秒重试 `1` 次（可通过 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖）。
+- **防止派发超时/缺 `conv_id` 造成「报失败实则在跑」与迟到写入**：
+  - `ax_helper.swift` 新增 `find-task-conv --task-id <id>` 子命令；派发超时、未拿到 `conv_id` 或 `MAYBE_SENT` 时不再直接报失败，先按 `task_id` 回查当前会话与侧边栏近期会话确认是否已启动；命中则回填 `conv_id` 转入正常等待 `result.md`。
+  - 确认未启动才报失败，同时尝试停掉可疑会话、在任务目录写入 `.abandoned` 并将 `result.md` 末行标记为 `ABANDONED`，避免调用方重派后出现迟到写入。
 
 ## [1.4.0] - 2026-12-16
 

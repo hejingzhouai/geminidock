@@ -7,8 +7,8 @@
 ## 1. CLI 子命令一览（`gemini-app-run`）
 
 ```bash
-# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时；加 --fresh 强制新开对话不复用旧槽）
-gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--fresh] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
+# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时；加 --fresh 强制新开对话不复用旧槽；--wait-slot 控制无空闲槽时排队等待分钟数）
+gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--fresh] [--wait-slot 30] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
 
 # 在已有 Gemini App 对话中追问续做
 gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--model <模型名>] [--timeout 15]
@@ -49,8 +49,8 @@ bash uninstall.sh [--dry-run] [--all]
 | `2` | 参数错误 | 缺少 `--dir` / `--brief` 或路径不存在 |
 | `10` | 缺少辅助功能权限 | 在「系统设置 → 隐私与安全性 → 辅助功能」勾选宿主应用与 `gemini-ax-helper`（macOS 27.3+ 支持在「系统与 App 保护覆盖」中仅限定授权给 `Gemini.app`；升级过的应用先 `-` 删再 `+` 加） |
 | `11` | Gemini.app 不可用 | 未安装 `/Applications/Gemini.app` 或无法打开主窗口 |
-| `12` | 会话或任务模式异常 | 无法新建对话或切换任务模式 |
-| `13` | 目录未连或无空闲槽位 | 在 Gemini App 添加父目录并运行 `gemini-app-run prepare-pool --dir <父目录> --count 2` |
+| `12` | 会话或任务模式异常 | 无法新建对话或切换任务模式；`--fresh` 遇此错误会自动退避 5~10 秒重试 1 次，仍失败时自动退回复用空闲槽（`fresh_fallback=reuse`） |
+| `13` | 目录未连、无空闲槽或派发超时 | 目录未连接时先在 Gemini App 添加父目录；无空闲槽时默认按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
 | `14` | 发送提示词失败 | 后台写入 `AXValue` 或点击发送按钮失败 |
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |
@@ -68,8 +68,8 @@ bash uninstall.sh [--dry-run] [--all]
 
 1. **`dispatch`**
    - 必填：`dir`（目标项目绝对路径）、`brief_text`（任务书正文）
-   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`fresh`（布尔值，默认 `false`；设为 `true` 时透传 `--fresh` 强制新开对话而不复用会话池旧槽）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
-   - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
+   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`fresh`（布尔值，默认 `false`；设为 `true` 时透传 `--fresh` 强制新开对话，全程持 `dispatch.lock` 串行并在退出码 12/缺 `conv_id` 时退避重试 1 次，仍失败则自动退回复用并记 `fresh_fallback=reuse`）、`wait_slot_minutes`（可选非负整数，默认 `30`；透传 `--wait-slot`，无空闲槽且不允许建槽时按 FCFS 排队等待，`0` 表示不等待立刻失败）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
+   - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`（触发退回复用时额外附带 `"fresh_fallback": "reuse"`）；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
 2. **`followup`**
    - 必填：`conv_id`（已有对话 ID）、`dir`（项目绝对路径）、`text`（追问内容）
    - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`；`followup` 固定续接原对话，不支持 `fresh`）
@@ -93,7 +93,10 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_USER_ALIAS` | 自动从 `account_config` 读取 | 强制指定 Gemini App 账号别名（如 `user2`、`user3`），覆盖自动检测 |
 | `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
-| `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
+| `GEMINI_APP_RUN_WAIT_SLOT_MIN` | `30` | 无空闲可复用槽位且不允许建槽时按 FCFS 排队等待的最长分钟数（`--wait-slot` 优先；设为 `0` 恢复旧行为立刻退出 `13`） |
+| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `6` | 每个挂载目录在 `conv_pool.json` 中默认保留的最大空闲槽位数（多 Agent 并发派活时 3 个不够，已默认提升至 6） |
+| `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` | `5~10`（随机） | `--fresh` 遇退出码 `12` 或未拿到 `conv_id` 时重试前的退避等待秒数 |
+| `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | `--wait-slot 0` 模式下显式启用时，派发遇 `pool_all_busy` 的最大重试次数 |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
