@@ -4767,4 +4767,175 @@ if cmd == "read-model" {
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
 }
 
+if cmd == "find-task-conv" {
+    var taskId = ""
+    var maxScan = 6
+    var i = 1
+    while i < args.count {
+        if args[i] == "--task-id", i + 1 < args.count {
+            taskId = args[i + 1]
+            i += 2
+        } else if args[i] == "--max-scan", i + 1 < args.count {
+            if let v = Int(args[i + 1]), v > 0 { maxScan = min(v, 20) }
+            i += 2
+        } else if args[i] == "--mount-dir", i + 1 < args.count {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if taskId.isEmpty {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "find-task-conv 需要 --task-id 参数"))
+    }
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "Gemini.app 未运行",
+            gemini_running: false,
+            conv_found: false,
+            in_progress: false,
+            needs_attention: false
+        ))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    let entrySnap = readScreenLockSleepSnapshot()
+    if entrySnap.isPasswordRequiredFailSafe {
+        let failure = snapshotFailureContext(entrySnap)
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "未能读取 Gemini 主窗口或侧边栏",
+            gemini_running: true,
+            conv_found: false,
+            in_progress: false,
+            needs_attention: false,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
+    }
+    guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
+        let failure = snapshotFailureContext()
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "未能读取 Gemini 主窗口或侧边栏",
+            gemini_running: true,
+            conv_found: false,
+            in_progress: false,
+            needs_attention: false,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue
+        ))
+    }
+
+    let items = listSidebarConversations(mw)
+    var selectedItem: SidebarConvItem? = nil
+    for it in items {
+        let sel = isElementOrRowSelected(it.element)
+        if sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected {
+            selectedItem = it
+            break
+        }
+    }
+
+    // 1) 零点击优先检查当前已打开会话正文
+    var curTexts: [String] = []
+    collectNonSidebarTexts(mw, maxDepth: 20, out: &curTexts)
+    if curTexts.joined(separator: "\n").contains(taskId) {
+        if let hit = selectedItem ?? items.first {
+            let busyNow = isSidebarItemBusy(hit.desc) || (findStopButton(mw) != nil)
+            emitAndExit(JSONResult(
+                ok: true,
+                code: 0,
+                message: "在当前会话正文命中 task_id",
+                gemini_running: true,
+                conv_id: hit.id,
+                conv_found: true,
+                in_progress: busyNow,
+                needs_attention: isSidebarItemNeedsAttention(hit.desc),
+                sidebar_desc: hit.desc
+            ))
+        }
+    }
+
+    // 2) 零点击检查侧栏标题/描述是否直接含 task_id
+    for it in items.prefix(maxScan) {
+        if it.desc.contains(taskId) {
+            emitAndExit(JSONResult(
+                ok: true,
+                code: 0,
+                message: "在侧边栏标题命中 task_id",
+                gemini_running: true,
+                conv_id: it.id,
+                conv_found: true,
+                in_progress: isSidebarItemBusy(it.desc),
+                needs_attention: isSidebarItemNeedsAttention(it.desc),
+                sidebar_desc: it.desc
+            ))
+        }
+    }
+
+    // 3) 优先扫描正在运行及最新前 maxScan 条会话正文
+    var ordered: [SidebarConvItem] = []
+    var seenIds: Set<String> = []
+    if let sel = selectedItem { seenIds.insert(sel.id) }
+    for it in items where isSidebarItemBusy(it.desc) {
+        if ordered.count >= maxScan { break }
+        if seenIds.insert(it.id).inserted { ordered.append(it) }
+    }
+    for it in items {
+        if ordered.count >= maxScan { break }
+        if seenIds.insert(it.id).inserted { ordered.append(it) }
+    }
+
+    for cand in ordered {
+        _ = axPress(cand.element)
+        _ = waitUntil(timeoutSec: 0.6, intervalMs: 80) {
+            guard let w2 = getMainWindow(axApp),
+                  let fresh = findSidebarConversationById(w2, convId: cand.id) else { return false }
+            let sel = isElementOrRowSelected(fresh.element)
+            return sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
+        }
+        if let w2 = getMainWindow(axApp) {
+            var bodyTexts: [String] = []
+            collectNonSidebarTexts(w2, maxDepth: 20, out: &bodyTexts)
+            if bodyTexts.joined(separator: "\n").contains(taskId) {
+                let busyNow = isSidebarItemBusy(cand.desc) || (findStopButton(w2) != nil)
+                emitAndExit(JSONResult(
+                    ok: true,
+                    code: 0,
+                    message: "在侧边栏会话正文命中 task_id",
+                    gemini_running: true,
+                    conv_id: cand.id,
+                    conv_found: true,
+                    in_progress: busyNow,
+                    needs_attention: isSidebarItemNeedsAttention(cand.desc),
+                    sidebar_desc: cand.desc
+                ))
+            }
+        }
+    }
+
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: "侧边栏近期会话未发现该 task_id",
+        gemini_running: true,
+        conv_found: false,
+        in_progress: false,
+        needs_attention: false
+    ))
+}
+
 emitAndExit(JSONResult(ok: false, code: 2, error: "未知子命令：\(cmd)"))

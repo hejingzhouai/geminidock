@@ -270,6 +270,42 @@ if cmd == "dispatch":
     print(json.dumps(dispatch_out, ensure_ascii=False))
     sys.exit(0)
 
+if cmd == "find-task-conv":
+    tid = arg_val("--task-id")
+    mdir = arg_val("--mount-dir")
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"cmd": cmd, "task_id": tid, "mount_dir": mdir, "t0": time.time()}, ensure_ascii=False) + "\n")
+    rec_cid = os.environ.get("FAKE_FIND_TASK_CONV_ID", "").strip()
+    if rec_cid:
+        if os.environ.get("FAKE_FIND_TASK_CONV_WRITE_DONE") == "1":
+            write_root = os.environ.get("FAKE_FIND_TASK_CONV_PROJECT_DIR", "").strip()
+            if write_root:
+                td = Path(write_root) / ".gemini-task" / tid
+                if td.is_dir():
+                    (td / "result.md").write_text(f"recovered_conv={rec_cid}\nDONE\n", encoding="utf-8")
+        print(json.dumps({
+            "ok": True,
+            "code": 0,
+            "gemini_running": True,
+            "conv_found": True,
+            "conv_id": rec_cid,
+            "in_progress": True,
+            "needs_attention": False,
+            "message": "mock recovered by task_id",
+        }, ensure_ascii=False))
+        sys.exit(0)
+    print(json.dumps({
+        "ok": True,
+        "code": 0,
+        "gemini_running": True,
+        "conv_found": False,
+        "conv_id": "",
+        "in_progress": False,
+        "needs_attention": False,
+        "message": "mock task_id not found",
+    }, ensure_ascii=False))
+    sys.exit(0)
+
 if cmd == "prepare-pool-slot":
     target = canon(arg_val("--dir"))
     prep_fail_raw = os.environ.get("FAKE_PREPARE_POOL_FAIL_JSON", "").strip()
@@ -4825,6 +4861,120 @@ function run(argv) {
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual(st.get("fresh_fallback"), "reuse")
         self.assertEqual(st.get("conv_id"), cid)
+
+    def test_dispatch_timeout_recovers_started_conv_by_task_id(self):
+        """派发超时但侧边栏回查命中已启动会话时，回填 conv_id 转入正常等待 result.md 并成功退出 0。"""
+        rec_cid = "sidebar.conversation.c_rec_timeout01"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_DELAY": "1.2",
+                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.4",
+                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.4",
+                "FAKE_FIND_TASK_CONV_ID": rec_cid,
+                "FAKE_FIND_TASK_CONV_WRITE_DONE": "1",
+                "FAKE_FIND_TASK_CONV_PROJECT_DIR": str(self.child_a),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn("回查侧边栏命中已启动会话", p.stderr)
+        self.assertIn(rec_cid, p.stderr)
+        logs = self._read_logs()
+        find_calls = [r for r in logs if r["cmd"] == "find-task-conv"]
+        self.assertEqual(len(find_calls), 1, find_calls)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertTrue(st.get("conv_recovered"))
+        self.assertEqual(st.get("conv_id"), rec_cid)
+        self.assertEqual(st.get("status"), "done")
+        task_dir = Path(st["result_path"]).parent
+        self.assertFalse((task_dir / ".abandoned").exists())
+
+    def test_dispatch_missing_conv_id_recovers_without_duplicate_dispatch(self):
+        """派发未拿到 conv_id 时先按 task_id 回查，命中后直接回填进入等待，不重复派发。"""
+        rec_cid = "sidebar.conversation.c_rec_missing01"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_EMPTY_CONV_ON_CALLS": json.dumps([1]),
+                "FAKE_FIND_TASK_CONV_ID": rec_cid,
+                "FAKE_FIND_TASK_CONV_WRITE_DONE": "1",
+                "FAKE_FIND_TASK_CONV_PROJECT_DIR": str(self.child_a),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        dispatches = [r for r in logs if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, f"命中已启动会话后不得重复派发：{dispatches}")
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertTrue(st.get("conv_recovered"))
+        self.assertEqual(st.get("conv_id"), rec_cid)
+
+    def test_dispatch_timeout_confirmed_not_started_marks_abandoned(self):
+        """派发超时且按 task_id 回查确认未启动时，退出 13 并标记 task 目录为 abandoned 且写 result.md 末行 ABANDONED。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_DELAY": "1.2",
+                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.4",
+                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.4",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        self.assertIn("回查侧边栏未发现已启动会话", p.stderr)
+        self.assertIn("ABANDONED", p.stderr)
+        logs = self._read_logs()
+        find_calls = [r for r in logs if r["cmd"] == "find-task-conv"]
+        self.assertEqual(len(find_calls), 1, find_calls)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("status"), "failed")
+        self.assertEqual(st.get("exit_code"), 13)
+        self.assertTrue(st.get("abandoned"))
+        res_path = Path(st["result_path"])
+        self.assertTrue(res_path.is_file())
+        self.assertEqual(res_path.read_text(encoding="utf-8").strip().splitlines()[-1], "ABANDONED")
+        ab_file = res_path.parent / ".abandoned"
+        self.assertTrue(ab_file.is_file())
+        self.assertTrue(json.loads(ab_file.read_text(encoding="utf-8")).get("abandoned"))
+
+    def test_dispatch_maybe_sent_fail_stops_suspect_conv_and_marks_abandoned(self):
+        """派发报 MAYBE_SENT 且回查未恢复时，尝试停掉可疑会话并标记 abandoned。"""
+        suspect_cid = "sidebar.conversation.c_maybe_stop01"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1]),
+                "FAKE_DISPATCH_FAIL_CODE": "14",
+                "FAKE_DISPATCH_FAIL_MAYBE_SENT": "1",
+                "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps({"conv_id": suspect_cid}),
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 14, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        stop_calls = [r for r in logs if r["cmd"] in ("stop-conv", "click-stop") and r.get("conv_id") == suspect_cid]
+        self.assertTrue(stop_calls, f"应尝试停掉可疑会话 {suspect_cid}：{logs}")
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertTrue(st.get("abandoned"))
+        res_path = Path(st["result_path"])
+        self.assertEqual(res_path.read_text(encoding="utf-8").strip().splitlines()[-1], "ABANDONED")
 
 
 if __name__ == "__main__":
