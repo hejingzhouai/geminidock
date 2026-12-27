@@ -2402,14 +2402,14 @@ function run(argv) {
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def test_pool_prunes_excess_idle_convs_per_mount(self):
-        """每个挂载目录空闲对话超过上限 K=3 时从 conv_pool.json 摘除多余条目，保留最近使用的 3 个空闲及全部活跃 busy 对话。"""
+        """每个挂载目录空闲对话超过默认上限 K=6 时从 conv_pool.json 摘除多余条目，保留最近使用的 6 个空闲及全部活跃 busy 对话。"""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         other_root = self.root / "other_root"
         other_root.mkdir(parents=True, exist_ok=True)
         mount_a = str(self.parent_a.resolve())
         mount_b = str(other_root.resolve())
         convs = {}
-        # 依据: 构造 10 个 mount_a 空闲 + 2 个活跃 busy + 6 个 mount_b 空闲，验证修剪后每目录仅留 3 个空闲且不碰 busy。
+        # 依据: 构造 10 个 mount_a 空闲 + 2 个活跃 busy + 8 个 mount_b 空闲，验证修剪后每目录默认留 6 个空闲且不碰 busy。
         for i in range(10):
             convs[f"sidebar.conversation.c_a_idle_{i:02d}"] = {
                 "mount_dir": mount_a,
@@ -2432,7 +2432,7 @@ function run(argv) {
                 "last_done": False,
                 "last_outcome": "running",
             }
-        for i in range(6):
+        for i in range(8):
             convs[f"sidebar.conversation.c_b_idle_{i:02d}"] = {
                 "mount_dir": mount_b,
                 "status": "idle",
@@ -2458,11 +2458,48 @@ function run(argv) {
         a_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
         a_busy = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
         b_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
-        self.assertEqual(len(a_idle), 3, a_idle)
-        self.assertEqual(sorted(a_idle), ["sidebar.conversation.c_a_idle_07", "sidebar.conversation.c_a_idle_08", "sidebar.conversation.c_a_idle_09"])
+        self.assertEqual(len(a_idle), 6, a_idle)
+        self.assertEqual(
+            sorted(a_idle),
+            [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(4, 10)],
+        )
         self.assertEqual(sorted(a_busy), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
-        self.assertEqual(len(b_idle), 3, b_idle)
-        self.assertEqual(sorted(b_idle), ["sidebar.conversation.c_b_idle_03", "sidebar.conversation.c_b_idle_04", "sidebar.conversation.c_b_idle_05"])
+        self.assertEqual(len(b_idle), 6, b_idle)
+        self.assertEqual(
+            sorted(b_idle),
+            [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(2, 8)],
+        )
+
+    def test_pool_max_idle_per_mount_env_override(self):
+        """GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 环境变量仍可覆盖默认 6 槽上限。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount_a = str(self.parent_a.resolve())
+        convs = {
+            f"sidebar.conversation.c_ov_{i:02d}": {
+                "mount_dir": mount_a, "status": "idle", "busy_pid": 0, "task_id": "",
+                "turns": 1, "last_used_ts": 100.0 + i, "last_done": True, "last_outcome": "done",
+            }
+            for i in range(8)
+        }
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_ov_07",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "3",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        pool_after = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
+        a_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
+        self.assertEqual(len(a_idle), 3, a_idle)
+        self.assertEqual(sorted(a_idle), [f"sidebar.conversation.c_ov_{i:02d}" for i in range(5, 8)])
 
     def test_dispatch_calls_rename_conv_and_reuse_renames_again(self):
         """派发拿到 conv_id 后调 rename-conv 改名，复用对话时同样改成新名字，且标题不超过 28 字。"""

@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### 改进
+- **每目录空闲槽位默认上限由 `3` 提升至 `6`**：`MAX_IDLE_CONVS_PER_MOUNT` 默认值改为 `6`（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量仍可覆盖），原因：多 Agent 并发派活时 3 个不够。
+
 ### 新增
 - **强制新开对话开关（`--fresh` / MCP `fresh`）**：
   - `gemini-app-run` 新增 `--fresh` 参数（默认关闭，向后兼容）：传入后从首次派发起即置 `force_new_conv=True`，跳过会话池旧槽预检与复用、自动新建独立 Gemini 对话，避免多任务共用同一对话串上下文。
