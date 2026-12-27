@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+
+import colab_mcp_bridge
 
 REPO_DIR = Path(__file__).resolve().parent
 BRIDGE_SCRIPT = REPO_DIR / "colab_mcp_bridge.py"
@@ -179,15 +183,56 @@ if sub == "new":
     print(json.dumps({"cmd": "new", "args": args, "auth": auth_mode}))
     sys.exit(0)
 if sub == "run":
+    # 模拟真实 CLI 选项解析：遇 `--` 才终止 colab run 自身选项，其后依次为 script 与 script_args
+    parsed_gpu = ""
+    parsed_keep = False
     script_path = ""
-    for item in args[1:]:
-        if item.endswith(".py") and Path(item).is_file():
-            script_path = item
-            break
-    content = Path(script_path).read_text(encoding="utf-8") if script_path else ""
+    script_args = []
+    i = 1
+    in_positional = False
+    while i < len(args):
+        tok = args[i]
+        if not in_positional:
+            if tok == "--":
+                in_positional = True
+                i += 1
+                continue
+            if tok == "--keep":
+                parsed_keep = True
+                i += 1
+                continue
+            if tok == "--high-mem":
+                i += 1
+                continue
+            if tok in ("--gpu", "--tpu", "--timeout", "-s", "--env") and i + 1 < len(args):
+                if tok == "--gpu":
+                    parsed_gpu = args[i + 1]
+                i += 2
+                continue
+            if not tok.startswith("-"):
+                script_path = tok
+                in_positional = True
+                i += 1
+                continue
+            i += 1
+        else:
+            if not script_path:
+                script_path = tok
+            else:
+                script_args.append(tok)
+            i += 1
+    content = Path(script_path).read_text(encoding="utf-8") if script_path and Path(script_path).is_file() else ""
     if "SLOW_GPU" in content:
         time.sleep(1.2)
-    print(json.dumps({"cmd": "run", "args": args, "code": content, "auth": auth_mode}))
+    print(json.dumps({
+        "cmd": "run",
+        "args": args,
+        "code": content,
+        "auth": auth_mode,
+        "parsed_gpu": parsed_gpu,
+        "parsed_keep": parsed_keep,
+        "script_args": script_args,
+    }))
     sys.exit(0)
 if sub == "exec":
     stdin_code = ""
@@ -528,6 +573,328 @@ class TestColabMCPBridge(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
+    def test_malformed_jsonrpc_requests_and_non_dict_arguments(self) -> None:
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
+        try:
+            assert client.proc.stdin is not None and client.proc.stdout is not None
+            for raw in ("[]", "null", "123", "{}", json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"})):
+                client.proc.stdin.write(raw + "\n")
+                client.proc.stdin.flush()
+                resp = json.loads(client.proc.stdout.readline())
+                self.assertEqual(resp["error"]["code"], -32600, resp)
+
+            # 纯 Notification（不含 id）静默不回包
+            client.send({"jsonrpc": "2.0", "method": "notifications/cancelled"})
+
+            # 布尔工具兼容整数 0/1 且空串回退 default
+            self.assertEqual(colab_mcp_bridge._parse_bool_arg({"k": 1}, "k", False), (True, None))
+            self.assertEqual(colab_mcp_bridge._parse_bool_arg({"k": 0}, "k", True), (False, None))
+            self.assertEqual(colab_mcp_bridge._parse_bool_arg({"k": ""}, "k", True), (True, None))
+
+            bad_params = client.rpc(10, "tools/call", ["not-an-object"])  # type: ignore[arg-type]
+            self.assertEqual(bad_params["error"]["code"], -32602, bad_params)
+
+            bad_args = client.rpc(11, "tools/call", {"name": "colab_headless_status", "arguments": "not-an-object"})
+            self.assertEqual(bad_args["error"]["code"], -32602, bad_args)
+
+            # 服务仍健壮可响应 ping
+            pong = client.rpc(12, "ping", {})
+            self.assertEqual(pong["result"], {})
+        finally:
+            client.close()
+
+    def test_option_injection_and_string_bool_safety(self) -> None:
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
+        try:
+            client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            # all="false" 绝不能误判成 True 进而触发 colab stop --all 杀掉全部会话
+            stop_false = client.rpc(2, "tools/call", {"name": "colab_session_stop", "arguments": {"all": "false"}})
+            self.assertTrue(stop_false["result"]["isError"], stop_false)
+            self.assertIn("session", stop_false["result"]["content"][0]["text"])
+
+            # keep="false" 正常按自动释放处理
+            run_keep_false = client.rpc(
+                3,
+                "tools/call",
+                {"name": "colab_gpu_run", "arguments": {"code": "print(1)", "keep": "false"}},
+            )
+            self.assertFalse(run_keep_false["result"]["isError"], run_keep_false)
+            self.assertTrue(json.loads(run_keep_false["result"]["content"][0]["text"])["vm_released"])
+
+            # 选项注入拦截：session / packages / remote_path / env key
+            bad_calls = [
+                ("colab_session_new", {"session": "--gpu"}),
+                ("colab_session_new", {"session": "bad name"}),
+                ("colab_file_op", {"session": "gpu1", "action": "install", "packages": ["--index-url=http://127.0.0.1"]}),
+                ("colab_file_op", {"session": "gpu1", "action": "rm", "remote_path": "-rf"}),
+                ("colab_gpu_run", {"code": "print(1)", "env": {"BAD=KEY": "1"}}),
+            ]
+            for idx, (tool_name, tool_args) in enumerate(bad_calls, start=4):
+                resp = client.rpc(idx, "tools/call", {"name": tool_name, "arguments": tool_args})
+                self.assertTrue(resp["result"]["isError"], (tool_name, tool_args, resp))
+        finally:
+            client.close()
+
+    def test_cli_timeout_kills_process_group_and_preserves_partial_output(self) -> None:
+        child_pid_file = Path(self.tmpdir.name) / "grandchild.pid"
+        slow_cli = Path(self.tmpdir.name) / "slow_pgroup_cli.py"
+        slow_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+            "sys.stdout.write('partial-before-timeout\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        slow_cli.chmod(0o755)
+
+        bridge = colab_mcp_bridge.ColabMCPBridge(
+            upstream_cmd=[str(self.fake_upstream)],
+            cli_cmd=[sys.executable, str(slow_cli)],
+        )
+        try:
+            res = bridge._run_colab_cli(["run"], timeout_sec=0.6)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["exit_code"], 124)
+            self.assertIn("partial-before-timeout", res["stdout"])
+            self.assertTrue(child_pid_file.is_file())
+            grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            # 进程组已被清理，孙进程必须已退出
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"grandchild pid {grandchild_pid} leaked after timeout")
+        finally:
+            bridge.close()
+
+    def test_large_output_truncation_and_invalid_utf8_resilience(self) -> None:
+        noisy_cli = Path(self.tmpdir.name) / "noisy_cli.py"
+        noisy_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdout.buffer.write(b'HEAD-' + (b'A' * 2000) + b'\\xff\\xfe-TAIL\\n')\n",
+            encoding="utf-8",
+        )
+        noisy_cli.chmod(0o755)
+        old_cap = os.environ.get("GEMINIDOCK_COLAB_MAX_OUTPUT_CHARS")
+        os.environ["GEMINIDOCK_COLAB_MAX_OUTPUT_CHARS"] = "400"
+        bridge = colab_mcp_bridge.ColabMCPBridge(
+            upstream_cmd=[str(self.fake_upstream)],
+            cli_cmd=[sys.executable, str(noisy_cli)],
+        )
+        try:
+            res = bridge._run_colab_cli(["run"], timeout_sec=5.0)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["stdout_truncated"])
+            self.assertIn("HEAD-", res["stdout"])
+            self.assertIn("-TAIL", res["stdout"])
+            self.assertIn("已截断", res["stdout"])
+            self.assertLess(len(res["stdout"]), 600)
+        finally:
+            bridge.close()
+            if old_cap is None:
+                os.environ.pop("GEMINIDOCK_COLAB_MAX_OUTPUT_CHARS", None)
+            else:
+                os.environ["GEMINIDOCK_COLAB_MAX_OUTPUT_CHARS"] = old_cap
+
+    def test_concurrent_ensure_started_does_not_kill_sibling_upstream(self) -> None:
+        launch_log = Path(self.tmpdir.name) / "upstream_launches.log"
+        slow_upstream = Path(self.tmpdir.name) / "slow_upstream.py"
+        slow_upstream.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            f"with Path({str(launch_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "    f.write(str(os.getpid()) + '\\n')\n"
+            "for raw in sys.stdin:\n"
+            "    line = raw.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    req = json.loads(line)\n"
+            "    m, rid = req.get('method'), req.get('id')\n"
+            "    if rid is None:\n"
+            "        continue\n"
+            "    if m == 'initialize':\n"
+            "        time.sleep(0.25)\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'slow','version':'1'}}}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif m == 'tools/list':\n"
+            "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'tools':[]}}) + '\\n')\n"
+            "        sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        slow_upstream.chmod(0o755)
+
+        bridge = colab_mcp_bridge.ColabMCPBridge(
+            upstream_cmd=[sys.executable, str(slow_upstream)],
+            cli_cmd=[sys.executable, str(self.fake_cli)],
+        )
+        try:
+            results: list[tuple[bool, str]] = []
+            barrier = threading.Barrier(4)
+
+            def worker():
+                barrier.wait()
+                results.append(bridge.ensure_started(timeout_sec=5.0))
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(ok for ok, _ in results), results)
+            launched_pids = [ln for ln in launch_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(launched_pids), 1, f"expected 1 upstream launch, got {launched_pids}")
+        finally:
+            bridge.close()
+
+    def test_script_args_option_separator_blocks_cli_flag_injection(self) -> None:
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
+        try:
+            client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            r = client.rpc(
+                2,
+                "tools/call",
+                {
+                    "name": "colab_gpu_run",
+                    "arguments": {
+                        "code": "print('ok')",
+                        "gpu": "T4",
+                        "keep": False,
+                        "script_args": ["--keep", "--gpu", "H100", "--epochs", "3"],
+                    },
+                },
+            )
+            self.assertFalse(r["result"]["isError"], r)
+            outer = json.loads(r["result"]["content"][0]["text"])
+            inner = json.loads(outer["stdout"])
+            self.assertEqual(inner["parsed_gpu"], "T4")
+            self.assertFalse(inner["parsed_keep"])
+            self.assertEqual(inner["script_args"], ["--keep", "--gpu", "H100", "--epochs", "3"])
+        finally:
+            client.close()
+
+    def test_kill_process_group_reaps_orphan_and_sigterm_ignoring_grandchildren(self) -> None:
+        def _assert_pid_dead(pid: int) -> None:
+            deadline = time.monotonic() + 3.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"grandchild pid {pid} leaked")
+
+        # 反例 A：父进程先退出，但孙进程继承 stdout 管道写端占住管道直到超时
+        gc_a_file = Path(self.tmpdir.name) / "gc_a.pid"
+        cli_a = Path(self.tmpdir.name) / "parent_exits_orphan_holds_pipe.py"
+        cli_a.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"Path({str(gc_a_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        cli_a.chmod(0o755)
+        bridge_a = colab_mcp_bridge.ColabMCPBridge(upstream_cmd=[str(self.fake_upstream)], cli_cmd=[sys.executable, str(cli_a)])
+        try:
+            res_a = bridge_a._run_colab_cli(["run"], timeout_sec=0.5)
+            self.assertEqual(res_a["exit_code"], 124)
+            _assert_pid_dead(int(gc_a_file.read_text(encoding="utf-8").strip()))
+        finally:
+            bridge_a.close()
+
+        # 反例 B：父进程响应 SIGTERM 秒退，但孙进程忽略 SIGTERM 必须升级 SIGKILL 才会被杀掉
+        gc_b_file = Path(self.tmpdir.name) / "gc_b.pid"
+        cli_b = Path(self.tmpdir.name) / "grandchild_ignores_sigterm.py"
+        cli_b.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+            f"Path({str(gc_b_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        cli_b.chmod(0o755)
+        bridge_b = colab_mcp_bridge.ColabMCPBridge(upstream_cmd=[str(self.fake_upstream)], cli_cmd=[sys.executable, str(cli_b)])
+        try:
+            res_b = bridge_b._run_colab_cli(["run"], timeout_sec=0.5)
+            self.assertEqual(res_b["exit_code"], 124)
+            _assert_pid_dead(int(gc_b_file.read_text(encoding="utf-8").strip()))
+        finally:
+            bridge_b.close()
+
+    def test_sigterm_during_long_cli_call_exits_fast_and_kills_child_group(self) -> None:
+        cli_pid_file = Path(self.tmpdir.name) / "long_cli.pid"
+        long_cli = Path(self.tmpdir.name) / "long_blocking_cli.py"
+        long_cli.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\n"
+            "from pathlib import Path\n"
+            f"Path({str(cli_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        long_cli.chmod(0o755)
+
+        client = _BridgeClient(str(self.fake_upstream), str(long_cli))
+        try:
+            client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            client.send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "colab_gpu_run", "arguments": {"code": "print(1)", "timeout_sec": 60}},
+            })
+            # 等待无头 CLI 启动落盘 PID
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not cli_pid_file.is_file():
+                time.sleep(0.05)
+            self.assertTrue(cli_pid_file.is_file(), "long_cli did not start")
+            cli_pid = int(cli_pid_file.read_text(encoding="utf-8").strip())
+
+            t0 = time.monotonic()
+            client.proc.send_signal(signal.SIGTERM)
+            rc = client.proc.wait(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 4.5, f"bridge blocked too long on SIGTERM: {elapsed:.2f}s")
+
+            # 底层活跃 CLI 进程组必须被 bridge.close() 一并杀干净
+            dead_deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < dead_deadline:
+                try:
+                    os.kill(cli_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"active CLI pid {cli_pid} leaked after bridge SIGTERM")
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

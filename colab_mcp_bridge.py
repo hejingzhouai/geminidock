@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import json
+import math
 import os
 import re
 import shutil
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,8 @@ VALID_GPUS = frozenset({"T4", "L4", "G4", "A100", "H100"})
 VALID_TPUS = frozenset({"V5E1", "V6E1"})
 VALID_AUTH_MODES = frozenset({"oauth2", "adc"})
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DEFAULT_MAX_OUTPUT_CHARS = 200_000
 
 HEADLESS_TOOL_NAMES = frozenset({
     "colab_headless_status",
@@ -385,6 +389,157 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
 
 
+def _decode_maybe_bytes(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _max_output_chars() -> int:
+    raw = os.environ.get("GEMINIDOCK_COLAB_MAX_OUTPUT_CHARS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 256:
+                return val
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_OUTPUT_CHARS
+
+
+def _truncate_output(text: str, limit: int | None = None) -> tuple[str, bool]:
+    cap = _max_output_chars() if limit is None else max(256, int(limit))
+    if len(text) <= cap:
+        return text, False
+    head = cap // 2
+    tail = cap - head
+    omitted = len(text) - cap
+    marker = f"\n... [输出过长已截断，省略 {omitted} 字符] ...\n"
+    return f"{text[:head]}{marker}{text[-tail:]}", True
+
+
+def _parse_bool_arg(args: dict[str, Any], key: str, default: bool = False) -> tuple[bool, str | None]:
+    val = args.get(key)
+    if val is None:
+        return default, None
+    if isinstance(val, bool):
+        return val, None
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val), None
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if not low:
+            return default, None
+        if low in ("true", "1", "yes"):
+            return True, None
+        if low in ("false", "0", "no"):
+            return False, None
+    return default, f"参数 {key} 必须是布尔值。"
+
+
+def _validate_session_name(session: str) -> str | None:
+    if not session:
+        return "缺少必填参数 session。"
+    if session.startswith("-"):
+        return f"非法 session 名称（不能以 '-' 开头）：{session}"
+    if any(ch.isspace() or ord(ch) < 32 for ch in session):
+        return f"非法 session 名称（不能包含空白或控制字符）：{session}"
+    return None
+
+
+def _validate_cli_value(val: str, label: str) -> str | None:
+    if "\x00" in val:
+        return f"参数 {label} 包含非法空字节。"
+    if val.startswith("-"):
+        return f"参数 {label} 不能以 '-' 开头：{val}"
+    return None
+
+
+def _validate_env_map(env_map: Any) -> tuple[list[str], str | None]:
+    if env_map is None:
+        return [], None
+    if not isinstance(env_map, dict):
+        return [], "参数 env 必须是键值对对象。"
+    out: list[str] = []
+    for k, v in env_map.items():
+        ks = str(k).strip()
+        if not ks or not _ENV_KEY_RE.match(ks):
+            return [], f"非法环境变量名：{k!r}（仅允许字母、数字与下划线，且不能以数字开头）。"
+        vs = str(v)
+        if "\x00" in vs:
+            return [], f"环境变量 {ks} 的值包含非法空字节。"
+        out.extend(["--env", f"{ks}={vs}"])
+    return out, None
+
+
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """终止并彻底收割子进程及其整个进程组（含父先退孙留占管道、孙忽略 SIGTERM 等场景）。"""
+    pgid = proc.pid
+    can_killpg = pgid > 1 and pgid != os.getpgrp()
+
+    def _group_alive() -> bool:
+        if not can_killpg:
+            return proc.poll() is None
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return proc.poll() is None
+
+    if _group_alive() or proc.poll() is None:
+        if can_killpg:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+        elif proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not _group_alive():
+                break
+            time.sleep(0.05)
+
+        if _group_alive() or proc.poll() is None:
+            if can_killpg:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+            elif proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
 def resolve_colab_mcp_cmd() -> list[str]:
     """Resolve the official browser-mode colab-mcp executable command."""
     env_bin = (
@@ -497,8 +652,11 @@ class ColabMCPBridge:
         self._client_out = client_out or sys.stdout
         self._client_write_lock = threading.Lock()
         self._upstream_write_lock = threading.Lock()
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._startup_lock = threading.Lock()
         self._pending_lock = threading.Lock()
+        self._active_cli_lock = threading.Lock()
+        self._active_cli_procs: set[subprocess.Popen[Any]] = set()
 
         self._proc: subprocess.Popen[str] | None = None
         self._started = False
@@ -575,11 +733,19 @@ class ColabMCPBridge:
                     elif method in ("notifications/progress", "notifications/message"):
                         self._emit_client(msg)
         finally:
+            is_current = False
             with self._lifecycle_lock:
                 if self._proc is proc:
+                    is_current = True
                     self._started = False
             rc = proc.poll()
-            self._fail_all_pending(f"上游 colab-mcp 进程已退出 (exit={rc})")
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except Exception:
+                    rc = proc.poll()
+            if is_current:
+                self._fail_all_pending(f"上游 colab-mcp 进程已退出 (exit={rc})")
 
     def _send_upstream_raw(self, payload: dict[str, Any]) -> None:
         proc = self._proc
@@ -629,65 +795,73 @@ class ColabMCPBridge:
             if self._started and self._is_proc_alive():
                 return True, ""
 
-            self._cleanup_proc_locked()
-            exe = self.upstream_cmd[0]
-            if "/" in exe and not Path(exe).exists():
-                self._last_start_error = (
-                    f"未找到官方 colab-mcp 可执行文件：{exe}。"
-                    "请先运行 bash setup-colab.sh 完成安装。"
-                )
-                return False, self._last_start_error
-
-            try:
-                proc = subprocess.Popen(
-                    self.upstream_cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    env=_subprocess_env(),
-                )
-            except OSError as exc:
-                self._last_start_error = (
-                    f"启动官方 colab-mcp 失败 ({' '.join(self.upstream_cmd)}): {exc}。"
-                    "请运行 bash setup-colab.sh 重新安装。"
-                )
-                return False, self._last_start_error
-
-            self._proc = proc
-            self._stderr_tail.clear()
-            threading.Thread(target=self._stdout_reader_loop, args=(proc,), daemon=True).start()
-            threading.Thread(target=self._stderr_reader_loop, args=(proc,), daemon=True).start()
-
-        try:
-            init_resp = self._rpc_upstream(
-                "initialize",
-                {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": SERVER_INFO,
-                },
-                timeout_sec=timeout_sec,
-            )
-            if "error" in init_resp:
-                raise RuntimeError(f"上游 initialize 失败: {init_resp['error']}")
-            self._send_upstream_raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        with self._startup_lock:
             with self._lifecycle_lock:
-                self._started = True
-                self._last_start_error = ""
-            try:
-                self._refresh_upstream_tools(timeout_sec=5.0)
-            except Exception:
-                pass
-            return True, ""
-        except Exception as exc:
-            tail = " | ".join(list(self._stderr_tail)[-5:])
-            err = f"初始化官方 colab-mcp 失败: {exc}" + (f" (stderr: {tail})" if tail else "")
-            with self._lifecycle_lock:
-                self._last_start_error = err
+                if self._started and self._is_proc_alive():
+                    return True, ""
+
                 self._cleanup_proc_locked()
-            return False, err
+                exe = self.upstream_cmd[0]
+                if "/" in exe and not Path(exe).exists():
+                    self._last_start_error = (
+                        f"未找到官方 colab-mcp 可执行文件：{exe}。"
+                        "请先运行 bash setup-colab.sh 完成安装。"
+                    )
+                    return False, self._last_start_error
+
+                try:
+                    proc = subprocess.Popen(
+                        self.upstream_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        errors="replace",
+                        bufsize=1,
+                        env=_subprocess_env(),
+                        start_new_session=True,
+                    )
+                except OSError as exc:
+                    self._last_start_error = (
+                        f"启动官方 colab-mcp 失败 ({' '.join(self.upstream_cmd)}): {exc}。"
+                        "请运行 bash setup-colab.sh 重新安装。"
+                    )
+                    return False, self._last_start_error
+
+                self._proc = proc
+                self._stderr_tail.clear()
+                threading.Thread(target=self._stdout_reader_loop, args=(proc,), daemon=True).start()
+                threading.Thread(target=self._stderr_reader_loop, args=(proc,), daemon=True).start()
+
+            try:
+                init_resp = self._rpc_upstream(
+                    "initialize",
+                    {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": SERVER_INFO,
+                    },
+                    timeout_sec=timeout_sec,
+                )
+                if "error" in init_resp:
+                    raise RuntimeError(f"上游 initialize 失败: {init_resp['error']}")
+                self._send_upstream_raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                with self._lifecycle_lock:
+                    self._started = True
+                    self._last_start_error = ""
+                try:
+                    self._refresh_upstream_tools(timeout_sec=5.0)
+                except Exception:
+                    pass
+                return True, ""
+            except Exception as exc:
+                tail = " | ".join(list(self._stderr_tail)[-5:])
+                err = f"初始化官方 colab-mcp 失败: {exc}" + (f" (stderr: {tail})" if tail else "")
+                with self._lifecycle_lock:
+                    self._last_start_error = err
+                    if self._proc is proc:
+                        self._cleanup_proc_locked()
+                return False, err
 
     def _cleanup_proc_locked(self) -> None:
         proc = self._proc
@@ -695,16 +869,7 @@ class ColabMCPBridge:
         self._started = False
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+        _kill_process_group(proc)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if stream is not None:
@@ -713,8 +878,17 @@ class ColabMCPBridge:
                 pass
 
     def close(self) -> None:
+        with self._active_cli_lock:
+            active_cli = list(self._active_cli_procs)
+            self._active_cli_procs.clear()
+        for cli_proc in active_cli:
+            try:
+                _kill_process_group(cli_proc)
+            except Exception:
+                pass
         with self._lifecycle_lock:
             self._cleanup_proc_locked()
+        self._fail_all_pending("colab-mcp 桥接进程正在关闭")
 
     # ------------------------------------------------------------------
     # Headless google-colab-cli helpers & tool handlers
@@ -747,8 +921,13 @@ class ColabMCPBridge:
 
     @staticmethod
     def _clamp_timeout(raw: Any, default_sec: float, min_sec: float = 15.0, max_sec: float = 3600.0) -> float:
+        if raw is None or isinstance(raw, bool):
+            return default_sec
         try:
-            return max(min_sec, min(max_sec, float(default_sec if raw is None else raw)))
+            val = float(raw)
+            if not math.isfinite(val):
+                return default_sec
+            return max(min_sec, min(max_sec, val))
         except (TypeError, ValueError):
             return default_sec
 
@@ -771,36 +950,16 @@ class ColabMCPBridge:
 
         full_cmd = list(self.cli_cmd) + ["--auth", auth_mode] + list(subargs)
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 full_cmd,
-                input=stdin_text,
-                stdin=None if stdin_text is not None else subprocess.DEVNULL,
-                capture_output=True,
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_sec,
+                errors="replace",
                 env=_subprocess_env(),
+                start_new_session=True,
             )
-            stdout = _strip_ansi(proc.stdout).strip()
-            stderr = _strip_ansi(proc.stderr).strip()
-            combined = f"{stdout}\n{stderr}"
-            auth_needed = proc.returncode != 0 and _looks_like_auth_needed(combined)
-            return {
-                "ok": proc.returncode == 0,
-                "exit_code": proc.returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-                "auth_required": auth_needed,
-            }
-        except subprocess.TimeoutExpired as exc:
-            stdout = _strip_ansi((exc.stdout or "") if isinstance(exc.stdout, str) else "").strip()
-            stderr = _strip_ansi((exc.stderr or "") if isinstance(exc.stderr, str) else "").strip()
-            return {
-                "ok": False,
-                "exit_code": 124,
-                "stdout": stdout,
-                "stderr": f"执行超时（>{timeout_sec:.0f}s）" + (f"：{stderr}" if stderr else ""),
-                "auth_required": False,
-            }
         except OSError as exc:
             return {
                 "ok": False,
@@ -809,6 +968,55 @@ class ColabMCPBridge:
                 "stderr": f"调用 colab CLI 失败：{exc}",
                 "auth_required": False,
             }
+
+        with self._active_cli_lock:
+            self._active_cli_procs.add(proc)
+        try:
+            raw_out, raw_err = proc.communicate(input=stdin_text, timeout=timeout_sec)
+            stdout_full = _strip_ansi(_decode_maybe_bytes(raw_out)).strip()
+            stderr_full = _strip_ansi(_decode_maybe_bytes(raw_err)).strip()
+            combined = f"{stdout_full}\n{stderr_full}"
+            auth_needed = proc.returncode != 0 and _looks_like_auth_needed(combined)
+            stdout, out_trunc = _truncate_output(stdout_full)
+            stderr, err_trunc = _truncate_output(stderr_full)
+            return {
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "stdout_truncated": out_trunc,
+                "stderr_truncated": err_trunc,
+                "auth_required": auth_needed,
+            }
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc)
+            rem_out, rem_err = "", ""
+            try:
+                rem_out, rem_err = proc.communicate(timeout=2.0)
+            except Exception:
+                pass
+            stdout_full = _strip_ansi(_decode_maybe_bytes(exc.stdout) + _decode_maybe_bytes(rem_out)).strip()
+            stderr_full = _strip_ansi(_decode_maybe_bytes(exc.stderr) + _decode_maybe_bytes(rem_err)).strip()
+            stdout, out_trunc = _truncate_output(stdout_full)
+            stderr, err_trunc = _truncate_output(stderr_full)
+            return {
+                "ok": False,
+                "exit_code": 124,
+                "stdout": stdout,
+                "stderr": f"执行超时（>{timeout_sec:.0f}s）" + (f"：{stderr}" if stderr else ""),
+                "stdout_truncated": out_trunc,
+                "stderr_truncated": err_trunc,
+                "auth_required": False,
+            }
+        finally:
+            with self._active_cli_lock:
+                self._active_cli_procs.discard(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
 
     def _format_cli_tool_result(
         self,
@@ -823,6 +1031,10 @@ class ColabMCPBridge:
             "stdout": res["stdout"],
             "stderr": res["stderr"],
         }
+        if res.get("stdout_truncated"):
+            payload["stdout_truncated"] = True
+        if res.get("stderr_truncated"):
+            payload["stderr_truncated"] = True
         if extra:
             payload.update(extra)
         if res.get("auth_required"):
@@ -889,9 +1101,17 @@ class ColabMCPBridge:
             return {"isError": True, "content": [{"type": "text", "text": accel_err}]}
 
         timeout_sec = self._clamp_timeout(args.get("timeout_sec"), default_sec=600.0, min_sec=15.0, max_sec=3600.0)
-        keep = bool(args.get("keep", False))
-        high_mem = bool(args.get("high_mem", False))
+        keep, keep_err = _parse_bool_arg(args, "keep", False)
+        if keep_err:
+            return {"isError": True, "content": [{"type": "text", "text": keep_err}]}
+        high_mem, hm_err = _parse_bool_arg(args, "high_mem", False)
+        if hm_err:
+            return {"isError": True, "content": [{"type": "text", "text": hm_err}]}
         session = str(args.get("session") or "").strip()
+        if session:
+            sess_err = _validate_session_name(session)
+            if sess_err:
+                return {"isError": True, "content": [{"type": "text", "text": sess_err}]}
 
         subargs = ["run", "--timeout", str(int(timeout_sec))]
         if session:
@@ -905,32 +1125,37 @@ class ColabMCPBridge:
         if keep:
             subargs.append("--keep")
 
-        env_map = args.get("env")
-        if isinstance(env_map, dict):
-            for k, v in env_map.items():
-                ks = str(k).strip()
-                if ks:
-                    subargs.extend(["--env", f"{ks}={v}"])
+        env_flags, env_err = _validate_env_map(args.get("env"))
+        if env_err:
+            return {"isError": True, "content": [{"type": "text", "text": env_err}]}
+        subargs.extend(env_flags)
 
         temp_script: Path | None = None
         try:
             if script_path_raw:
-                script_p = Path(script_path_raw).expanduser()
+                script_p = Path(script_path_raw).expanduser().resolve()
                 if not script_p.is_file():
                     return {"isError": True, "content": [{"type": "text", "text": f"本地脚本不存在：{script_p}"}]}
                 target_script = str(script_p)
             else:
                 fd, tmp_name = tempfile.mkstemp(prefix="geminidock-colab-", suffix=".py")
-                os.chmod(tmp_name, 0o600)
+                temp_script = Path(tmp_name)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(str(code))
-                temp_script = Path(tmp_name)
+                os.chmod(tmp_name, 0o600)
                 target_script = tmp_name
 
-            subargs.append(target_script)
+            # 插入 `--` 终止 colab run 自身选项解析，防止 script_args 中的 `--keep`/`--gpu` 反向注入 CLI 标志
+            subargs.extend(["--", target_script])
             script_args = args.get("script_args")
-            if isinstance(script_args, list):
-                subargs.extend(str(x) for x in script_args)
+            if script_args is not None:
+                if not isinstance(script_args, list):
+                    return {"isError": True, "content": [{"type": "text", "text": "参数 script_args 必须是字符串数组。"}]}
+                for x in script_args:
+                    xs = str(x)
+                    if "\x00" in xs:
+                        return {"isError": True, "content": [{"type": "text", "text": "参数 script_args 包含非法空字节。"}]}
+                    subargs.append(xs)
 
             res = self._run_colab_cli(subargs, auth_mode=auth_mode, timeout_sec=timeout_sec + 60.0)
             extra = {
@@ -950,11 +1175,15 @@ class ColabMCPBridge:
     def _handle_colab_session_new(self, args: dict[str, Any]) -> dict[str, Any]:
         auth_mode = self._resolve_auth_mode(args)
         session = str(args.get("session") or "").strip()
-        if not session:
-            return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 session（建议传入简短名称如 gpu1）。"}]}
+        sess_err = _validate_session_name(session)
+        if sess_err:
+            return {"isError": True, "content": [{"type": "text", "text": sess_err}]}
         gpu, tpu, accel_err = self._validate_accelerator(args)
         if accel_err:
             return {"isError": True, "content": [{"type": "text", "text": accel_err}]}
+        high_mem, hm_err = _parse_bool_arg(args, "high_mem", False)
+        if hm_err:
+            return {"isError": True, "content": [{"type": "text", "text": hm_err}]}
 
         timeout_sec = self._clamp_timeout(args.get("timeout_sec"), default_sec=180.0, min_sec=15.0, max_sec=600.0)
         subargs = ["new", "-s", session]
@@ -962,7 +1191,7 @@ class ColabMCPBridge:
             subargs.extend(["--gpu", gpu])
         if tpu:
             subargs.extend(["--tpu", tpu])
-        if bool(args.get("high_mem", False)):
+        if high_mem:
             subargs.append("--high-mem")
 
         res = self._run_colab_cli(subargs, auth_mode=auth_mode, timeout_sec=timeout_sec)
@@ -974,8 +1203,9 @@ class ColabMCPBridge:
     def _handle_colab_session_exec(self, args: dict[str, Any]) -> dict[str, Any]:
         auth_mode = self._resolve_auth_mode(args)
         session = str(args.get("session") or "").strip()
-        if not session:
-            return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 session。"}]}
+        sess_err = _validate_session_name(session)
+        if sess_err:
+            return {"isError": True, "content": [{"type": "text", "text": sess_err}]}
         code = args.get("code")
         file_path_raw = str(args.get("file_path") or "").strip()
         if (code is None or str(code) == "") and not file_path_raw:
@@ -987,7 +1217,7 @@ class ColabMCPBridge:
         subargs = ["exec", "-s", session, "--timeout", str(int(timeout_sec))]
         stdin_text: str | None = None
         if file_path_raw:
-            fp = Path(file_path_raw).expanduser()
+            fp = Path(file_path_raw).expanduser().resolve()
             if not fp.is_file():
                 return {"isError": True, "content": [{"type": "text", "text": f"本地文件不存在：{fp}"}]}
             subargs.extend(["-f", str(fp)])
@@ -996,24 +1226,28 @@ class ColabMCPBridge:
 
         output_image = str(args.get("output_image") or "").strip()
         if output_image:
-            subargs.extend(["--output-image", str(Path(output_image).expanduser())])
+            subargs.extend(["--output-image", str(Path(output_image).expanduser().resolve())])
 
-        env_map = args.get("env")
-        if isinstance(env_map, dict):
-            for k, v in env_map.items():
-                ks = str(k).strip()
-                if ks:
-                    subargs.extend(["--env", f"{ks}={v}"])
+        env_flags, env_err = _validate_env_map(args.get("env"))
+        if env_err:
+            return {"isError": True, "content": [{"type": "text", "text": env_err}]}
+        subargs.extend(env_flags)
 
         res = self._run_colab_cli(subargs, auth_mode=auth_mode, stdin_text=stdin_text, timeout_sec=timeout_sec + 30.0)
         return self._format_cli_tool_result(res, auth_mode=auth_mode, extra={"session": session})
 
     def _handle_colab_session_stop(self, args: dict[str, Any]) -> dict[str, Any]:
         auth_mode = self._resolve_auth_mode(args)
-        stop_all = bool(args.get("all", False))
+        stop_all, all_err = _parse_bool_arg(args, "all", False)
+        if all_err:
+            return {"isError": True, "content": [{"type": "text", "text": all_err}]}
         session = str(args.get("session") or "").strip()
-        if not stop_all and not session:
-            return {"isError": True, "content": [{"type": "text", "text": "请提供 session 名称，或传 all=true 停止全部活跃会话。"}]}
+        if not stop_all:
+            if not session:
+                return {"isError": True, "content": [{"type": "text", "text": "请提供 session 名称，或传 all=true 停止全部活跃会话。"}]}
+            sess_err = _validate_session_name(session)
+            if sess_err:
+                return {"isError": True, "content": [{"type": "text", "text": sess_err}]}
         subargs = ["stop", "--all"] if stop_all else ["stop", "-s", session]
         res = self._run_colab_cli(subargs, auth_mode=auth_mode, timeout_sec=60.0)
         return self._format_cli_tool_result(res, auth_mode=auth_mode, extra={"session": session, "all": stop_all})
@@ -1022,14 +1256,19 @@ class ColabMCPBridge:
         auth_mode = self._resolve_auth_mode(args)
         session = str(args.get("session") or "").strip()
         action = str(args.get("action") or "").strip().lower()
-        if not session:
-            return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 session。"}]}
+        sess_err = _validate_session_name(session)
+        if sess_err:
+            return {"isError": True, "content": [{"type": "text", "text": sess_err}]}
         if action not in ("ls", "upload", "download", "rm", "install"):
             return {"isError": True, "content": [{"type": "text", "text": f"不支持的 action：{action}（支持 ls/upload/download/rm/install）。"}]}
 
         timeout_sec = self._clamp_timeout(args.get("timeout_sec"), default_sec=300.0, min_sec=15.0, max_sec=1800.0)
         local_path = str(args.get("local_path") or "").strip()
         remote_path = str(args.get("remote_path") or "").strip()
+        if remote_path:
+            rp_err = _validate_cli_value(remote_path, "remote_path")
+            if rp_err:
+                return {"isError": True, "content": [{"type": "text", "text": rp_err}]}
 
         if action == "ls":
             subargs = ["ls", "-s", session]
@@ -1038,23 +1277,34 @@ class ColabMCPBridge:
         elif action == "upload":
             if not local_path or not remote_path:
                 return {"isError": True, "content": [{"type": "text", "text": "upload 必须提供 local_path 与 remote_path。"}]}
-            lp = Path(local_path).expanduser()
+            lp = Path(local_path).expanduser().resolve()
             if not lp.is_file():
                 return {"isError": True, "content": [{"type": "text", "text": f"本地待上传文件不存在：{lp}"}]}
             subargs = ["upload", "-s", session, str(lp), remote_path]
         elif action == "download":
             if not remote_path or not local_path:
                 return {"isError": True, "content": [{"type": "text", "text": "download 必须提供 remote_path 与 local_path。"}]}
-            subargs = ["download", "-s", session, remote_path, str(Path(local_path).expanduser())]
+            subargs = ["download", "-s", session, remote_path, str(Path(local_path).expanduser().resolve())]
         elif action == "rm":
             if not remote_path:
                 return {"isError": True, "content": [{"type": "text", "text": "rm 必须提供 remote_path。"}]}
             subargs = ["rm", "-s", session, remote_path]
         else:  # install
             pkgs = args.get("packages")
-            if not isinstance(pkgs, list) or not [str(p).strip() for p in pkgs if str(p).strip()]:
+            if not isinstance(pkgs, list):
                 return {"isError": True, "content": [{"type": "text", "text": "install 必须提供非空 packages 列表。"}]}
-            subargs = ["install", "-s", session] + [str(p).strip() for p in pkgs if str(p).strip()]
+            clean_pkgs: list[str] = []
+            for p in pkgs:
+                ps = str(p).strip()
+                if not ps:
+                    continue
+                p_err = _validate_cli_value(ps, "packages")
+                if p_err:
+                    return {"isError": True, "content": [{"type": "text", "text": p_err}]}
+                clean_pkgs.append(ps)
+            if not clean_pkgs:
+                return {"isError": True, "content": [{"type": "text", "text": "install 必须提供非空 packages 列表。"}]}
+            subargs = ["install", "-s", session] + clean_pkgs
 
         res = self._run_colab_cli(subargs, auth_mode=auth_mode, timeout_sec=timeout_sec)
         return self._format_cli_tool_result(res, auth_mode=auth_mode, extra={"session": session, "action": action})
@@ -1248,13 +1498,31 @@ class ColabMCPBridge:
             return result
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
 
+    @staticmethod
+    def _valid_rpc_id(raw_id: Any) -> bool:
+        return isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         method = req.get("method")
+        has_id = "id" in req
         req_id = req.get("id")
-        params = req.get("params") or {}
+        raw_params = req.get("params")
 
-        if method == "notifications/initialized" or req_id is None:
+        if not isinstance(method, str) or not method.strip():
+            safe_id = req_id if self._valid_rpc_id(req_id) else None
+            return {"jsonrpc": "2.0", "id": safe_id, "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"}}
+
+        if method == "notifications/initialized" or not has_id:
             return None
+        if not self._valid_rpc_id(req_id):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: id must be a string or integer"}}
+
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
         if method == "initialize":
             self.ensure_started()
@@ -1280,9 +1548,13 @@ class ColabMCPBridge:
 
         if method == "tools/call":
             name = str(params.get("name") or "")
-            args = params.get("arguments") or {}
-            if not isinstance(args, dict):
-                args = {}
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
 
             if name == "colab_headless_status":
                 res = self._handle_colab_headless_status(args)
@@ -1316,9 +1588,12 @@ class ColabMCPBridge:
 
 def main() -> int:
     bridge = ColabMCPBridge()
+    interrupted = False
 
     def _on_signal(_signum, _frame):
-        bridge.close()
+        nonlocal interrupted
+        interrupted = True
+        # 仅触发主线程退出，交由 finally 先行 bridge.close() 杀掉活跃子进程组再非阻塞关闭线程池
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _on_signal)
@@ -1335,23 +1610,31 @@ def main() -> int:
         if resp is not None:
             bridge._emit_client(resp)
 
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="colab-mcp-worker")
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="colab-mcp-worker") as pool:
-            for raw in sys.stdin:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    req = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    bridge._emit_client({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
-                    continue
-                if req.get("method") == "tools/call":
-                    pool.submit(_dispatch_worker, req)
-                else:
-                    _dispatch_worker(req)
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                bridge._emit_client({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                continue
+            if not isinstance(req, dict):
+                bridge._emit_client({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: request must be a JSON object"}})
+                continue
+            if req.get("method") == "tools/call":
+                pool.submit(_dispatch_worker, req)
+            else:
+                _dispatch_worker(req)
     finally:
-        bridge.close()
+        if interrupted:
+            bridge.close()
+            pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=True)
+            bridge.close()
     return 0
 
 
