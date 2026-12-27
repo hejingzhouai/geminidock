@@ -27,6 +27,7 @@ import itertools
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -94,6 +95,10 @@ MAX_CONTINUE_SEND_FAILS = 3
 MAX_LIVE_CONV_CHECKS = 3  # 依据: 12-11 17:40 实测池里 73 个空闲对话逐个 conv-status(每个 10-35 秒)占着派发锁 30 分钟,堵住 10 件派发;找到 1 个健康的就停,最多查 3 个,都不行改开新对话
 # 依据: 任务书约定续跑或派发连续发送失败后最多改开新对话重派 1 次，避免无限开新对话刷屏
 MAX_REDISPATCH_NEW_CONV = 1
+# 依据: 新开对话遇到退出码 12 或未拿到 conv_id 时退避 5~10 秒自动重试 1 次
+MAX_FRESH_RETRIES = 1
+FRESH_RETRY_BACKOFF_MIN_SEC = 5.0
+FRESH_RETRY_BACKOFF_MAX_SEC = 10.0
 # 依据: Issue #10 — pool_all_busy 时限制最大重试次数与退避间隔，避免在 480s 内每 2 秒狂点侧边栏
 DEFAULT_MAX_POOL_BUSY_RETRIES = 3
 DEFAULT_POOL_BUSY_RETRY_WAIT_SECS = 10.0
@@ -163,6 +168,18 @@ def _fmt_wait_minutes(minutes: float) -> str:
     if float(minutes).is_integer():
         return str(int(minutes))
     return f"{minutes:g}"
+
+
+def get_fresh_retry_backoff_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return random.uniform(FRESH_RETRY_BACKOFF_MIN_SEC, FRESH_RETRY_BACKOFF_MAX_SEC)
 
 
 # ax_helper 在 code 11 等窗口/锁屏失败场景返回的诊断字段，派发或建槽失败时须透传至任务状态与错误日志便于排障
@@ -2825,6 +2842,7 @@ def cmd_run(args) -> int:
                             resp.update(extract_ax_lock_diagnostics(c_resp))
     else:
         pool_busy_retries = 0
+        fresh_retry_count = 0
         max_pool_busy_retries = get_max_pool_busy_retries()
         pool_busy_wait_sec = get_pool_busy_retry_wait_sec()
         explicit_pool_busy_retries_env = bool(os.environ.get("GEMINI_APP_MAX_POOL_BUSY_RETRIES", "").strip())
@@ -2901,7 +2919,7 @@ def cmd_run(args) -> int:
 
         try:
             while True:
-                if (pool_busy_retries > 0 or redispatch_count > 0 or slot_waited) and gemini_was_running and not get_gemini_app_pids():
+                if (pool_busy_retries > 0 or redispatch_count > 0 or fresh_retry_count > 0 or slot_waited) and gemini_was_running and not get_gemini_app_pids():
                     code = 13
                     resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
                     break
@@ -2917,88 +2935,90 @@ def cmd_run(args) -> int:
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
 
-                # 第 1 步（短锁）：读取会话池并回收死租约，立刻放锁
+                # 新开对话（force_new_conv）跳过分步短锁，直接进入单一全程锁，保证 新建对话->选文件夹->切任务模式->拿 conv_id->登记池 全程原子串行
                 pref_candidates: list[str] = []
                 excl_candidates: list[str] = []
-                with fair_lock("pool-read", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
-                    if not locked:
-                        code = 13
-                        resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                        break
-                    if dispatch_enter_ts is None:
-                        dispatch_enter_ts = time.time()
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
-                    restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                    if restarted_app:
+                prechecked_bad: set[str] = set()
+                if not force_new_conv:
+                    # 第 1 步（短锁）：读取会话池并回收死租约，立刻放锁
+                    with fair_lock("pool-read", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+                        if not locked:
+                            code = 13
+                            resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                            break
+                        if dispatch_enter_ts is None:
+                            dispatch_enter_ts = time.time()
                         pool = load_pool()
                         if reap_dead_pool_leases(pool):
                             save_pool(pool)
-                    pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
-                    if force_new_conv:
-                        pref_candidates = []
-                        excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
+                        restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                        if restarted_app:
+                            pool = load_pool()
+                            if reap_dead_pool_leases(pool):
+                                save_pool(pool)
+                        pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
 
-                # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
-                prechecked_bad: set[str] = set()
-                if not force_new_conv and pref_candidates:
-                    checks_done = 0
-                    found_healthy = False
-                    for cid in pref_candidates:
-                        if found_healthy or checks_done >= MAX_LIVE_CONV_CHECKS:
-                            break
-                        rem = dispatch_deadline_ts - time.time()
-                        if rem <= 0:
-                            break
-                        chk_timeout = min(get_helper_conv_status_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
-                        checks_done += 1
-                        with fair_lock("precheck-conv-status", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_chk:
-                            if not locked_chk:
+                    # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
+                    if pref_candidates:
+                        checks_done = 0
+                        found_healthy = False
+                        for cid in pref_candidates:
+                            if found_healthy or checks_done >= MAX_LIVE_CONV_CHECKS:
                                 break
-                            chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
-                            if chk_data.get("timeout"):
-                                prechecked_bad.add(cid)
-                                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
-                            elif (
-                                chk_code == 0
-                                and chk_data.get("ok")
-                                and chk_data.get("gemini_running")
-                                and not chk_data.get("conv_found")
-                                and "未能读取" not in str(chk_data.get("message") or "")
-                            ):
-                                prechecked_bad.add(cid)
-                                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
-                            elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
-                                if chk_data.get("needs_attention"):
+                            rem = dispatch_deadline_ts - time.time()
+                            if rem <= 0:
+                                break
+                            chk_timeout = min(get_helper_conv_status_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
+                            checks_done += 1
+                            with fair_lock("precheck-conv-status", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_chk:
+                                if not locked_chk:
+                                    break
+                                chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
+                                if chk_data.get("timeout"):
                                     prechecked_bad.add(cid)
-                                    p_now = load_pool()
-                                    entry = p_now.get("conversations", {}).get(cid)
-                                    if isinstance(entry, dict):
-                                        entry["last_done"] = False
-                                        entry["last_outcome"] = "needs_attention"
-                                        save_pool(p_now)
-                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
-                                elif chk_data.get("in_progress"):
+                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
+                                elif (
+                                    chk_code == 0
+                                    and chk_data.get("ok")
+                                    and chk_data.get("gemini_running")
+                                    and not chk_data.get("conv_found")
+                                    and "未能读取" not in str(chk_data.get("message") or "")
+                                ):
                                     prechecked_bad.add(cid)
-                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
+                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
+                                elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
+                                    if chk_data.get("needs_attention"):
+                                        prechecked_bad.add(cid)
+                                        p_now = load_pool()
+                                        entry = p_now.get("conversations", {}).get(cid)
+                                        if isinstance(entry, dict):
+                                            entry["last_done"] = False
+                                            entry["last_outcome"] = "needs_attention"
+                                            save_pool(p_now)
+                                        eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
+                                    elif chk_data.get("in_progress"):
+                                        prechecked_bad.add(cid)
+                                        eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
+                                    else:
+                                        found_healthy = True
                                 else:
                                     found_healthy = True
-                            else:
-                                found_healthy = True
 
                 if time.time() >= dispatch_deadline_ts:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
 
-                # 第 3 步（短锁派发）：重新读池过滤间隙被抢走的会话，--skip-post-wait 把等生成开始移出锁外
+                # 第 3 步（全程持锁派发）：新开对话走单一 fresh-dispatch 锁覆盖建聊/选目录/切任务/拿 conv_id/入池全流程
                 has_known_busy_after_dispatch = False
-                with fair_lock("dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+                dispatch_lock_action = "fresh-dispatch" if force_new_conv else "dispatch"
+                with fair_lock(dispatch_lock_action, LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
                     if not locked:
                         code = 13
                         resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                         break
+                    if dispatch_enter_ts is None:
+                        dispatch_enter_ts = time.time()
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
@@ -3071,6 +3091,9 @@ def cmd_run(args) -> int:
                                     active_slot_ticket = None
                                 if conv_title:
                                     rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
+                            else:
+                                code = 13
+                                resp = {"ok": False, "code": 13, "error": "派发未拿到 conv_id", "missing_conv_id": True}
                         elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                             bad_cid = resp.get("conv_id") or ""
                             if bad_cid:
@@ -3103,6 +3126,28 @@ def cmd_run(args) -> int:
                     if not resp.get("error"):
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
+                is_missing_conv_id = bool(resp.get("missing_conv_id")) or ("派发未拿到 conv_id" in str(resp.get("error") or ""))
+                if force_new_conv and (code == 12 or is_missing_conv_id) and fresh_retry_count < MAX_FRESH_RETRIES:
+                    if get_gemini_app_pids():
+                        gemini_was_running = True
+                    fresh_retry_count += 1
+                    backoff_sec = min(get_fresh_retry_backoff_sec(), max(0.0, dispatch_deadline_ts - time.time()))
+                    eprint(
+                        f"[gemini-app-run] 新开对话失败（退出码 {code}：{resp.get('error') or '未知错误'}），"
+                        f"{backoff_sec:.1f}s 后重试（第 {fresh_retry_count}/{MAX_FRESH_RETRIES} 次）..."
+                    )
+                    wait_until = time.monotonic() + backoff_sec
+                    app_closed_during_wait = False
+                    while time.monotonic() < wait_until:
+                        if gemini_was_running and not get_gemini_app_pids():
+                            app_closed_during_wait = True
+                            break
+                        time.sleep(min(0.5, max(0.0, wait_until - time.monotonic())))
+                    if app_closed_during_wait or (gemini_was_running and not get_gemini_app_pids()):
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
+                        break
+                    continue
                 if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                     redispatch_count += 1
                     force_new_conv = True

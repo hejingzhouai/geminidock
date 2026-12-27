@@ -142,6 +142,22 @@ if cmd == "dispatch":
         print(json.dumps(fail_payload, ensure_ascii=False))
         sys.exit(fcode)
 
+    empty_conv_calls_raw = os.environ.get("FAKE_DISPATCH_EMPTY_CONV_ON_CALLS", "")
+    empty_conv_calls = set(json.loads(empty_conv_calls_raw)) if empty_conv_calls_raw else set()
+    if dispatch_cnt in empty_conv_calls:
+        print(json.dumps({
+            "ok": True,
+            "code": 0,
+            "folder_mode": "parent",
+            "mount_dir": mount or target,
+            "target_dir": target,
+            "foreground_sec": 0.0,
+            "prev_app": "Claude",
+            "conv_id": "",
+            "dispatch_mode": "new_menu" if (not preferred_convs and allow_folder_menu) else "reuse",
+        }, ensure_ascii=False))
+        sys.exit(0)
+
     busy_once_flag = log_file.with_suffix(".busy_once")
     if os.environ.get("FAKE_POOL_BUSY_ONCE") == "1" and not busy_once_flag.exists():
         busy_once_flag.write_text("1", encoding="utf-8")
@@ -617,6 +633,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_WAIT_SLOT_MIN",
             "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC",
             "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC",
+            "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC",
         ):
             env.pop(k, None)
         if extra:
@@ -4548,6 +4565,99 @@ function run(argv) {
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual(st.get("exit_code"), 13)
         self.assertIn("等待 0.01 分钟无空闲槽", st.get("error", ""))
+
+    def test_fresh_dispatch_holds_single_lock_and_serializes_concurrent_calls(self):
+        """并发 --fresh 新开对话通过单一 fresh-dispatch 锁全程串行（不再拆分 pool-read 锁）。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_DELAY": "0.25",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        procs = [
+            subprocess.Popen(
+                [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(2)
+        ]
+        try:
+            for pr in procs:
+                out, err = pr.communicate(timeout=20)
+                self.assertEqual(pr.returncode, 0, (out, err))
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.kill()
+        logs = sorted([r for r in self._read_logs() if r["cmd"] == "dispatch"], key=lambda r: r["t0"])
+        self.assertEqual(len(logs), 2, logs)
+        self.assertGreaterEqual(logs[1]["t0"], logs[0]["t1"] - 0.02, f"并发 --fresh 未串行：{logs}")
+        lock_log = self.state_dir / "lock_hold.jsonl"
+        actions = [json.loads(ln)["action"] for ln in lock_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(actions.count("fresh-dispatch"), 2, actions)
+        self.assertNotIn("pool-read", actions, actions)
+
+    def test_fresh_retry_once_on_exit_12_succeeds(self):
+        """--fresh 首次遇到退出码 12 时自动退避后重试 1 次并成功。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1]),
+                "FAKE_DISPATCH_FAIL_CODE": "12",
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.15",
+            },
+        )
+        t0 = time.monotonic()
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertGreaterEqual(elapsed, 0.14)
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 2, dispatches)
+        self.assertIn("新开对话失败（退出码 12", p.stderr)
+        self.assertIn("第 1/1 次", p.stderr)
+
+    def test_fresh_retry_once_on_missing_conv_id_succeeds(self):
+        """--fresh 首次派发未拿到 conv_id 时自动退避后重试 1 次并成功。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_EMPTY_CONV_ON_CALLS": json.dumps([1]),
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.15",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 2, dispatches)
+        self.assertIn("派发未拿到 conv_id", p.stderr)
+        self.assertIn("第 1/1 次", p.stderr)
+
+    def test_fresh_retry_default_backoff_in_5_to_10s_range(self):
+        """默认新开对话重试退避间隔落在 5~10 秒区间内。"""
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_backoff_chk", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        orig = os.environ.pop("GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC", None)
+        try:
+            vals = [mod.get_fresh_retry_backoff_sec() for _ in range(20)]
+            for v in vals:
+                self.assertGreaterEqual(v, 5.0)
+                self.assertLessEqual(v, 10.0)
+        finally:
+            if orig is not None:
+                os.environ["GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC"] = orig
 
 
 if __name__ == "__main__":

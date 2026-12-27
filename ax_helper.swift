@@ -3468,7 +3468,7 @@ if cmd == "dispatch" {
             ))
         }
         var newCid = ""
-        _ = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
+        _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
             guard let w2 = getMainWindow(axApp) else { return false }
             if let added = listSidebarConversations(w2).first(where: { !beforeIds.contains($0.id) }) {
                 newCid = added.id
