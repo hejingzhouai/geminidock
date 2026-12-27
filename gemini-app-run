@@ -2538,7 +2538,7 @@ def cmd_run(args) -> int:
     code = 13
     resp: dict = {}
     redispatch_count = 0
-    force_new_conv = False
+    force_new_conv = bool(getattr(args, "fresh", False))
     local_excluded_convs: set[str] = set()
     dispatch_enter_ts: float | None = None
     if target_conv_id:
@@ -3494,6 +3494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
+    p.add_argument("--fresh", action="store_true", help="强制新开 Gemini 对话，不复用会话池中的旧对话（默认关闭，沿用会话池复用）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
