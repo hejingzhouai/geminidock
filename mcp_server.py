@@ -140,11 +140,6 @@ TOOLS = [
                     "type": "string",
                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
                 },
-                "fresh": {
-                    "type": "boolean",
-                    "description": "是否强制新开 Gemini 对话而不复用会话池中的旧对话，默认 false（透传 --fresh）",
-                    "default": False,
-                },
                 "background": {
                     "type": "boolean",
                     "description": "是否异步后台派发（仅短检不阻塞），默认 false",
@@ -520,7 +515,6 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
-                    fresh=bool(args.get("fresh", False)),
                 )
             elif name == "status":
                 res = _run_status(

@@ -7,7 +7,7 @@
 ### 新增
 - **强制新开对话开关（`--fresh` / MCP `fresh`）**：
   - `gemini-app-run` 新增 `--fresh` 参数（默认关闭，向后兼容）：传入后从首次派发起即置 `force_new_conv=True`，跳过会话池旧槽预检与复用、自动新建独立 Gemini 对话，避免多任务共用同一对话串上下文。
-  - `mcp_server.py` 的 `dispatch` 与 `followup` 工具 Schema 新增可选布尔参数 `fresh`（默认 `false`），为 `true` 时透传 `--fresh` 给 `gemini-app-run`。
+  - `mcp_server.py` 的 `dispatch` 工具 Schema 新增可选布尔参数 `fresh`（默认 `false`），为 `true` 时透传 `--fresh` 给 `gemini-app-run`（`followup` 固定续接 `conv_id`，不暴露 `fresh`）。
 
 ## [1.4.0] - 2026-12-16
 

@@ -72,7 +72,7 @@ bash uninstall.sh [--dry-run] [--all]
    - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
 2. **`followup`**
    - 必填：`conv_id`（已有对话 ID）、`dir`（项目绝对路径）、`text`（追问内容）
-   - 可选：`timeout` / `timeout_min`、`model`、`fresh`（布尔值，默认 `false`）、`background`、`wait_seconds`（含义同 `dispatch`）
+   - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`；`followup` 固定续接原对话，不支持 `fresh`）
    - 返回结构同 `dispatch`
 3. **`status`**
    - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态与最新 `result.md` 正文）

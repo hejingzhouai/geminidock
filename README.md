@@ -142,7 +142,7 @@ bash scripts/doctor.sh
 | MCP 工具 | 参数 | 行为 |
 | :--- | :--- | :--- |
 | `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `fresh`（布尔，默认 `false`）, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；`fresh=true` 时强制新开对话不复用池中旧槽（避免串上下文）；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
-| `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `fresh`（布尔，默认 `false`）, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型、透传 `fresh` 与异步返回 |
+| `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型与异步返回（不支持 `fresh`） |
 | `status` | `all`（默认 `false`）, `task_id`（任务 ID 或 PID） | 查全局状态或按 `task_id` 直接取结构化进度与最新 `result.md`；长任务等待期间同连接不阻塞 |
 
 ### 通过 CLI 直接调用

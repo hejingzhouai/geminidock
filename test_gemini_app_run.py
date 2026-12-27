@@ -3690,8 +3690,11 @@ function run(argv) {
             if t["name"] in ("dispatch", "followup"):
                 self.assertIn("model", t["inputSchema"]["properties"])
                 self.assertNotIn("model", t["inputSchema"]["required"])
+            if t["name"] == "dispatch":
                 self.assertIn("fresh", t["inputSchema"]["properties"])
                 self.assertNotIn("fresh", t["inputSchema"]["required"])
+            elif t["name"] == "followup":
+                self.assertNotIn("fresh", t["inputSchema"]["properties"])
 
     def test_fresh_flag_forces_new_conv_from_first_dispatch(self):
         """传 --fresh 时从第一次派发起 force_new_conv=True：不挑旧槽、排除池内会话、开启 --allow-folder-menu 且跳过候选预检。"""

@@ -94,14 +94,14 @@ Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP tools (`d
 
 ### Fresh Conversation Mode (`--fresh` / MCP `fresh`)
 
-By default (`fresh=false`), GeminiDock reuses idle conversations from the pre-warmed pool for zero-popup dispatch. When you want strict context isolation (a brand-new Gemini conversation per task without reusing any existing pool slot), pass `--fresh` on the CLI or `fresh: true` in MCP `dispatch` / `followup`:
+By default (`fresh=false`), GeminiDock reuses idle conversations from the pre-warmed pool for zero-popup dispatch. When you want strict context isolation (a brand-new Gemini conversation per task without reusing any existing pool slot), pass `--fresh` on the CLI or `fresh: true` in MCP `dispatch` (not applicable to `followup`, which always continues `conv_id`):
 
 ```bash
 geminidock --dir ~/projects/my-app --brief examples/brief-template.md --fresh --timeout 20
 ```
 
 ```json
-{"dir": "/Users/me/projects/my-app", "brief_text": "...", "fresh": true}
+{"dir": "~/projects/my-app", "brief_text": "...", "fresh": true}
 ```
 
 ### Optional: Google Colab Headless GPU Extension (`google-colab-cli` + `colab-mcp`)

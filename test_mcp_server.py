@@ -112,13 +112,13 @@ class McpServerTests(unittest.TestCase):
         tools = {name: set(t["inputSchema"]["properties"].keys()) for name, t in tools_by_name.items()}
         self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status"})
         self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "fresh", "background", "wait_seconds"}.issubset(tools["dispatch"]))
-        self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "fresh", "background", "wait_seconds"}.issubset(tools["followup"]))
+        self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["followup"]))
+        self.assertNotIn("fresh", tools["followup"])
         self.assertTrue({"all", "task_id"}.issubset(tools["status"]))
-        for name in ("dispatch", "followup"):
-            fresh_prop = tools_by_name[name]["inputSchema"]["properties"]["fresh"]
-            self.assertEqual(fresh_prop.get("type"), "boolean")
-            self.assertIs(fresh_prop.get("default"), False)
-            self.assertNotIn("fresh", tools_by_name[name]["inputSchema"]["required"])
+        fresh_prop = tools_by_name["dispatch"]["inputSchema"]["properties"]["fresh"]
+        self.assertEqual(fresh_prop.get("type"), "boolean")
+        self.assertIs(fresh_prop.get("default"), False)
+        self.assertNotIn("fresh", tools_by_name["dispatch"]["inputSchema"]["required"])
 
     def test_sync_fast_task_returns_done(self) -> None:
         res = mcp_server._run_dispatch(str(self.tmp), "FAST_TASK", 5, wait_seconds=5)
@@ -400,7 +400,7 @@ class McpServerTests(unittest.TestCase):
         )
         self.assertFalse(resp_followup_fresh["result"].get("isError"), resp_followup_fresh)
         data_followup_fresh = json.loads(resp_followup_fresh["result"]["content"][0]["text"])
-        self.assertIn("fresh=1", data_followup_fresh["result"])
+        self.assertIn("fresh=0", data_followup_fresh["result"])
 
         for req_id, extra_args in ((33, {}), (34, {"fresh": False}), (35, {"fresh": None})):
             args = {"dir": str(self.tmp), "brief_text": "FAST_TASK", "wait_seconds": 5}

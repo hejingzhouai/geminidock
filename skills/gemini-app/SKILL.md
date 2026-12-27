@@ -32,7 +32,7 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
    ```bash
    gemini-app-run --dir /path/to/project --conv-id <conv_id> --brief /tmp/followup.md
    ```
-   或直接调 MCP 的 `followup(conv_id, dir, text, model, fresh, background, wait_seconds)`。
+   或直接调 MCP 的 `followup(conv_id, dir, text, model, background, wait_seconds)`（`followup` 固定续接原对话，不支持 `fresh`）。
 
 3. **查运行状态与按 ID 回收结果**：
    ```bash
