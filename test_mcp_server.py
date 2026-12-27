@@ -46,6 +46,7 @@ if "FAIL_FAST" in brief_text:
 model_val = arg_val("--model")
 timeout_val = arg_val("--timeout")
 fresh_flag = "--fresh" in args
+wait_slot_val = arg_val("--wait-slot", "UNSET")
 
 task_id = f"T-{os.getpid()}"
 task_path = state_dir / "tasks" / f"{task_id}-{os.getpid()}.json"
@@ -68,7 +69,7 @@ if "SLOW" in brief_text:
 if "NOISY_STDERR" in brief_text:
     sys.stderr.write("[gemini-app-run] 模拟尾部 stderr 日志\\n")
 
-res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\nfresh={int(fresh_flag)}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
+res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\nfresh={int(fresh_flag)}\\nwait_slot={wait_slot_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
 meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
@@ -111,14 +112,19 @@ class McpServerTests(unittest.TestCase):
         tools_by_name = {t["name"]: t for t in resp["result"]["tools"]}
         tools = {name: set(t["inputSchema"]["properties"].keys()) for name, t in tools_by_name.items()}
         self.assertEqual(set(tools.keys()), {"dispatch", "followup", "status"})
-        self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "fresh", "background", "wait_seconds"}.issubset(tools["dispatch"]))
+        self.assertTrue({"dir", "brief_text", "timeout", "timeout_min", "model", "fresh", "wait_slot_minutes", "background", "wait_seconds"}.issubset(tools["dispatch"]))
         self.assertTrue({"conv_id", "dir", "text", "timeout", "timeout_min", "model", "background", "wait_seconds"}.issubset(tools["followup"]))
         self.assertNotIn("fresh", tools["followup"])
+        self.assertNotIn("wait_slot_minutes", tools["followup"])
         self.assertTrue({"all", "task_id"}.issubset(tools["status"]))
         fresh_prop = tools_by_name["dispatch"]["inputSchema"]["properties"]["fresh"]
         self.assertEqual(fresh_prop.get("type"), "boolean")
         self.assertIs(fresh_prop.get("default"), False)
         self.assertNotIn("fresh", tools_by_name["dispatch"]["inputSchema"]["required"])
+        ws_prop = tools_by_name["dispatch"]["inputSchema"]["properties"]["wait_slot_minutes"]
+        self.assertEqual(ws_prop.get("type"), "integer")
+        self.assertEqual(ws_prop.get("default"), 30)
+        self.assertNotIn("wait_slot_minutes", tools_by_name["dispatch"]["inputSchema"]["required"])
 
     def test_sync_fast_task_returns_done(self) -> None:
         res = mcp_server._run_dispatch(str(self.tmp), "FAST_TASK", 5, wait_seconds=5)
@@ -416,6 +422,39 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(resp_default["result"].get("isError"), resp_default)
             data_default = json.loads(resp_default["result"]["content"][0]["text"])
             self.assertIn("fresh=0", data_default["result"])
+
+    def test_wait_slot_minutes_forwarding_and_validation(self) -> None:
+        """dispatch 透传可选整数 wait_slot_minutes 到 --wait-slot，支持 0、省略/null，非法值返回 -32602。"""
+        for req_id, ws_val, expected in (
+            (41, 0, "wait_slot=0"),
+            (42, 15, "wait_slot=15"),
+            (43, None, "wait_slot=UNSET"),
+        ):
+            args = {"dir": str(self.tmp), "brief_text": "FAST_TASK", "wait_seconds": 5}
+            if ws_val is not None:
+                args["wait_slot_minutes"] = ws_val
+            else:
+                args["wait_slot_minutes"] = None
+            resp = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "dispatch", "arguments": args}}
+            )
+            self.assertFalse(resp["result"].get("isError"), resp)
+            data = json.loads(resp["result"]["content"][0]["text"])
+            self.assertIn(expected, data["result"])
+
+        for req_id, bad_val in ((44, -1), (45, True), (46, 1.5)):
+            resp_bad = mcp_server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dispatch",
+                        "arguments": {"dir": str(self.tmp), "brief_text": "FAST_TASK", "wait_slot_minutes": bad_val},
+                    },
+                }
+            )
+            self.assertEqual(resp_bad["error"]["code"], -32602, resp_bad)
 
 
 if __name__ == "__main__":

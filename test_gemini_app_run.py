@@ -614,6 +614,9 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_PLIST",
             "GEMINI_APP_RUN_ACCOUNT_CONFIG",
             "GEMINI_APP_RUN_USER_ALIAS",
+            "GEMINI_APP_RUN_WAIT_SLOT_MIN",
+            "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC",
+            "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC",
         ):
             env.pop(k, None)
         if extra:
@@ -1217,9 +1220,9 @@ function run(argv) {
         pool_file = self.state_dir / "conv_pool.json"
         env_base = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_RESERVE_SEC": "0"})
 
-        # 1) 空池不带授权 -> 失败退 13
+        # 1) 空池不带授权且 --wait-slot 0 -> 立刻失败退 13
         p_denied = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5", "--wait-slot", "0"],
             env=env_base, capture_output=True, text=True,
         )
         self.assertEqual(p_denied.returncode, 13, (p_denied.stdout, p_denied.stderr))
@@ -3693,8 +3696,11 @@ function run(argv) {
             if t["name"] == "dispatch":
                 self.assertIn("fresh", t["inputSchema"]["properties"])
                 self.assertNotIn("fresh", t["inputSchema"]["required"])
+                self.assertIn("wait_slot_minutes", t["inputSchema"]["properties"])
+                self.assertNotIn("wait_slot_minutes", t["inputSchema"]["required"])
             elif t["name"] == "followup":
                 self.assertNotIn("fresh", t["inputSchema"]["properties"])
+                self.assertNotIn("wait_slot_minutes", t["inputSchema"]["properties"])
 
     def test_fresh_flag_forces_new_conv_from_first_dispatch(self):
         """传 --fresh 时从第一次派发起 force_new_conv=True：不挑旧槽、排除池内会话、开启 --allow-folder-menu 且跳过候选预检。"""
@@ -3759,6 +3765,7 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0",
                 "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "2",
                 "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
             },
@@ -4378,6 +4385,169 @@ function run(argv) {
         cs_block = src[cs_start:cs_end]
         self.assertIn("screen_locked: failure.snapshot.screenLocked", cs_block)
         self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
+
+    def test_wait_slot_zero_fails_immediately(self):
+        """--wait-slot 0 与 GEMINI_APP_RUN_WAIT_SLOT_MIN=0 均保持旧行为立刻退出 13，不排队等待。"""
+        env_cli = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_POOL_BUSY_ALWAYS": "1"},
+        )
+        p1 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "0", "--timeout", "1", "--poll", "0.2"],
+            env=env_cli, capture_output=True, text=True,
+        )
+        self.assertEqual(p1.returncode, 13, (p1.stdout, p1.stderr))
+        self.assertEqual(len([r for r in self._read_logs() if r["cmd"] == "dispatch"]), 1)
+
+        self.log_file.unlink(missing_ok=True)
+        env_env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0"},
+        )
+        p2 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_env, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 13, (p2.stdout, p2.stderr))
+        self.assertEqual(len([r for r in self._read_logs() if r["cmd"] == "dispatch"]), 1)
+
+    def test_wait_slot_waits_for_slot_release_and_emits_heartbeat(self):
+        """槽位全忙且不允许建槽时，进入 FCFS 等槽队列并输出心跳，槽位释放后自动拿到并成功完成。"""
+        import threading
+        mount = os.path.realpath(str(self.parent_a))
+        cid = "sidebar.conversation.c_wait_rel01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "busy", "busy_pid": os.getpid(),
+                    "task_id": "t_holder", "turns": 1, "last_used_ts": time.time(),
+                    "last_done": False, "last_outcome": "running",
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        def release_later():
+            time.sleep(0.55)
+            pool_file.write_text(json.dumps({
+                "conversations": {
+                    cid: {
+                        "mount_dir": mount, "status": "idle", "busy_pid": 0,
+                        "task_id": "", "turns": 1, "last_used_ts": time.time(),
+                        "last_done": True, "last_outcome": "done", "reserved_until": 0.0,
+                    }
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+
+        t = threading.Thread(target=release_later, daemon=True)
+        t.start()
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "0.15",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        t.join(timeout=3)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn("等待空闲槽心跳", p.stderr)
+        self.assertIn("第 1 位", p.stderr)
+        self.assertIn("已等待", p.stderr)
+        st_files = list((self.state_dir / "tasks").glob("*.json"))
+        self.assertTrue(st_files)
+        st = json.loads(st_files[0].read_text(encoding="utf-8"))
+        self.assertTrue(st.get("slot_waited"))
+        self.assertEqual(st.get("conv_id"), cid)
+
+    def test_wait_slot_fifo_order_between_two_waiters(self):
+        """多个任务同时等空闲槽时严格按先来先服务顺序拿槽。"""
+        import threading
+        mount = os.path.realpath(str(self.parent_a))
+        cid = "sidebar.conversation.c_fifo01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "busy", "busy_pid": os.getpid(),
+                    "task_id": "t_holder", "turns": 1, "last_used_ts": time.time(),
+                    "last_done": False, "last_outcome": "running",
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        brief_a = self.root / "brief_fifo_a.md"
+        brief_b = self.root / "brief_fifo_b.md"
+        brief_a.write_text("FIFO_WAITER_A\n", encoding="utf-8")
+        brief_b.write_text("FIFO_WAITER_B\n", encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "10",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+            },
+        )
+        p_a = subprocess.Popen(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(brief_a), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.35)
+        p_b = subprocess.Popen(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(brief_b), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.35)
+        # 释放槽位：应先给先排队的 A，A 完成后释放再给 B
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0,
+                    "task_id": "", "turns": 1, "last_used_ts": time.time(),
+                    "last_done": True, "last_outcome": "done", "reserved_until": 0.0,
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        out_a, err_a = p_a.communicate(timeout=15)
+        out_b, err_b = p_b.communicate(timeout=15)
+        self.assertEqual(p_a.returncode, 0, (out_a, err_a))
+        self.assertEqual(p_b.returncode, 0, (out_b, err_b))
+        # 验证 A 先拿到槽并先于 B 完成派发（检查 task state 中的 dispatched_at 与 brief_src）
+        states = [json.loads(sf.read_text(encoding="utf-8")) for sf in (self.state_dir / "tasks").glob("*.json")]
+        st_a = next(s for s in states if s.get("brief_src") == str(brief_a.resolve()))
+        st_b = next(s for s in states if s.get("brief_src") == str(brief_b.resolve()))
+        self.assertLess(st_a["dispatched_at"], st_b["dispatched_at"], (st_a, st_b))
+        self.assertIn("第 2 位", err_b)
+
+    def test_wait_slot_timeout_exits_13_with_clear_message(self):
+        """等待空闲槽超时仍按退出码 13 失败，并写明「等待 N 分钟无空闲槽」且输出心跳。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "0.15",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+                "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.2",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "0.01", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        self.assertIn("等待空闲槽心跳", p.stderr)
+        self.assertIn("等待 0.01 分钟无空闲槽", p.stderr)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("exit_code"), 13)
+        self.assertIn("等待 0.01 分钟无空闲槽", st.get("error", ""))
 
 
 if __name__ == "__main__":
