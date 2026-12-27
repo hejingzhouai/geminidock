@@ -3032,6 +3032,8 @@ function run(argv) {
         loader.exec_module(mod)
         mod.STATE_DIR = state_dir
         mod.TASKS_DIR = state_dir / "tasks"
+        mod.TASK_ID_LOCK_FILE = state_dir / "task_id.lock"
+        mod.TASK_ID_REGISTRY_DIR = state_dir / "task_ids"
         mod.LOCK_FILE = state_dir / "dispatch.lock"
         mod.LOCK_QUEUE_DIR = state_dir / "lock_queue"
         mod.LOCK_HOLD_LOG_FILE = state_dir / "lock_hold.jsonl"
@@ -5114,6 +5116,67 @@ function run(argv) {
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual(st.get("fresh_fallback"), "reuse")
         self.assertEqual(st.get("conv_id"), cid_zero)
+
+    def test_task_id_globally_unique_across_two_dirs_same_second(self):
+        """两目录同一秒并发派发时，task_id 经全局锁与全量任务记录查重保持全局唯一不撞号。"""
+        other_root = self.root / "other_dir_uniq"
+        other_child = other_root / "subproj"
+        other_child.mkdir(parents=True, exist_ok=True)
+
+        # 1) 同秒固定时钟下跨两目录 + 已有 TASKS_DIR 历史记录查重
+        mod = self._load_cli_module(self.state_dir)
+        fixed_dt = mod.datetime.datetime(2026, 12, 27, 23, 42, 58)
+
+        class FixedDateTime(mod.datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_dt
+
+        # 预先在 TASKS_DIR 写入一条同秒记录（模拟其他目录历史任务）
+        (self.state_dir / "tasks" / "20261227-234258-99999.json").write_text(
+            json.dumps({"task_id": "20261227-234258", "dir": "/tmp/elsewhere"}), encoding="utf-8"
+        )
+        orig_dt = mod.datetime.datetime
+        mod.datetime.datetime = FixedDateTime
+        try:
+            tid1, dir1 = mod.create_task_dir(self.child_a)
+            tid2, dir2 = mod.create_task_dir(other_child)
+            tid3, dir3 = mod.create_task_dir(self.child_a)
+        finally:
+            mod.datetime.datetime = orig_dt
+        self.assertEqual([tid1, tid2, tid3], ["20261227-234258-01", "20261227-234258-02", "20261227-234258-03"])
+        self.assertTrue(dir1.is_dir() and dir2.is_dir() and dir3.is_dir())
+
+        # 2) 多进程端到端并发：两目录同一秒各派 2 单（共 4 单），全部 task_id 互不相同
+        state_dir2 = self.root / "state_cross_dir_conc"
+        env = self._base_env(
+            connected=[self.parent_a, other_root],
+            extra={
+                "GEMINI_APP_RUN_STATE_DIR": str(state_dir2),
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        targets = [self.child_a, other_child, self.child_a, other_child]
+        procs = [
+            subprocess.Popen(
+                [str(CLI_BIN), "--dir", str(t), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for t in targets
+        ]
+        try:
+            for pr in procs:
+                out, err = pr.communicate(timeout=25)
+                self.assertEqual(pr.returncode, 0, (out, err))
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.kill()
+        task_files = list((state_dir2 / "tasks").glob("*.json"))
+        self.assertEqual(len(task_files), 4, task_files)
+        tids = [json.loads(f.read_text(encoding="utf-8"))["task_id"] for f in task_files]
+        self.assertEqual(len(set(tids)), 4, f"跨目录并发出现重复 task_id：{tids}")
 
 
 if __name__ == "__main__":

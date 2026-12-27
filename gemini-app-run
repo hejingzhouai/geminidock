@@ -47,6 +47,8 @@ HELPER_SRC = SCRIPT_DIR / "ax_helper.swift"
 HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_HELPER_BIN", str(SCRIPT_DIR / "gemini-ax-helper")))
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
 TASKS_DIR = STATE_DIR / "tasks"
+TASK_ID_LOCK_FILE = STATE_DIR / "task_id.lock"
+TASK_ID_REGISTRY_DIR = STATE_DIR / "task_ids"
 LOCK_FILE = STATE_DIR / "dispatch.lock"
 LOCK_QUEUE_DIR = STATE_DIR / "lock_queue"
 SLOT_QUEUE_DIR = STATE_DIR / "slot_queue"
@@ -1469,21 +1471,81 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
     return res.returncode, data
 
 
+def _existing_task_ids_for_prefix(prefix: str) -> set[str]:
+    """收集 TASKS_DIR 与 TASK_ID_REGISTRY_DIR 中以 prefix 开头的已用 task_id，确保跨目录全局唯一。"""
+    taken: set[str] = set()
+    if TASK_ID_REGISTRY_DIR.is_dir():
+        try:
+            for p in TASK_ID_REGISTRY_DIR.glob(f"{prefix}*.id"):
+                taken.add(p.stem)
+        except OSError:
+            pass
+    if TASKS_DIR.is_dir():
+        try:
+            for p in TASKS_DIR.glob(f"{prefix}*.json"):
+                stem = p.stem
+                taken.add(stem)
+                if "-" in stem:
+                    head, tail = stem.rsplit("-", 1)
+                    if tail.isdigit():
+                        taken.add(head)
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("task_id"):
+                        taken.add(str(data["task_id"]))
+                except Exception:
+                    pass
+        except OSError:
+            pass
+    return taken
+
+
 def create_task_dir(project_dir: Path) -> tuple[str, Path]:
-    """原子创建 .gemini-task/<task_id> 目录，避免同秒并发触发 FileExistsError。"""
-    base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    """加全局锁并校验全目录已用任务记录，原子分配全局唯一 task_id 并创建 .gemini-task/<task_id>。"""
+    ensure_state_dirs()
+    TASK_ID_REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
     task_root = project_dir / ".gemini-task"
     task_root.mkdir(parents=True, exist_ok=True)
-    candidate = base
-    idx = 1
-    while True:
-        task_dir = task_root / candidate
+    with open(TASK_ID_LOCK_FILE, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            task_dir.mkdir(parents=False, exist_ok=False)
-            return candidate, task_dir
-        except FileExistsError:
-            candidate = f"{base}-{idx:02d}"
-            idx += 1
+            base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            taken = _existing_task_ids_for_prefix(base)
+            candidate = base
+            idx = 1
+            while True:
+                task_dir = task_root / candidate
+                reg_file = TASK_ID_REGISTRY_DIR / f"{candidate}.id"
+                if candidate in taken or reg_file.exists() or task_dir.exists():
+                    candidate = f"{base}-{idx:02d}"
+                    idx += 1
+                    continue
+                try:
+                    task_dir.mkdir(parents=False, exist_ok=False)
+                except FileExistsError:
+                    candidate = f"{base}-{idx:02d}"
+                    idx += 1
+                    continue
+                try:
+                    fd = os.open(str(reg_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                    with os.fdopen(fd, "w", encoding="utf-8") as rf:
+                        rf.write(f"{os.getpid()} {project_dir}\n")
+                except FileExistsError:
+                    try:
+                        task_dir.rmdir()
+                    except OSError:
+                        pass
+                    candidate = f"{base}-{idx:02d}"
+                    idx += 1
+                    continue
+                except OSError:
+                    pass
+                return candidate, task_dir
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
