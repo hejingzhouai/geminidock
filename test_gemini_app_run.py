@@ -102,6 +102,7 @@ if cmd == "dispatch":
     mount = arg_val("--mount-dir")
     allow_open = "--allow-open-panel" in args
     allow_folder_menu = "--allow-folder-menu" in args
+    force_fresh = "--fresh" in args or "--force-new" in args
     preferred_convs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--preferred-conv"]
     excluded_convs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--exclude-conv"]
     rec = {
@@ -112,6 +113,7 @@ if cmd == "dispatch":
         "model": arg_val("--model"),
         "allow_open_panel": allow_open,
         "allow_folder_menu": allow_folder_menu,
+        "fresh": force_fresh,
         "preferred_convs": preferred_convs,
         "excluded_convs": excluded_convs,
         "t0": t0,
@@ -3272,7 +3274,7 @@ function run(argv) {
         self.assertIn("不在任何已连接父目录内", d_unconn["error"])
 
     def test_restart_resumes_busy_conversations(self):
-        """重启后对池里状态为 busy 的会话逐个触发已有的续跑逻辑。"""
+        """有 busy 会话正在生成时禁止自动重启 App（返回 busy_abort=True），同时续跑辅助函数本身仍可正常续跑 busy 会话。"""
         mod = self._load_cli_module(self.state_dir)
         old_env = os.environ.get("GEMINI_APP_RUN_ENABLE_AUTO_RESTART")
         os.environ["GEMINI_APP_RUN_ENABLE_AUTO_RESTART"] = "1"
@@ -3292,7 +3294,10 @@ function run(argv) {
                     "conv-idle": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": ""},
                 }
             }
-            mod.restart_gemini_app_process = lambda probe_conv_id="": (True, "重启后 conv-status 3.1s", 4.0)
+            restart_calls = []
+            mod.restart_gemini_app_process = lambda probe_conv_id="": (
+                restart_calls.append(probe_conv_id) or (True, "重启后 conv-status 3.1s", 4.0)
+            )
             resumed_calls = []
             mod.continue_conv_locked = lambda cid, mdir, prompt: (
                 resumed_calls.append((cid, mdir, prompt)) or (0, {"ok": True, "continued": True})
@@ -3300,9 +3305,14 @@ function run(argv) {
             mod.record_app_restart_event = lambda *a, **kw: True
 
             restarted, info = mod.maybe_auto_restart_gemini_app_locked(pool)
-            self.assertTrue(restarted)
-            self.assertEqual(info["resumed_count"], 2)
-            self.assertEqual(info["total_busy"], 2)
+            self.assertFalse(restarted)
+            self.assertEqual(info.get("skipped"), "busy_convs")
+            self.assertTrue(info.get("busy_abort"))
+            self.assertEqual(info.get("busy_count"), 2)
+            self.assertEqual(len(restart_calls), 0)
+
+            resumed_count, total_busy = mod.resume_busy_conversations_locked(pool)
+            self.assertEqual((resumed_count, total_busy), (2, 2))
             self.assertEqual(sorted(c[0] for c in resumed_calls), ["conv-b1", "conv-b2"])
         finally:
             if old_env is None:
@@ -4975,6 +4985,135 @@ function run(argv) {
         self.assertTrue(st.get("abandoned"))
         res_path = Path(st["result_path"])
         self.assertEqual(res_path.read_text(encoding="utf-8").strip().splitlines()[-1], "ABANDONED")
+
+    def test_dispatch_timeout_streak_ignores_custom_short_timeout_resets_on_success_and_expires(self):
+        """人为改小超时不计入连续 dispatch 超时；任一成功派发即清零；超时计数带时效过期不算。"""
+        mod = self._load_cli_module(self.state_dir)
+        now = time.time()
+
+        # 1) 2 次 custom_timeout=True 的人为超时 -> 不触发慢速重启
+        mod.record_helper_metric("dispatch", 0.2, ok=False, timeout=True, code=13, custom_timeout=True)
+        mod.record_helper_metric("dispatch", 0.2, ok=False, timeout=True, code=13, custom_timeout=True)
+        slow, _reason, details = mod.evaluate_app_slow(now_ts=now + 1.0)
+        self.assertFalse(slow, details)
+
+        # 2) 1 次真实超时 -> 1 次成功派发清零 -> 再 1 次真实超时 -> 仍不触发
+        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13, custom_timeout=False)
+        mod.record_helper_metric("dispatch", 4.0, ok=True, timeout=False, code=0, custom_timeout=False)
+        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13, custom_timeout=False)
+        slow2, _r2, details2 = mod.evaluate_app_slow(now_ts=time.time() + 1.0)
+        self.assertFalse(slow2, details2)
+        self.assertEqual(details2.get("timeout_streak"), 1)
+
+        # 3) 2 次真实超时在时效窗口内 -> 触发；超过窗口(1800s)后过期 -> 不再触发
+        mod.record_helper_metric("dispatch", 150.0, ok=False, timeout=True, code=13, custom_timeout=False)
+        t_after = time.time()
+        slow3, r3, details3 = mod.evaluate_app_slow(now_ts=t_after + 1.0)
+        self.assertTrue(slow3, details3)
+        self.assertIn("连续 2 次 dispatch 超时", r3)
+        slow_expired, _r4, details_exp = mod.evaluate_app_slow(now_ts=t_after + mod.DISPATCH_TIMEOUT_STREAK_WINDOW_SEC + 60.0)
+        self.assertFalse(slow_expired, details_exp)
+
+        # 4) 端到端验证：环境变量改小超时(GEMINI_APP_RUN_HELPER_TIMEOUT_SEC=0.3) 连续 2 次超时写入的记录均带 custom_timeout=True
+        env_short = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_DELAY": "1.0",
+                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.3",
+                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.3",
+            },
+        )
+        for _ in range(2):
+            pr = subprocess.run(
+                [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+                env=env_short, capture_output=True, text=True,
+            )
+            self.assertEqual(pr.returncode, 13, (pr.stdout, pr.stderr))
+        entries = [
+            json.loads(ln)
+            for ln in (self.state_dir / "helper_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        short_dp = [e for e in entries if e.get("subcmd") == "dispatch" and e.get("duration_sec", 99) < 2.0]
+        self.assertGreaterEqual(len(short_dp), 2, short_dp)
+        self.assertTrue(all(e.get("custom_timeout") is True for e in short_dp), short_dp)
+
+    def test_auto_restart_blocked_when_busy_convs_exits_13_without_restarting(self):
+        """存在 busy 会话正在生成时，即使命中慢速判据也禁止自动重启 App，本单直接退 13 供调用方重派。"""
+        mount = os.path.realpath(str(self.parent_a))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        (self.state_dir / "helper_metrics.jsonl").write_text(
+            "\n".join([
+                json.dumps({"ts": now - 10.0, "subcmd": "dispatch", "duration_sec": 150.0, "ok": False, "timeout": True, "code": 13, "custom_timeout": False}),
+                json.dumps({"ts": now - 5.0, "subcmd": "dispatch", "duration_sec": 150.0, "ok": False, "timeout": True, "code": 13, "custom_timeout": False}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_live_busy": {
+                    "mount_dir": mount, "status": "busy", "busy_pid": os.getpid(),
+                    "task_id": "t_live", "turns": 1, "last_used_ts": now,
+                    "last_done": False, "last_outcome": "running",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"GEMINI_APP_RUN_ENABLE_AUTO_RESTART": "1"},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        self.assertIn("禁止自动重启 App", p.stderr)
+        self.assertEqual([r for r in self._read_logs() if r["cmd"] == "dispatch"], [])
+
+    def test_fresh_forwards_fresh_flag_and_fallback_prefers_zero_turn_empty_slot(self):
+        """--fresh 向 helper 显式传 --fresh 防误复用未登记旧对话；新开重试失败后退回复用优先挑 0 轮空槽并写明日志。"""
+        mount = os.path.realpath(str(self.parent_a))
+        cid_used = "sidebar.conversation.c_turns2"
+        cid_zero = "sidebar.conversation.c_turns0"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid_used: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 2, "last_used_ts": 50.0, "last_done": True, "last_outcome": "done", "reserved_until": 0.0,
+                },
+                cid_zero: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done", "reserved_until": 0.0,
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1, 2]),
+                "FAKE_DISPATCH_FAIL_CODE": "12",
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 3, dispatches)
+        self.assertTrue(dispatches[0]["fresh"])
+        self.assertTrue(dispatches[1]["fresh"])
+        self.assertFalse(dispatches[2]["fresh"])
+        self.assertEqual(dispatches[2]["preferred_convs"], [cid_zero])
+        self.assertIn("优先复用 0 轮空槽", p.stderr)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("fresh_fallback"), "reuse")
+        self.assertEqual(st.get("conv_id"), cid_zero)
 
 
 if __name__ == "__main__":

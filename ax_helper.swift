@@ -3301,6 +3301,7 @@ if cmd == "dispatch" {
     var prompt = ""
     var targetModel = ""
     var allowFolderMenu = false
+    var forceNew = false
     var skipPostWait = false
     var preferredConvIds: [String] = []
     var excludedConvIds: Set<String> = []
@@ -3325,6 +3326,10 @@ if cmd == "dispatch" {
             excludedConvIds.insert(args[i + 1])
             i += 2
         } else if args[i] == "--allow-folder-menu" {
+            allowFolderMenu = true
+            i += 1
+        } else if args[i] == "--fresh" || args[i] == "--force-new" {
+            forceNew = true
             allowFolderMenu = true
             i += 1
         } else if args[i] == "--skip-post-wait" {
@@ -3393,14 +3398,16 @@ if cmd == "dispatch" {
     var dispatchMode = "reuse"
     var folderMode = (resolvedMount == absDir) ? "exact" : "parent"
 
-    // 默认走纯零弹窗复用已挂载目录的空闲会话，不触发 ConnectedFolderNSMenu
-    let reuse = selectReusableMountedConversation(
-        axApp,
-        mountCanonical: resolvedMount,
-        preferredConvIds: preferredConvIds,
-        excludedConvIds: excludedConvIds
-    )
-    if reuse.ok, let cid = reuse.convId {
+    // 默认走纯零弹窗复用已挂载目录的空闲会话，不触发 ConnectedFolderNSMenu；显式 --fresh/--force-new 时跳过复用扫描，强制新开对话
+    let reuse: ReuseSelectionOutcome = forceNew
+        ? ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, preferredBusyCount: 0, invalidRegisteredConvIds: [], error: nil)
+        : selectReusableMountedConversation(
+            axApp,
+            mountCanonical: resolvedMount,
+            preferredConvIds: preferredConvIds,
+            excludedConvIds: excludedConvIds
+        )
+    if !forceNew, reuse.ok, let cid = reuse.convId {
         selectedConvId = cid
         dispatchMode = "reuse"
     } else if allowFolderMenu {

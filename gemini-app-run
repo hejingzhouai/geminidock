@@ -284,8 +284,12 @@ HELPER_METRICS_KEEP_LINES = 100
 SLOW_CONV_STATUS_WINDOW = 5
 # 依据: 12-11 20:35 重启后实测 conv-status 正常约 3.1s，28h 卡顿期实测 25s；取 15.0s（正常约 5 倍、卡顿 60%）作为中位数慢阈值
 SLOW_CONV_STATUS_MEDIAN_SEC = 15.0
-# 依据: 12-11 20:1x 实测卡顿期派发 helper 150s 仍超时；连续 2 次 dispatch 超时说明 App AX 已卡死，立即重启恢复
+# 依据: 12-11 20:1x 实测卡顿期派发 helper 150s 仍超时；连续 2 次真实 dispatch 超时说明 App AX 已卡死，立即重启恢复
 SLOW_DISPATCH_TIMEOUT_STREAK = 2
+# 依据: 连续 dispatch 超时计数仅在最近 30 分钟(1800s)时效窗口内生效，过期超时记录不累计误触发自动重启
+DISPATCH_TIMEOUT_STREAK_WINDOW_SEC = 1800.0
+# 依据: 允许单元测试通过环境变量调低 dispatch 超时窗口，防止 0 或负数误触发
+MIN_DISPATCH_TIMEOUT_WINDOW_SEC = 0.1
 # 依据: 两次自动重启间隔下限 30 分钟(1800s)；12-11 实测重启后正常可持续数小时，既防反复重启抖动又能在半小时内兜底再次卡死
 APP_RESTART_COOLDOWN_SEC = 1800.0
 # 依据: 允许单元测试通过环境变量调低重启冷却时间，防止 0 或负数误触发
@@ -549,7 +553,25 @@ def is_auto_restart_enabled() -> bool:
     return True
 
 
-def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bool, code: int) -> None:
+def get_dispatch_timeout_streak_window_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_DISPATCH_TIMEOUT_WINDOW_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_DISPATCH_TIMEOUT_WINDOW_SEC, float(raw))
+        except ValueError:
+            pass
+    return DISPATCH_TIMEOUT_STREAK_WINDOW_SEC
+
+
+def record_helper_metric(
+    subcmd: str,
+    duration_sec: float,
+    ok: bool,
+    timeout: bool,
+    code: int,
+    *,
+    custom_timeout: bool = False,
+) -> None:
     """将 conv-status / dispatch 的调用耗时追加记入滚动文件 helper_metrics.jsonl。"""
     if subcmd not in ("conv-status", "dispatch"):
         return
@@ -562,6 +584,7 @@ def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bo
             "ok": bool(ok),
             "timeout": bool(timeout),
             "code": int(code),
+            "custom_timeout": bool(custom_timeout),
         }
         with open(HELPER_METRICS_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -625,11 +648,12 @@ def evaluate_app_slow(
     metrics: list[dict] | None = None,
     *,
     since_ts: float | None = None,
+    now_ts: float | None = None,
 ) -> tuple[bool, str, dict]:
     """根据最近 helper 调用耗时判定 Gemini App 是否变慢。
     判据：
     1) 最近 SLOW_CONV_STATUS_WINDOW(5) 次 conv-status 耗时中位数 > SLOW_CONV_STATUS_MEDIAN_SEC(15.0s)
-    2) 连续 SLOW_DISPATCH_TIMEOUT_STREAK(2) 次 dispatch 超时
+    2) 时效窗口内连续 SLOW_DISPATCH_TIMEOUT_STREAK(2) 次真实 dispatch 超时（人为改小超时不计入，任一成功派发即清零，过期不算）
     """
     if metrics is None:
         if since_ts is None:
@@ -639,7 +663,7 @@ def evaluate_app_slow(
     cs_samples = [
         float(m.get("duration_sec") or 0.0)
         for m in metrics
-        if m.get("subcmd") == "conv-status"
+        if m.get("subcmd") == "conv-status" and not m.get("custom_timeout")
     ]
     recent_cs = cs_samples[-SLOW_CONV_STATUS_WINDOW:]
     cs_median = statistics.median(recent_cs) if recent_cs else 0.0
@@ -655,15 +679,27 @@ def evaluate_app_slow(
             },
         )
 
-    dp_samples = [m for m in metrics if m.get("subcmd") == "dispatch"]
-    recent_dp = dp_samples[-SLOW_DISPATCH_TIMEOUT_STREAK:]
-    if len(recent_dp) >= SLOW_DISPATCH_TIMEOUT_STREAK and all(bool(m.get("timeout")) for m in recent_dp):
+    now = time.time() if now_ts is None else float(now_ts)
+    streak_cutoff = now - get_dispatch_timeout_streak_window_sec()
+    dp_samples = [m for m in metrics if m.get("subcmd") == "dispatch" and not m.get("custom_timeout")]
+    timeout_streak = 0
+    for m in reversed(dp_samples):
+        if bool(m.get("ok")) and not bool(m.get("timeout")):
+            break
+        if bool(m.get("timeout")):
+            ts_val = float(m.get("ts") or 0.0)
+            if ts_val > 0.0 and ts_val < streak_cutoff:
+                break
+            timeout_streak += 1
+        else:
+            break
+    if timeout_streak >= SLOW_DISPATCH_TIMEOUT_STREAK:
         return (
             True,
-            f"连续 {len(recent_dp)} 次 dispatch 超时",
+            f"连续 {timeout_streak} 次 dispatch 超时",
             {
                 "reason_type": "dispatch_timeout_streak",
-                "timeout_streak": len(recent_dp),
+                "timeout_streak": timeout_streak,
                 "conv_status_median_sec": round(cs_median, 2),
                 "sample_count": len(recent_cs),
             },
@@ -675,6 +711,7 @@ def evaluate_app_slow(
         {
             "conv_status_median_sec": round(cs_median, 2),
             "sample_count": len(recent_cs),
+            "timeout_streak": timeout_streak,
         },
     )
 
@@ -956,12 +993,27 @@ def maybe_auto_restart_gemini_app_locked(
     if last_ts > 0.0 and (now - last_ts) < cooldown:
         return False, {"skipped": "cooldown", "remaining_sec": round(cooldown - (now - last_ts), 1)}
 
-    is_slow, slow_reason, details = evaluate_app_slow(since_ts=last_ts)
+    is_slow, slow_reason, details = evaluate_app_slow(since_ts=last_ts, now_ts=now)
     reason = ""
     before_timing = ""
     draft_backup_path: Path | None = None
+    busy_cids = [
+        cid for cid, entry in (pool.get("conversations") or {}).items()
+        if isinstance(entry, dict) and entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0))
+    ]
     if is_slow:
         reason = slow_reason
+        if busy_cids:
+            eprint(
+                f"[gemini-app-run] 检测到 Gemini App 异常（{reason}），但当前有 {len(busy_cids)} 个 busy 会话正在生成，"
+                f"禁止自动重启 App 以免打断在跑任务。"
+            )
+            return False, {
+                "skipped": "busy_convs",
+                "busy_abort": True,
+                "reason": reason,
+                "busy_count": len(busy_cids),
+            }
         if details.get("reason_type") == "conv_status_slow":
             before_timing = f"conv-status 中位数 {details['conv_status_median_sec']:.1f}s"
         else:
@@ -974,7 +1026,7 @@ def maybe_auto_restart_gemini_app_locked(
     else:
         uptime_sec = get_gemini_app_uptime_sec()
         max_uptime = get_app_max_uptime_sec()
-        if uptime_sec is not None and uptime_sec >= max_uptime and not has_busy_pool_convs(pool):
+        if uptime_sec is not None and uptime_sec >= max_uptime and not busy_cids:
             has_draft, draft_len, _ = inspect_composer_draft(include_text=False)
             if has_draft:
                 eprint(f"[gemini-app-run] 跳过主动预防重启：检测到 Gemini 输入框存在未发送草稿（{draft_len} 字），待发送或清空后再重启。")
@@ -987,10 +1039,6 @@ def maybe_auto_restart_gemini_app_locked(
         else:
             return False, {"skipped": "healthy"}
 
-    busy_cids = [
-        cid for cid, entry in (pool.get("conversations") or {}).items()
-        if isinstance(entry, dict) and entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0))
-    ]
     probe_cid = busy_cids[0] if busy_cids else ""
     eprint(f"[gemini-app-run] 触发 Gemini App 自动重启（入口={trigger}）：{reason}")
     ok, after_timing, elapsed = restart_gemini_app_process(probe_conv_id=probe_cid)
@@ -1341,6 +1389,28 @@ def acquire_dispatch_lock(lf, deadline_ts: float) -> bool:
             time.sleep(min(LOCK_POLL_INTERVAL_SEC, remaining))
 
 
+def _is_custom_short_timeout(subcmd: str, effective_timeout: float) -> bool:
+    """判断本次 helper 调用是否因人为/环境变量改小超时而缩短（测试/人为超时不计入 App 卡死重启计数）。"""
+    if subcmd == "dispatch":
+        if effective_timeout < HELPER_CALL_TIMEOUT_SEC:
+            return True
+        for env_key, default_val in (
+            ("GEMINI_APP_RUN_HELPER_TIMEOUT_SEC", HELPER_CALL_TIMEOUT_SEC),
+            ("GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC", DISPATCH_TIMEOUT_SEC),
+        ):
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                try:
+                    if float(raw) < default_val:
+                        return True
+                except ValueError:
+                    pass
+    elif subcmd == "conv-status":
+        if effective_timeout < HELPER_CONV_STATUS_TIMEOUT_SEC:
+            return True
+    return False
+
+
 def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[int, dict]:
     helper = ensure_helper_binary()
     if timeout_sec is not None:
@@ -1350,12 +1420,20 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
     else:
         effective_timeout = get_helper_call_timeout_sec()
     subcmd = args[0] if args else "helper"
+    custom_short = _is_custom_short_timeout(subcmd, effective_timeout)
     t0 = time.monotonic()
     try:
         res = subprocess.run([str(helper)] + args, capture_output=True, text=True, timeout=effective_timeout)
     except subprocess.TimeoutExpired:
         elapsed = max(0.0, time.monotonic() - t0)
-        record_helper_metric(subcmd=subcmd, duration_sec=elapsed, ok=False, timeout=True, code=13)
+        record_helper_metric(
+            subcmd=subcmd,
+            duration_sec=elapsed,
+            ok=False,
+            timeout=True,
+            code=13,
+            custom_timeout=custom_short,
+        )
         return 13, {
             "ok": False,
             "code": 13,
@@ -1386,6 +1464,7 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
         ok=(res.returncode == 0 and bool(data.get("ok"))),
         timeout=bool(data.get("timeout")),
         code=res.returncode,
+        custom_timeout=custom_short,
     )
     return res.returncode, data
 
@@ -2871,13 +2950,28 @@ def cmd_run(args) -> int:
                 pool = load_pool()
                 if reap_dead_pool_leases(pool):
                     save_pool(pool)
-                restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
-                healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
-                if not healthy:
+                restarted_app, restart_info_fu = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                if restart_info_fu.get("busy_abort"):
+                    code = 13
+                    resp = {
+                        "ok": False,
+                        "code": 13,
+                        "error": (
+                            f"检测到 Gemini App 异常（{restart_info_fu.get('reason')}），但当前有 "
+                            f"{restart_info_fu.get('busy_count', 1)} 个其他任务正在生成，禁止自动重启 App；"
+                            f"本单退出码 13 供调用方重派。"
+                        ),
+                    }
+                    healthy, h_code, h_err, h_data = False, 13, resp["error"], {}
+                else:
+                    if restarted_app:
+                        pool = load_pool()
+                        if reap_dead_pool_leases(pool):
+                            save_pool(pool)
+                    healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
+                if restart_info_fu.get("busy_abort"):
+                    pass
+                elif not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
                     resp.update(extract_ax_lock_diagnostics(h_data))
@@ -3070,7 +3164,19 @@ def cmd_run(args) -> int:
                         pool = load_pool()
                         if reap_dead_pool_leases(pool):
                             save_pool(pool)
-                        restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                        restarted_app, restart_info_pr = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                        if restart_info_pr.get("busy_abort"):
+                            code = 13
+                            resp = {
+                                "ok": False,
+                                "code": 13,
+                                "error": (
+                                    f"检测到 Gemini App 异常（{restart_info_pr.get('reason')}），但当前有 "
+                                    f"{restart_info_pr.get('busy_count', 1)} 个其他任务正在生成，禁止自动重启 App；"
+                                    f"本单退出码 13 供调用方重派。"
+                                ),
+                            }
+                            break
                         if restarted_app:
                             pool = load_pool()
                             if reap_dead_pool_leases(pool):
@@ -3141,7 +3247,19 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                    restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                    restarted_app, restart_info_dp = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                    if restart_info_dp.get("busy_abort"):
+                        code = 13
+                        resp = {
+                            "ok": False,
+                            "code": 13,
+                            "error": (
+                                f"检测到 Gemini App 异常（{restart_info_dp.get('reason')}），但当前有 "
+                                f"{restart_info_dp.get('busy_count', 1)} 个其他任务正在生成，禁止自动重启 App；"
+                                f"本单退出码 13 供调用方重派。"
+                            ),
+                        }
+                        break
                     if restarted_app:
                         pool = load_pool()
                         if reap_dead_pool_leases(pool):
@@ -3154,6 +3272,14 @@ def cmd_run(args) -> int:
                         excluded_set = set(excluded_convs) | set(excl_candidates) | local_excluded_convs | prechecked_bad
                         preferred_convs = [c for c in preferred_convs if c not in excluded_set]
                         excluded_convs = sorted(excluded_set)
+                        if fresh_fallback == "reuse" and preferred_convs:
+                            convs_map = pool.get("conversations") or {}
+                            zero_turn_convs = [c for c in preferred_convs if int((convs_map.get(c) or {}).get("turns") or 0) == 0]
+                            if zero_turn_convs:
+                                preferred_convs = zero_turn_convs
+                                eprint(f"[gemini-app-run] fresh_fallback=reuse：新开对话失败，按规则优先复用 0 轮空槽（候选 {len(zero_turn_convs)} 个）。")
+                            else:
+                                eprint(f"[gemini-app-run] fresh_fallback=reuse：新开对话失败且当前无 0 轮空槽，退而复用已有空闲槽（候选 {len(preferred_convs)} 个）。")
 
                     rem_dispatch = dispatch_deadline_ts - time.time()
                     if rem_dispatch <= 0:
@@ -3169,6 +3295,8 @@ def cmd_run(args) -> int:
                             helper_args += ["--preferred-conv", cid]
                         for cid in excluded_convs:
                             helper_args += ["--exclude-conv", cid]
+                        if force_new_conv:
+                            helper_args.append("--fresh")
                         if (allow_folder_menu or force_new_conv) and fresh_fallback != "reuse":
                             helper_args.append("--allow-folder-menu")
                         if allow_open_panel:
