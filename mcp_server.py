@@ -417,6 +417,8 @@ def _run_dispatch(
     }
     if task_meta.get("model_tier"):
         payload["model_tier"] = str(task_meta["model_tier"])
+    if task_meta.get("fresh_fallback"):
+        payload["fresh_fallback"] = str(task_meta["fresh_fallback"])
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
 
@@ -477,6 +479,8 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         }
         if meta.get("model_tier"):
             payload["model_tier"] = str(meta["model_tier"])
+        if meta.get("fresh_fallback"):
+            payload["fresh_fallback"] = str(meta["fresh_fallback"])
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [str(CLI_BIN), "status"]

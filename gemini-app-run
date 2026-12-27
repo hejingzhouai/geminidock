@@ -2740,7 +2740,9 @@ def cmd_run(args) -> int:
     code = 13
     resp: dict = {}
     redispatch_count = 0
-    force_new_conv = bool(getattr(args, "fresh", False))
+    requested_fresh = bool(getattr(args, "fresh", False))
+    force_new_conv = requested_fresh
+    fresh_fallback = ""
     local_excluded_convs: set[str] = set()
     dispatch_enter_ts: float | None = None
     if target_conv_id:
@@ -2923,7 +2925,8 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
                     break
-                if not force_new_conv and not allow_folder_menu and wait_slot_min > 0:
+                effective_allow_folder_menu = (allow_folder_menu or force_new_conv) and (fresh_fallback != "reuse")
+                if not force_new_conv and not effective_allow_folder_menu and wait_slot_min > 0:
                     if active_slot_ticket is None and _has_other_live_slot_waiters(target_mount_for_wait):
                         ok_wait, w_code, w_resp = _wait_in_slot_queue_until_turn(need_probe_delay=False)
                         if not ok_wait:
@@ -3050,7 +3053,7 @@ def cmd_run(args) -> int:
                             helper_args += ["--preferred-conv", cid]
                         for cid in excluded_convs:
                             helper_args += ["--exclude-conv", cid]
-                        if allow_folder_menu or force_new_conv:
+                        if (allow_folder_menu or force_new_conv) and fresh_fallback != "reuse":
                             helper_args.append("--allow-folder-menu")
                         if allow_open_panel:
                             helper_args.append("--allow-open-panel")
@@ -3148,6 +3151,28 @@ def cmd_run(args) -> int:
                         resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
                         break
                     continue
+                can_fresh_fallback = (
+                    requested_fresh
+                    and force_new_conv
+                    and fresh_fallback != "reuse"
+                    and not is_maybe_sent(resp)
+                    and not resp.get("timeout")
+                    and not resp.get("screen_locked")
+                    and resp.get("folder_mode") != "unconnected"
+                    and code not in (10, 11)
+                    and (not gemini_was_running or bool(get_gemini_app_pids()))
+                )
+                if can_fresh_fallback:
+                    force_new_conv = False
+                    fresh_fallback = "reuse"
+                    state["fresh_fallback"] = "reuse"
+                    save_state(state_file, state)
+                    eprint(
+                        f"[gemini-app-run] 警告：--fresh 新开对话重试后仍失败（退出码 {code}："
+                        f"{resp.get('error') or '未知错误'}），fresh_fallback=reuse 自动退回复用空闲槽..."
+                    )
+                    dispatch_deadline_ts = time.time() + dispatch_timeout_sec
+                    continue
                 if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                     redispatch_count += 1
                     force_new_conv = True
@@ -3159,7 +3184,7 @@ def cmd_run(args) -> int:
                 is_no_idle_slot = (
                     code == 13
                     and not force_new_conv
-                    and not allow_folder_menu
+                    and not effective_allow_folder_menu
                     and not resp.get("timeout")
                     and resp.get("folder_mode") != "unconnected"
                     and (
@@ -3220,6 +3245,8 @@ def cmd_run(args) -> int:
         if slot_waited and slot_wait_started_ts is not None:
             state["slot_waited"] = True
             state["slot_wait_seconds"] = round(max(0.0, time.time() - slot_wait_started_ts), 2)
+        if fresh_fallback:
+            state["fresh_fallback"] = fresh_fallback
 
     if code == 0 and resp.get("ok") and not (leased_conv_id or resp.get("conv_id")):
         code = 13

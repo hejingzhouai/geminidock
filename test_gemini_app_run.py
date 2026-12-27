@@ -4659,6 +4659,136 @@ function run(argv) {
             if orig is not None:
                 os.environ["GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC"] = orig
 
+    def test_fresh_fallback_to_reuse_when_idle_slot_available(self):
+        """--fresh 重试后仍退出码 12 时，自动退回复用空闲槽，任务状态记 fresh_fallback=reuse 且 stderr 写明。"""
+        mount = os.path.realpath(str(self.parent_a))
+        cid = "sidebar.conversation.c_idle_fb01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "reserved_until": 0.0,
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1, 2]),
+                "FAKE_DISPATCH_FAIL_CODE": "12",
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn("fresh_fallback=reuse", p.stderr)
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 3, dispatches)
+        self.assertTrue(dispatches[0]["allow_folder_menu"])
+        self.assertTrue(dispatches[1]["allow_folder_menu"])
+        self.assertFalse(dispatches[2]["allow_folder_menu"])
+        self.assertEqual(dispatches[2]["preferred_convs"], [cid])
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("fresh_fallback"), "reuse")
+        self.assertEqual(st.get("conv_id"), cid)
+        self.assertEqual(st.get("status"), "done")
+
+    def test_fresh_fallback_enters_wait_slot_queue_when_pool_busy(self):
+        """--fresh 退回复用后若暂无空闲槽，自动进入等槽队列，槽位释放后成功完成。"""
+        import threading
+        mount = os.path.realpath(str(self.parent_a))
+        cid = "sidebar.conversation.c_busy_fb01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "busy", "busy_pid": os.getpid(),
+                    "task_id": "t_other", "turns": 1, "last_used_ts": time.time(),
+                    "last_done": False, "last_outcome": "running",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        def free_later():
+            time.sleep(0.75)
+            pool_file.write_text(json.dumps({
+                "conversations": {
+                    cid: {
+                        "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                        "turns": 1, "last_used_ts": time.time(), "last_done": True,
+                        "last_outcome": "done", "reserved_until": 0.0,
+                    },
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+
+        t = threading.Thread(target=free_later, daemon=True)
+        t.start()
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1, 2]),
+                "FAKE_DISPATCH_FAIL_CODE": "12",
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+                "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "0.15",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        t.join(timeout=3)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn("fresh_fallback=reuse", p.stderr)
+        self.assertIn("进入等待队列", p.stderr)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("fresh_fallback"), "reuse")
+        self.assertTrue(st.get("slot_waited"))
+        self.assertEqual(st.get("conv_id"), cid)
+
+    def test_fresh_fallback_on_missing_conv_id_after_retry(self):
+        """--fresh 连续两次派发未拿到 conv_id 后，自动退回复用空闲槽并成功完成。"""
+        mount = os.path.realpath(str(self.parent_a))
+        cid = "sidebar.conversation.c_idle_mc01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "reserved_until": 0.0,
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_EMPTY_CONV_ON_CALLS": json.dumps([1, 2]),
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn("fresh_fallback=reuse", p.stderr)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("fresh_fallback"), "reuse")
+        self.assertEqual(st.get("conv_id"), cid)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
