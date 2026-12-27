@@ -20,9 +20,15 @@
 
 ### 修复
 - **新开对话全程串行与自动重试**：`--fresh` 新开对话全过程（新建对话→选文件夹→切任务模式→拿 `conv_id`→入池）合并为单一 `fresh-dispatch` 排他锁避免并发抢 UI；`ax_helper.swift` 等待新 `conv_id` 窗口由 `3s` 延至 `5s`；遇到退出码 `12` 或「派发未拿到 `conv_id`」自动退避 `5~10` 秒重试 `1` 次（可通过 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖）。
-- **防止派发超时/缺 `conv_id` 造成「报失败实则在跑」与迟到写入**：
-  - `ax_helper.swift` 新增 `find-task-conv --task-id <id>` 子命令；派发超时、未拿到 `conv_id` 或 `MAYBE_SENT` 时不再直接报失败，先按 `task_id` 回查当前会话与侧边栏近期会话确认是否已启动；命中则回填 `conv_id` 转入正常等待 `result.md`。
+- **防迟到写入（派发超时/缺 `conv_id` 回查恢复与 `ABANDONED` 标记）**：
+  - `ax_helper.swift` 新增 `find-task-conv --task-id <id>` 子命令（按边界精确匹配 `task_id` 防前缀误中）；派发超时、未拿到 `conv_id` 或 `MAYBE_SENT` 时不再直接报失败，先按 `task_id` 以独立 20s 超时回查当前会话与侧边栏近期会话确认是否已启动；命中则回填 `conv_id` 转入正常等待 `result.md`。
   - 确认未启动才报失败，同时尝试停掉可疑会话、在任务目录写入 `.abandoned` 并将 `result.md` 末行标记为 `ABANDONED`，避免调用方重派后出现迟到写入。
+- **修复自动重启误触发、跨目录 `task_id` 撞号与会话数据库备份清理**：
+  - 连续 `dispatch` 超时统计忽略人为/环境变量改小超时的测试调用（`custom_timeout`），任一成功派发即清零且限定 30 分钟时效窗口（`GEMINI_APP_RUN_DISPATCH_TIMEOUT_WINDOW_SEC` 可覆盖）；存在活跃 `busy` 会话时禁止自动重启 App，改为本单退出码 `13` 供调用方重派。
+  - `ax_helper.swift` 新增 `--fresh` / `--force-new` 标志跳过未登记旧会话扫描，杜绝 `--fresh` 误走 `reuse`；重试失败退回复用时优先选择 0 轮空槽并记录日志。
+  - `create_task_dir` 改为加全局 `task_id.lock` 并跨全部任务记录（`tasks/` + `task_ids/`）查重，彻底杜绝两目录同秒并发 `task_id` 撞号。
+  - 任务结束（`done` / `failed` / `abandoned` / `cancelled`）后自动清理该会话 `~/.gemini/tasks/users/<alias>/<conv>/backup/` 下的 `*.db` / `*.db-wal` / `*.db-shm`（不跟随软链、保留其他文件，可通过 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB=0` 关闭），防止大数据库 APFS 克隆备份在库写入后占爆磁盘。
+  - `status` 对已自动延时的运行中任务显示延时次数与当前上限分钟数。
 
 ## [1.4.0] - 2026-12-16
 

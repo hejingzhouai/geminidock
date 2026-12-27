@@ -652,6 +652,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
         env["GEMINI_APP_RUN_HELPER_BIN"] = str(self.fake_helper)
         env["FAKE_HELPER_LOG"] = str(self.log_file)
         env["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(p) for p in (connected or [])])
+        env["GEMINI_APP_RUN_CLEANUP_BACKUP_DB"] = "0"
         env.pop("GEMINI_APP_RUN_ALLOW_OPEN_PANEL", None)
         env.pop("GEMINI_APP_RUN_ALLOW_FOLDER_MENU", None)
         env.pop("GEMINI_APP_RUN_RESERVE_SEC", None)
@@ -4803,7 +4804,13 @@ function run(argv) {
         }, ensure_ascii=False), encoding="utf-8")
 
         def free_later():
-            time.sleep(0.75)
+            deadline = time.time() + 5.0
+            q_root = self.state_dir / "slot_queue"
+            while time.time() < deadline:
+                if q_root.is_dir() and any(q_root.rglob("*.ticket")):
+                    break
+                time.sleep(0.05)
+            time.sleep(0.15)
             pool_file.write_text(json.dumps({
                 "conversations": {
                     cid: {
@@ -5177,6 +5184,73 @@ function run(argv) {
         self.assertEqual(len(task_files), 4, task_files)
         tids = [json.loads(f.read_text(encoding="utf-8"))["task_id"] for f in task_files]
         self.assertEqual(len(set(tids)), 4, f"跨目录并发出现重复 task_id：{tids}")
+
+    def test_cleanup_conv_backup_db_files_on_done_and_failed_preserves_other_files(self):
+        """任务结束（done/failed/abandoned）后自动清理该会话 backup/ 下 *.db/*.db-wal/*.db-shm，保留其他文件且不跟随软链。"""
+        tasks_base = self.root / "fake_gemini_tasks"
+        outside_db = self.root / "outside_real.db"
+        outside_db.write_bytes(b"real-db-bytes")
+
+        def seed_backup(conv_short: str) -> Path:
+            bdir = tasks_base / "users" / "user1" / conv_short / "backup" / "proj" / "data"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "huge.db").write_bytes(b"x" * 2048)
+            (bdir / "huge.db-wal").write_bytes(b"w" * 512)
+            (bdir / "huge.db-shm").write_bytes(b"s" * 256)
+            (bdir / "keep.txt").write_text("keep-me\n", encoding="utf-8")
+            (bdir / "notes.md").write_text("# notes\n", encoding="utf-8")
+            (bdir / "link.db").symlink_to(outside_db)
+            return bdir
+
+        # 1) done 路径
+        bdir_done = seed_backup("c_bk_done01")
+        env_done = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_bk_done01",
+                "GEMINI_APP_RUN_CLEANUP_BACKUP_DB": "1",
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p_done = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_done, capture_output=True, text=True,
+        )
+        self.assertEqual(p_done.returncode, 0, (p_done.stdout, p_done.stderr))
+        self.assertFalse((bdir_done / "huge.db").exists())
+        self.assertFalse((bdir_done / "huge.db-wal").exists())
+        self.assertFalse((bdir_done / "huge.db-shm").exists())
+        self.assertTrue((bdir_done / "keep.txt").is_file())
+        self.assertTrue((bdir_done / "notes.md").is_file())
+        self.assertTrue((bdir_done / "link.db").is_symlink())
+        self.assertTrue(outside_db.is_file())
+        self.assertIn("已清理会话 c_bk_done01 backup/ 下 3 个数据库克隆备份", p_done.stderr)
+
+        # 2) failed/abandoned 路径（MAYBE_SENT 失败携带 conv_id）
+        self.log_file.with_suffix(".dispatch_count").unlink(missing_ok=True)
+        bdir_fail = seed_backup("c_bk_fail02")
+        env_fail = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1]),
+                "FAKE_DISPATCH_FAIL_CODE": "14",
+                "FAKE_DISPATCH_FAIL_MAYBE_SENT": "1",
+                "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps({"conv_id": "sidebar.conversation.c_bk_fail02"}),
+                "GEMINI_APP_RUN_CLEANUP_BACKUP_DB": "1",
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+            },
+        )
+        p_fail = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_fail, capture_output=True, text=True,
+        )
+        self.assertEqual(p_fail.returncode, 14, (p_fail.stdout, p_fail.stderr))
+        self.assertFalse((bdir_fail / "huge.db").exists())
+        self.assertFalse((bdir_fail / "huge.db-wal").exists())
+        self.assertFalse((bdir_fail / "huge.db-shm").exists())
+        self.assertTrue((bdir_fail / "keep.txt").is_file())
+        self.assertTrue(outside_db.is_file())
 
 
 if __name__ == "__main__":

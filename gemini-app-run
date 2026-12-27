@@ -2053,6 +2053,75 @@ def filter_preferred_convs_live(
     return filtered, sorted(excluded_set), pool_dirty
 
 
+# 依据: Gemini.app 任务模式会在 ~/.gemini/tasks/users/<alias>/<conv>/backup/ 对挂载目录做 APFS 克隆，任务结束后清理 *.db/*.db-wal/*.db-shm 防库写入后旧块撑爆磁盘
+BACKUP_DB_CLEANUP_SUFFIXES = (".db", ".db-wal", ".db-shm")
+BACKUP_DB_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def get_gemini_tasks_base_dir() -> Path:
+    raw = os.environ.get("GEMINI_APP_RUN_TASKS_BASE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".gemini" / "tasks"
+
+
+def cleanup_conv_backup_db_files(conv_id: str, user_alias: str = "") -> tuple[int, int]:
+    """任务结束（done/failed/abandoned/cancelled）后自动删除该会话 backup/ 下的 *.db/*.db-wal/*.db-shm（仅删数据库文件，不跟软链，不删其他文件）。"""
+    if os.environ.get("GEMINI_APP_RUN_CLEANUP_BACKUP_DB", "1").strip().lower() in ("0", "false", "no", "off"):
+        return 0, 0
+    cid = (conv_id or "").strip()
+    if cid.startswith("sidebar.conversation."):
+        cid = cid[len("sidebar.conversation."):]
+    if not cid or ".." in cid or not BACKUP_DB_CONV_ID_RE.match(cid):
+        return 0, 0
+
+    users_root = get_gemini_tasks_base_dir() / "users"
+    if not users_root.is_dir():
+        return 0, 0
+
+    backup_dirs: list[Path] = []
+    alias_clean = (user_alias or "").strip()
+    if alias_clean and "/" not in alias_clean and ".." not in alias_clean:
+        cand = users_root / alias_clean / cid / "backup"
+        if cand.is_dir() and not cand.is_symlink():
+            backup_dirs.append(cand)
+    if not backup_dirs:
+        try:
+            for user_dir in sorted(users_root.iterdir()):
+                if not user_dir.is_dir() or user_dir.is_symlink():
+                    continue
+                cand = user_dir / cid / "backup"
+                if cand.is_dir() and not cand.is_symlink():
+                    backup_dirs.append(cand)
+        except OSError:
+            return 0, 0
+
+    removed_count = 0
+    removed_bytes = 0
+    for bdir in backup_dirs:
+        try:
+            for dirpath, _dirnames, filenames in os.walk(str(bdir), followlinks=False):
+                for fname in filenames:
+                    if not fname.lower().endswith(BACKUP_DB_CLEANUP_SUFFIXES):
+                        continue
+                    fpath = Path(dirpath) / fname
+                    try:
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
+                        sz = fpath.stat().st_size
+                        fpath.unlink()
+                        removed_count += 1
+                        removed_bytes += sz
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    if removed_count > 0:
+        mb = removed_bytes / (1024.0 * 1024.0)
+        eprint(f"[gemini-app-run] 已清理会话 {cid} backup/ 下 {removed_count} 个数据库克隆备份（约 {mb:.1f} MB，其余文件保留）。")
+    return removed_count, removed_bytes
+
+
 def release_pool_lease(
     conv_id: str | None,
     owner_pid: int,
@@ -2743,9 +2812,14 @@ def cmd_status(args) -> int:
             elapsed = fmt_duration(now - float(st.get("dispatched_at", st.get("started_ts", now))))
             res_path = Path(st.get("result_path", ""))
             done_flag, detail = check_result_done(res_path) if st.get("result_path") else (False, "")
+            ext_cnt = int(st.get("extended") or 0)
+            ext_note = ""
+            if ext_cnt > 0 and st.get("deadline_ts") and st.get("dispatched_at"):
+                cur_limit_min = round((float(st["deadline_ts"]) - float(st["dispatched_at"])) / 60.0, 1)
+                ext_note = f"(已自动延时{ext_cnt}次->上限{cur_limit_min}分钟)"
             print(
                 f"  - [{st.get('task_id')}] PID={st.get('pid')} 状态={st.get('status')} "
-                f"已跑={elapsed} 超时={st.get('timeout_min')}分钟"
+                f"已跑={elapsed} 超时={st.get('timeout_min')}分钟{ext_note}"
             )
             print(f"    目录: {st.get('dir')} (挂载={st.get('mount_dir') or st.get('dir')})")
             print(f"    结果: {st.get('result_path')} ({'已完成' if done_flag else detail})")
@@ -2809,6 +2883,7 @@ def cmd_run(args) -> int:
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+    active_user_alias = str(res_mount.get("active_user_alias") or os.environ.get("GEMINI_APP_RUN_USER_ALIAS") or "")
 
     try:
         task_id, task_dir = create_task_dir(project_dir)
@@ -2913,6 +2988,7 @@ def cmd_run(args) -> int:
             sys.exit(13)
         state["stop_verified"] = stop_active_conversation(leased_conv_id or state.get("conv_id", ""))
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="cancelled")
+        cleanup_conv_backup_db_files(leased_conv_id or state.get("conv_id", ""), user_alias=active_user_alias)
         state["status"] = "cancelled"
         state["error"] = f"收到信号 {signum} 中断"
         state["exit_code"] = 130
@@ -3591,6 +3667,7 @@ def cmd_run(args) -> int:
         ):
             state["stop_verified"] = stop_active_conversation(suspect_cid)
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
+        cleanup_conv_backup_db_files(suspect_cid or leased_conv_id or str(resp.get("conv_id") or ""), user_alias=active_user_alias)
         err_msg = resp.get("error") or f"派发任务失败（退出码 {code}）"
         final_exit_code = code if code != 0 else 14
         if dispatch_helper_attempted and (
@@ -4189,6 +4266,7 @@ def cmd_run(args) -> int:
             time.sleep(sleep_for)
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
+        cleanup_conv_backup_db_files(leased_conv_id or active_conv_id, user_alias=active_user_alias)
 
 
 def build_parser() -> argparse.ArgumentParser:
