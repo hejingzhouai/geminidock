@@ -3038,6 +3038,82 @@ def cmd_resolve_mount(args) -> int:
     return 0
 
 
+def is_connect_reload_enabled() -> bool:
+    raw = os.environ.get("GEMINI_APP_RUN_CONNECT_RELOAD")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    # 单元测试注入自定义假 helper 时默认不重启宿主机真实 Gemini.app
+    if os.environ.get("GEMINI_APP_RUN_HELPER"):
+        return False
+    return True
+
+
+def has_other_live_tasks(exclude_pid: int = 0) -> bool:
+    if TASKS_DIR.is_dir():
+        try:
+            for f in TASKS_DIR.glob("*.json"):
+                try:
+                    st = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(st, dict):
+                    continue
+                status = str(st.get("status") or "").strip().lower()
+                if status in TERMINAL_TASK_STATUSES:
+                    continue
+                pid = int(st.get("pid") or 0)
+                if pid <= 0 or (exclude_pid and pid == exclude_pid):
+                    continue
+                if pid_alive(pid):
+                    return True
+        except OSError:
+            pass
+    pool = load_pool()
+    for _cid, entry in (pool.get("conversations") or {}).items():
+        if not isinstance(entry, dict) or entry.get("status") != "busy":
+            continue
+        bpid = int(entry.get("busy_pid") or 0)
+        if bpid <= 0 or (exclude_pid and bpid == exclude_pid):
+            continue
+        if pid_alive(bpid):
+            return True
+    return False
+
+
+def maybe_reload_gemini_app_after_connect_locked(
+    target_dir: str,
+    *,
+    exclude_pid: int = 0,
+) -> tuple[bool, str]:
+    """新写入 Connected folders 书签后，若 Gemini.app 在跑且完全空闲，后台安全重启使其立即重载菜单。
+    若存在其他在跑任务或未发送草稿，则跳过重启以免打断任何进行中的会话。
+    """
+    if not is_connect_reload_enabled():
+        return False, "disabled"
+    if not get_gemini_app_pids():
+        return False, "not_running"
+    if has_other_live_tasks(exclude_pid=exclude_pid):
+        eprint(
+            f"[gemini-app-run] 目录 {target_dir} 已写入 Connected folders 书签；"
+            f"检测到当前有其他在跑任务，暂不重启 Gemini.app（空闲后将自动重载菜单）。"
+        )
+        return False, "busy_tasks"
+    has_draft, draft_len, _ = inspect_composer_draft(include_text=False)
+    if has_draft:
+        eprint(
+            f"[gemini-app-run] 目录 {target_dir} 已写入 Connected folders 书签；"
+            f"检测到输入框存在未发送草稿（{draft_len} 字），暂不重启 Gemini.app。"
+        )
+        return False, "composer_draft"
+    eprint(f"[gemini-app-run] 目录 {target_dir} 已新写入书签且当前空闲，后台重载 Gemini.app 以刷新文件夹菜单...")
+    ok, detail, elapsed = restart_gemini_app_process()
+    if ok:
+        eprint(f"[gemini-app-run] Gemini.app 后台重载完成（{elapsed:.1f}s，{detail}）")
+        return True, "reloaded"
+    eprint(f"[gemini-app-run] 警告：Gemini.app 后台重载未完全就绪（{elapsed:.1f}s，{detail}）")
+    return False, f"reload_failed:{detail}"
+
+
 def cmd_connect_folder(args) -> int:
     if not args.dir:
         eprint("错误：connect-folder 必须指定 --dir <父目录>")
@@ -3049,6 +3125,8 @@ def cmd_connect_folder(args) -> int:
     ensure_state_dirs()
     with fair_lock("connect-folder", LOCK_PRIORITY_LOW):
         code, data = run_helper_json(["connect-folder", "--dir", str(target)])
+        if code == 0 and data.get("ok") and data.get("folder_mode") == "connected":
+            maybe_reload_gemini_app_after_connect_locked(str(target), exclude_pid=os.getpid())
     if code == 0 and data.get("ok"):
         print(
             f"[gemini-app-run] {data.get('message', '连接完成')} "
@@ -3510,25 +3588,76 @@ def cmd_run(args) -> int:
     }
     save_state(state_file, state)
 
-    # 未命中任何已连接父目录且未显式允许 open-panel：在碰 UI 之前直接快速失败，保证零前台打扰
+    # 未命中任何已连接父目录且未显式允许 open-panel：自动执行 connect-folder 后继续派发；connect-folder 失败才按原逻辑退出 13
     if mount_mode == "unconnected" and not allow_open_panel:
-        connected = res_mount.get("connected_folders") or []
-        err_msg = (
-            f"目标目录 {project_dir} 不在任何已连接父目录内（当前已连接 {len(connected)} 个）。"
-            f"为避免弹出系统选择框抢占前台，默认禁止走 open-panel；"
-            f"请先一次性运行 `{SCRIPT_DIR / 'gemini-app-run'} setup-roots` 或 "
-            f"`{SCRIPT_DIR / 'gemini-app-run'} connect-folder --dir <父目录>` 预连父目录"
-            f"（推荐 {' 与 '.join(DEFAULT_PARENT_ROOTS)}），或显式加 --allow-open-panel。"
-        )
-        state["status"] = "failed"
-        state["app_state"] = "failed"
-        state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-        state["error"] = err_msg
-        state["exit_code"] = 13
-        state["elapsed_sec"] = round(time.time() - started_ts, 2)
-        save_state(state_file, state)
-        eprint(f"派发失败（退出码 13）：{err_msg}")
-        return 13
+        eprint(f"[gemini-app-run] 目标目录 {project_dir} 不在任何已连接父目录内，自动执行 connect-folder ...")
+        auto_connected = False
+        cf_err = ""
+        with fair_lock("auto-connect-folder", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as cf_locked:
+            if not cf_locked:
+                cf_err = f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)}）"
+            else:
+                rem_cf = max(MIN_HELPER_CALL_TIMEOUT_SEC, dispatch_deadline_ts - time.time())
+                rc_recheck, rm_recheck = run_helper_json(
+                    ["resolve-mount", "--dir", str(project_dir)],
+                    timeout_sec=min(get_helper_call_timeout_sec(), rem_cf),
+                )
+                recheck_mode = rm_recheck.get("folder_mode", "unconnected") if rc_recheck == 0 and rm_recheck.get("ok") else "unconnected"
+                if recheck_mode in ("exact", "parent") and rm_recheck.get("mount_dir"):
+                    mount_mode = recheck_mode
+                    mount_dir = str(rm_recheck.get("mount_dir"))
+                    active_user_alias = str(rm_recheck.get("active_user_alias") or active_user_alias)
+                    auto_connected = True
+                else:
+                    rem_cf = max(MIN_HELPER_CALL_TIMEOUT_SEC, dispatch_deadline_ts - time.time())
+                    cf_code, cf_data = run_helper_json(
+                        ["connect-folder", "--dir", str(project_dir)],
+                        timeout_sec=min(get_helper_call_timeout_sec(), rem_cf),
+                    )
+                    if cf_code == 0 and cf_data.get("ok"):
+                        if cf_data.get("folder_mode") == "connected":
+                            maybe_reload_gemini_app_after_connect_locked(str(project_dir), exclude_pid=os.getpid())
+                        rc_after, rm_after = run_helper_json(
+                            ["resolve-mount", "--dir", str(project_dir)],
+                            timeout_sec=min(get_helper_call_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, dispatch_deadline_ts - time.time())),
+                        )
+                        if rc_after == 0 and rm_after.get("ok") and rm_after.get("folder_mode") in ("exact", "parent") and rm_after.get("mount_dir"):
+                            mount_mode = str(rm_after.get("folder_mode"))
+                            mount_dir = str(rm_after.get("mount_dir"))
+                            active_user_alias = str(rm_after.get("active_user_alias") or active_user_alias)
+                        else:
+                            mount_mode = "exact"
+                            mount_dir = str(cf_data.get("mount_dir") or project_dir)
+                        auto_connected = True
+                        allow_folder_menu = True
+                    else:
+                        cf_err = str(cf_data.get("error") or f"connect-folder 退出码 {cf_code}")
+
+        if auto_connected:
+            prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+            state["mount_dir"] = mount_dir
+            state["prompt"] = prompt
+            state["auto_connected_folder"] = True
+            save_state(state_file, state)
+            eprint(f"[gemini-app-run] 已自动连接目录 {mount_dir}，继续派发任务。")
+        else:
+            connected = res_mount.get("connected_folders") or []
+            err_msg = (
+                f"目标目录 {project_dir} 不在任何已连接父目录内（当前已连接 {len(connected)} 个），"
+                f"自动执行 connect-folder 失败（{cf_err}）。"
+                f"请先一次性运行 `{SCRIPT_DIR / 'gemini-app-run'} setup-roots` 或 "
+                f"`{SCRIPT_DIR / 'gemini-app-run'} connect-folder --dir <父目录>` 预连父目录"
+                f"（推荐 {' 与 '.join(DEFAULT_PARENT_ROOTS)}），或显式加 --allow-open-panel。"
+            )
+            state["status"] = "failed"
+            state["app_state"] = "failed"
+            state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            state["error"] = err_msg
+            state["exit_code"] = 13
+            state["elapsed_sec"] = round(time.time() - started_ts, 2)
+            save_state(state_file, state)
+            eprint(f"派发失败（退出码 13）：{err_msg}")
+            return 13
 
     leased_conv_id: str | None = None
     active_slot_ticket: _SlotWaitTicket | None = None

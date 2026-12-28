@@ -18,6 +18,7 @@ let kGeminiAppPath = "/Applications/Gemini.app" // 依据: 本机安装路径; �
 let kDefaultPlistRelPath = "Library/Preferences/com.google.GeminiMacOS.plist" // 依据: Gemini.app UserDefaults 域 com.google.GeminiMacOS; 实测: 按账号别名存 <user_alias>_connected_folders_bookmarks
 let kDefaultAccountConfigRelPath = "Library/Application Support/com.google.GeminiMacOS/account_config" // 依据: Gemini.app argo.auth.AccountManagerConfig protobuf; 实测: field 4 为 active_user_alias（如 user1/user2/user3）
 let kConnectedFoldersPlistKeySuffix = "_connected_folders_bookmarks" // 依据: 实测多账号 plist 确认按账号别名分键存储 (<user_alias>_connected_folders_bookmarks)
+let kConnectedFoldersLastUsedKeySuffix = "_connected_folders_last_used" // 依据: 与 connected_folders_bookmarks 配对的最近使用时间戳映射 (<user_alias>_connected_folders_last_used)
 let kRecommendedRoots: [String] = { // 依据: 默认推荐父目录，可用 GEMINI_APP_RUN_PARENT_ROOTS 覆盖
     if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PARENT_ROOTS"], !raw.isEmpty {
         let parts = raw.split { $0 == ":" || $0 == "," }.map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -332,6 +333,127 @@ func readAuthorizedConnectedFolders(activeUserAlias: String? = resolveActiveUser
         }
     }
     return paths.sorted()
+}
+
+func resolveBookmarkKeys(in dict: NSDictionary?, activeUserAlias: String?) -> (bmKey: String, luKey: String) {
+    if let alias = activeUserAlias, !alias.isEmpty {
+        return (alias + kConnectedFoldersPlistKeySuffix, alias + kConnectedFoldersLastUsedKeySuffix)
+    }
+    if let dict = dict {
+        let keys = (dict.allKeys as? [String] ?? []).sorted()
+        for key in keys {
+            if key.count > kConnectedFoldersPlistKeySuffix.count && key.hasSuffix(kConnectedFoldersPlistKeySuffix) {
+                let prefix = String(key.dropLast(kConnectedFoldersPlistKeySuffix.count))
+                return (key, prefix + kConnectedFoldersLastUsedKeySuffix)
+            }
+        }
+    }
+    return ("connected_folders_bookmarks", "connected_folders_last_used")
+}
+
+func bookmarkContainsPath(_ bms: [String: Data], canonicalTarget: String) -> Bool {
+    for (_, data) in bms {
+        if let vals = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data),
+           let rawPath = vals.path, !rawPath.isEmpty,
+           canonicalPath(rawPath) == canonicalTarget {
+            return true
+        }
+        var isStale = false
+        if let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withoutUI, .withoutMounting],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ), !isStale, canonicalPath(url.path) == canonicalTarget {
+            return true
+        }
+    }
+    return false
+}
+
+func addAuthorizedConnectedFolder(absDir: String, activeUserAlias: String?) -> (ok: Bool, alreadyPresent: Bool, error: String?) {
+    guard isAllowedMountRoot(absDir) else {
+        return (false, false, "目录 \(absDir) 为系统根或用户主目录，禁止作为 Gemini 挂载根")
+    }
+    let url = URL(fileURLWithPath: absDir, isDirectory: true)
+    let bmData: Data
+    do {
+        bmData = try url.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+    } catch {
+        do {
+            bmData = try url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            return (false, false, "生成目录书签失败：\(error.localizedDescription)")
+        }
+    }
+
+    let nowTs = Date().timeIntervalSince1970
+    let customPlist = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"]
+    if let customPath = customPlist, !customPath.isEmpty {
+        let existing = NSDictionary(contentsOfFile: customPath)
+        let mutable = (existing?.mutableCopy() as? NSMutableDictionary) ?? NSMutableDictionary()
+        let (bmKey, luKey) = resolveBookmarkKeys(in: existing, activeUserAlias: activeUserAlias)
+        var bms = (mutable[bmKey] as? [String: Data]) ?? [:]
+        var lus = (mutable[luKey] as? [String: Double]) ?? [:]
+        if bookmarkContainsPath(bms, canonicalTarget: absDir) {
+            return (true, true, nil)
+        }
+        let uuid = UUID().uuidString
+        bms[uuid] = bmData
+        lus[uuid] = nowTs
+        mutable[bmKey] = bms
+        mutable[luKey] = lus
+        do {
+            let serialized = try PropertyListSerialization.data(
+                fromPropertyList: mutable,
+                format: .binary,
+                options: 0
+            )
+            try serialized.write(to: URL(fileURLWithPath: customPath), options: .atomic)
+            return (true, false, nil)
+        } catch {
+            return (false, false, "写入测试 plist 失败：\(error.localizedDescription)")
+        }
+    }
+
+    let domain = kGeminiBundleID as CFString
+    let diskDict = NSDictionary(contentsOfFile: plistPath())
+    let (bmKey, luKey) = resolveBookmarkKeys(in: diskDict, activeUserAlias: activeUserAlias)
+    var bms = (CFPreferencesCopyAppValue(bmKey as CFString, domain) as? [String: Data])
+        ?? (diskDict?[bmKey] as? [String: Data])
+        ?? [:]
+    var lus = (CFPreferencesCopyAppValue(luKey as CFString, domain) as? [String: Double])
+        ?? (diskDict?[luKey] as? [String: Double])
+        ?? [:]
+    if bookmarkContainsPath(bms, canonicalTarget: absDir) {
+        return (true, true, nil)
+    }
+    let uuid = UUID().uuidString
+    bms[uuid] = bmData
+    lus[uuid] = nowTs
+    CFPreferencesSetAppValue(bmKey as CFString, bms as CFDictionary, domain)
+    CFPreferencesSetAppValue(luKey as CFString, lus as CFDictionary, domain)
+    let synced = CFPreferencesAppSynchronize(domain)
+    if !synced {
+        return (false, false, "CFPreferencesAppSynchronize 同步 com.google.GeminiMacOS 失败")
+    }
+    // 等待 cfprefsd 将变更落盘至 ~/Library/Preferences/com.google.GeminiMacOS.plist（最长 2s）
+    let deadline = Date().addingTimeInterval(2.0)
+    while Date() < deadline {
+        if readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias).contains(absDir) {
+            return (true, false, nil)
+        }
+        usleep(50_000)
+    }
+    return (true, false, nil)
 }
 
 func findBestConnectedRoot(targetCanonical: String, roots: [String]) -> String? {
@@ -3178,11 +3300,31 @@ if cmd == "connect-folder" {
         ))
     }
 
-    // 为彻底避免前景抢占与窗口抬升，不再在代码内拉起 NSOpenPanel 强制切前台
+    // 零弹窗后台写入 Gemini Connected folders 书签（不弹 NSOpenPanel，不抢前台）
+    let addRes = addAuthorizedConnectedFolder(absDir: absDir, activeUserAlias: activeUserAlias)
+    if addRes.ok {
+        let updatedConnected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+        let mode = addRes.alreadyPresent ? "already_connected" : "connected"
+        let msg = addRes.alreadyPresent
+            ? "目录已在 Gemini Connected folders 中，无需重复连接"
+            : "已自动写入 Gemini Connected folders 书签（零弹窗）；如 Gemini.app 当前在跑，空闲重载后菜单即可生效"
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: msg,
+            folder_mode: mode,
+            mount_dir: absDir,
+            target_dir: absDir,
+            foreground_sec: 0.0,
+            connected_folders: updatedConnected,
+            active_user_alias: activeUserAlias
+        ))
+    }
+
     emitAndExit(JSONResult(
         ok: false,
         code: 13,
-        error: "目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。为防止切前台与窗口浮起，已禁用自动弹 NSOpenPanel；请手动在 Gemini「设置 -> 已连接的文件夹」添加 \(absDir) 一次，随后执行 `gemini-app-run prepare-pool --dir \(absDir)` 即可全程纯后台零弹窗派活。",
+        error: addRes.error ?? "自动写入 Gemini Connected folders 失败：\(absDir)",
         folder_mode: "unconnected",
         target_dir: absDir,
         foreground_sec: 0.0,

@@ -75,8 +75,18 @@ if cmd == "connect-folder":
     target = canon(arg_val("--dir"))
     t0 = time.time()
     already = target in [canon(c) for c in connected]
+    fail_cf = os.environ.get("FAKE_CONNECT_FOLDER_FAIL", "") == "1"
     with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"cmd": cmd, "dir": target, "already": already, "t0": t0}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"cmd": cmd, "dir": target, "already": already, "failed": fail_cf, "t0": t0}, ensure_ascii=False) + "\n")
+    if fail_cf:
+        print(json.dumps({
+            "ok": False,
+            "code": 13,
+            "error": "simulated connect-folder failure",
+            "folder_mode": "unconnected",
+            "target_dir": target,
+        }, ensure_ascii=False))
+        sys.exit(13)
     print(json.dumps({
         "ok": True,
         "code": 0,
@@ -905,16 +915,36 @@ function run(argv) {
         self.assertEqual(len(logs), 1)
         self.assertTrue(logs[0]["prompt"].startswith("读 .gemini-task/"))
 
-    def test_unconnected_dir_fails_fast_without_touching_ui(self):
-        """未命中任何已连接父目录且未传 --allow-open-panel 时直接退 13，不调用 dispatch。"""
+    def test_unconnected_dir_auto_connects_and_continues_dispatch(self):
+        """未命中任何已连接父目录时，自动执行 connect-folder 成功后继续派发，不再直接退 13。"""
         env = self._base_env(connected=[self.parent_a])
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.unconnected), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        logs = self._read_logs()
+        cmds = [r["cmd"] for r in logs]
+        self.assertEqual(cmds, ["connect-folder", "dispatch"], logs)
+        self.assertEqual(logs[0]["dir"], str(self.unconnected.resolve()))
+        self.assertEqual(logs[1]["mount_dir"], str(self.unconnected.resolve()))
+        self.assertTrue(logs[1]["allow_folder_menu"], "新连接目录首次派发应允许建槽")
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertTrue(st.get("auto_connected_folder"))
+        self.assertEqual(st.get("mount_dir"), str(self.unconnected.resolve()))
+
+    def test_unconnected_dir_fails_13_when_auto_connect_folder_fails(self):
+        """未命中任何已连接父目录且自动 connect-folder 失败时，按原逻辑退 13 且不调用 dispatch。"""
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_CONNECT_FOLDER_FAIL": "1"})
         p = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.unconnected), "--brief", str(self.brief), "--timeout", "1"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
         self.assertIn("setup-roots", p.stderr)
-        self.assertEqual(self._read_logs(), [], "未授权目录不应调用 dispatch 碰 UI")
+        self.assertIn("connect-folder 失败", p.stderr)
+        logs = self._read_logs()
+        self.assertEqual([r["cmd"] for r in logs], ["connect-folder"], "connect-folder 失败后不应调用 dispatch")
 
     def test_allow_open_panel_flag_passes_through(self):
         """显式传 --allow-open-panel 时透传给 helper。"""
@@ -4730,6 +4760,118 @@ function run(argv) {
         body_part = line.split("body=", 1)[1]
         self.assertLessEqual(len(body_part), 300)
         self.assertTrue(body_part.startswith("调用 Wind CLI 检索盘口数据"))
+
+
+    def test_native_helper_connect_folder_writes_bookmark_and_is_idempotent(self):
+        """原生 gemini-ax-helper connect-folder 在隔离 plist 下自动写入书签、支持幂等重入，并拒绝根/主目录。"""
+        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+        target_dir = (self.root / "new_connect_target").resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        temp_plist = self.root / "isolated_gemini.plist"
+
+        env = os.environ.copy()
+        env["GEMINI_APP_RUN_PLIST"] = str(temp_plist)
+        env["GEMINI_APP_RUN_USER_ALIAS"] = "user1"
+
+        # 1) 初始未连接
+        p_rm0 = subprocess.run(
+            [str(helper_bin), "resolve-mount", "--dir", str(target_dir)],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_rm0.returncode, 0, p_rm0.stderr)
+        d_rm0 = json.loads(p_rm0.stdout)
+        self.assertEqual(d_rm0.get("folder_mode"), "unconnected")
+
+        # 2) connect-folder 自动写入书签
+        p_cf1 = subprocess.run(
+            [str(helper_bin), "connect-folder", "--dir", str(target_dir)],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_cf1.returncode, 0, (p_cf1.stdout, p_cf1.stderr))
+        d_cf1 = json.loads(p_cf1.stdout)
+        self.assertTrue(d_cf1.get("ok"))
+        self.assertEqual(d_cf1.get("folder_mode"), "connected")
+        self.assertEqual(d_cf1.get("mount_dir"), str(target_dir))
+        self.assertIn(str(target_dir), d_cf1.get("connected_folders") or [])
+
+        # 3) resolve-mount 立即命中 exact
+        p_rm1 = subprocess.run(
+            [str(helper_bin), "resolve-mount", "--dir", str(target_dir)],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_rm1.returncode, 0, p_rm1.stderr)
+        d_rm1 = json.loads(p_rm1.stdout)
+        self.assertEqual(d_rm1.get("folder_mode"), "exact")
+        self.assertEqual(d_rm1.get("mount_dir"), str(target_dir))
+
+        # 4) 重复调用 connect-folder 幂等返回 already_connected
+        p_cf2 = subprocess.run(
+            [str(helper_bin), "connect-folder", "--dir", str(target_dir)],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_cf2.returncode, 0, (p_cf2.stdout, p_cf2.stderr))
+        d_cf2 = json.loads(p_cf2.stdout)
+        self.assertTrue(d_cf2.get("ok"))
+        self.assertEqual(d_cf2.get("folder_mode"), "already_connected")
+
+        # 5) 禁止挂载根目录 /
+        p_root = subprocess.run(
+            [str(helper_bin), "connect-folder", "--dir", "/"],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_root.returncode, 13, (p_root.stdout, p_root.stderr))
+        d_root = json.loads(p_root.stdout)
+        self.assertFalse(d_root.get("ok"))
+
+    def test_connect_folder_reloads_gemini_when_idle_and_skips_when_busy(self):
+        """新写入书签后：空闲无草稿时触发后台重载；存在其他在跑任务时跳过重启以免打断。"""
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_connect_reload", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        orig_env = os.environ.get("GEMINI_APP_RUN_CONNECT_RELOAD")
+        orig_tasks_dir = mod.TASKS_DIR
+        orig_pool_file = mod.POOL_FILE
+        orig_pids = mod.get_gemini_app_pids
+        orig_draft = mod.inspect_composer_draft
+        orig_restart = mod.restart_gemini_app_process
+
+        restart_calls: list[int] = []
+        mod.TASKS_DIR = self.state_dir / "tasks"
+        mod.POOL_FILE = self.state_dir / "conv_pool.json"
+        mod.TASKS_DIR.mkdir(parents=True, exist_ok=True)
+        mod.get_gemini_app_pids = lambda: [(99999, 120.0)]
+        mod.inspect_composer_draft = lambda include_text=False: (False, 0, "")
+        mod.restart_gemini_app_process = lambda probe_conv_id="": (restart_calls.append(1) or (True, "ok", 1.2))
+        os.environ["GEMINI_APP_RUN_CONNECT_RELOAD"] = "1"
+        try:
+            # 1) 空闲时触发后台重载
+            ok1, reason1 = mod.maybe_reload_gemini_app_after_connect_locked("/tmp/demo", exclude_pid=os.getpid())
+            self.assertTrue(ok1)
+            self.assertEqual(reason1, "reloaded")
+            self.assertEqual(len(restart_calls), 1)
+
+            # 2) 有其他存活任务在跑时绝不重启
+            (mod.TASKS_DIR / "other.json").write_text(
+                json.dumps({"task_id": "other", "pid": os.getpid(), "status": "running"}),
+                encoding="utf-8",
+            )
+            ok2, reason2 = mod.maybe_reload_gemini_app_after_connect_locked("/tmp/demo", exclude_pid=os.getpid() + 1)
+            self.assertFalse(ok2)
+            self.assertEqual(reason2, "busy_tasks")
+            self.assertEqual(len(restart_calls), 1)
+        finally:
+            if orig_env is None:
+                os.environ.pop("GEMINI_APP_RUN_CONNECT_RELOAD", None)
+            else:
+                os.environ["GEMINI_APP_RUN_CONNECT_RELOAD"] = orig_env
+            mod.TASKS_DIR = orig_tasks_dir
+            mod.POOL_FILE = orig_pool_file
+            mod.get_gemini_app_pids = orig_pids
+            mod.inspect_composer_draft = orig_draft
+            mod.restart_gemini_app_process = orig_restart
 
 
 if __name__ == "__main__":
