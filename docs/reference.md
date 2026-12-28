@@ -21,9 +21,9 @@ gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
 
-# 状态观测、会话与孤儿备份清理、排查
+# 状态观测、会话（gc-convs 默认保留 MAX_IDLE_CONVS_PER_MOUNT=2）与孤儿备份清理、排查
 gemini-app-run status [--all]
-gemini-app-run gc-convs [--dry-run] [--json]
+gemini-app-run gc-convs [--keep N] [--dry-run] [--json]
 gemini-app-run gc-backups [--dry-run] [--json]
 gemini-app-run check
 gemini-app-run dump
