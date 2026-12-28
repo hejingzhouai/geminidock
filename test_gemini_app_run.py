@@ -6833,6 +6833,47 @@ function run(argv) {
         self.assertTrue(b3.exists())
         self.assertTrue((w3 / "keep.txt").exists())
 
+    def test_gc_convs_ignores_legacy_2h_reserved_until(self):
+        """默认 RESERVE_SEC=0 时，带旧版 2 小时 reserved_until 的失联池条目不会被 gc-convs 跳过。"""
+        now = time.time()
+        c_legacy = "sidebar.conversation.c_legacy_res_01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_path = self.state_dir / "conv_pool.json"
+        pool_path.write_text(json.dumps({
+            "conversations": {
+                c_legacy: {
+                    "mount_dir": str(self.parent_a),
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 1,
+                    "last_used_ts": now,
+                    "reserved_until": now + 7200.0,
+                    "last_done": True,
+                    "last_outcome": "done",
+                },
+            }
+        }))
+
+        env = self._base_env(
+            connected=[str(self.parent_a)],
+            extra={
+                "FAKE_LIST_CONVS_JSON": "[]",
+                "FAKE_CONV_STATUS_BY_ID": "{}",
+            },
+        )
+        env.pop("GEMINI_APP_RUN_RESERVE_SEC", None)
+
+        proc = subprocess.run(
+            [str(CLI_BIN), "gc-convs", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        pool_after = json.loads(pool_path.read_text())
+        self.assertNotIn(c_legacy, pool_after.get("conversations", {}))
 
     def test_default_no_idle_slot_auto_creates_and_retries_exit_12(self):
         """默认无空闲槽（不传 --allow-folder-menu、不设环境变量）时直接走 fresh-dispatch 新建，退出码 12 自动重试 1 次并成功。"""

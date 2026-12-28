@@ -4781,10 +4781,7 @@ def cmd_gc_convs(args) -> int:
         full_cid = _full_conv_id(short_cid)
         bpid = int(entry.get("busy_pid") or 0)
         is_busy_live = entry.get("status") == "busy" and bpid > 0 and pid_alive(bpid)
-        try:
-            is_reserved = float(entry.get("reserved_until") or 0.0) > now
-        except (ValueError, TypeError):
-            is_reserved = False
+        is_reserved = _is_entry_actively_reserved(entry, now)
 
         if sb is None:
             if short_cid not in live_occupied and not is_busy_live and not is_reserved:
