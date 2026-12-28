@@ -3990,6 +3990,381 @@ def cmd_gc_backups(args) -> int:
     return 0
 
 
+def collect_known_task_conv_ids() -> set[str]:
+    """扫描 TASKS_DIR 下所有历史与当前任务记录，收集所有已知由本脚本创建/使用过的规范短 conv_id。"""
+    known: set[str] = set()
+    if not TASKS_DIR.exists():
+        return known
+    for path in TASKS_DIR.glob("*.json"):
+        try:
+            st = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(st, dict):
+            continue
+        cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
+        if cid:
+            known.add(cid)
+        for ab in _extract_abandoned_conv_ids(st):
+            ab_cid = _normalize_backup_conv_id(ab)
+            if ab_cid:
+                known.add(ab_cid)
+    return known
+
+
+def _emit_gc_convs_error(as_json: bool, error: str, exit_code: int, detail=None) -> int:
+    if as_json:
+        payload = {"ok": False, "error": error, "exit_code": exit_code}
+        if detail is not None:
+            payload["detail"] = detail
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        eprint(f"gc-convs 失败（{error}）：{detail or ''}".rstrip("："))
+    return exit_code
+
+
+def cmd_gc_convs(args) -> int:
+    """
+    手动巡检并清理 Gemini 侧栏对话（gc-convs [--keep N] [--dry-run] [--json]）：
+    - 分类 1（在池且在侧栏）：按 mount_dir 分组，保护 live_task / reserved / in_progress / needs_attention，
+      剩余空闲按健康优先、最近使用优先、轮次少优先保留前 keep 个，超额列入删除；
+    - 分类 2（不在池但在历史任务记录）：孤儿对话，排除活跃/进行中/待确认后列入删除；
+    - 分类 3（既不在池也不在历史任务记录）：来源不明，绝不删除，单独列出；
+    - 分类 4（在池但不在侧栏）：失效池记录，非 dry-run 时自动从 conv_pool.json 摘除。
+    """
+    ensure_state_dirs()
+    keep_arg = getattr(args, "keep", None)
+    keep = get_max_idle_convs_per_mount() if keep_arg is None else max(0, int(keep_arg))
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+
+    live_occupied = collect_live_occupied_conv_ids()
+    pool = load_pool()
+    reap_dead_pool_leases(pool)
+    known_task_cids = collect_known_task_conv_ids()
+    now = time.time()
+
+    with fair_lock("list-convs", LOCK_PRIORITY_HIGH, wait_sec=get_status_lock_wait_sec()) as acquired:
+        if not acquired:
+            return _emit_gc_convs_error(as_json, "lock_busy", 11, "无法获取 list-convs 锁")
+        list_code, list_data = run_helper_json(["list-convs"])
+
+    if (
+        list_code != 0
+        or not isinstance(list_data, dict)
+        or not list_data.get("ok")
+        or list_data.get("gemini_running") is False
+        or bool(list_data.get("window_unavailable_reason"))
+    ):
+        if isinstance(list_data, dict):
+            if list_data.get("gemini_running") is False:
+                err_msg = str(list_data.get("error") or "gemini_not_running")
+            elif list_data.get("window_unavailable_reason"):
+                err_msg = str(list_data.get("window_unavailable_reason"))
+            else:
+                err_msg = str(list_data.get("error") or f"helper_exit_{list_code}")
+        else:
+            err_msg = f"helper_exit_{list_code}"
+        return _emit_gc_convs_error(as_json, err_msg, list_code or 14, list_data)
+
+    raw_convs = list_data.get("conversations")
+    if not isinstance(raw_convs, list):
+        raw_convs = []
+
+    sidebar_by_short: dict[str, dict] = {}
+    for item in raw_convs:
+        if not isinstance(item, dict):
+            continue
+        raw_cid = str(item.get("conv_id") or item.get("id") or "").strip()
+        short_cid = _normalize_backup_conv_id(raw_cid)
+        if not short_cid:
+            continue
+        sidebar_by_short[short_cid] = {
+            "short_id": short_cid,
+            "conv_id": _full_conv_id(short_cid),
+            "title": str(item.get("title") or "").strip(),
+            "in_progress": bool(item.get("in_progress")),
+            "needs_attention": bool(item.get("needs_attention")),
+        }
+
+    convs_map = pool.get("conversations") if isinstance(pool, dict) else None
+    if not isinstance(convs_map, dict):
+        convs_map = {}
+    pool_by_short: dict[str, tuple[str, dict]] = {}
+    for key, entry in convs_map.items():
+        if not isinstance(entry, dict):
+            continue
+        short_cid = _normalize_backup_conv_id(key)
+        if short_cid:
+            pool_by_short[short_cid] = (key, entry)
+
+    kept: list[dict] = []
+    skipped: list[dict] = []
+    unknown_source: list[dict] = []
+    pool_stale_removed: list[dict] = []
+    planned_deletes: list[dict] = []
+
+    pool_idle_by_mount: dict[str, list[tuple[int, float, int, str, dict, dict]]] = {}
+    for short_cid, (_key, entry) in pool_by_short.items():
+        sb = sidebar_by_short.get(short_cid)
+        mount_raw = str(entry.get("mount_dir") or "")
+        mdir = os.path.realpath(mount_raw) if mount_raw else ""
+        full_cid = _full_conv_id(short_cid)
+        bpid = int(entry.get("busy_pid") or 0)
+        is_busy_live = entry.get("status") == "busy" and bpid > 0 and pid_alive(bpid)
+        try:
+            is_reserved = float(entry.get("reserved_until") or 0.0) > now
+        except (ValueError, TypeError):
+            is_reserved = False
+
+        if sb is None:
+            if short_cid not in live_occupied and not is_busy_live and not is_reserved:
+                pool_stale_removed.append({
+                    "conv_id": full_cid,
+                    "mount_dir": mdir,
+                    "reason": "not_in_sidebar",
+                })
+            else:
+                skipped.append({
+                    "conv_id": full_cid,
+                    "mount_dir": mdir,
+                    "source": "pool_stale",
+                    "reason": "reserved" if is_reserved else "live_task",
+                })
+            continue
+
+        if short_cid in live_occupied or is_busy_live:
+            skipped.append({
+                "conv_id": full_cid,
+                "title": sb["title"],
+                "mount_dir": mdir,
+                "source": "pool",
+                "reason": "live_task",
+            })
+            continue
+        if is_reserved:
+            skipped.append({
+                "conv_id": full_cid,
+                "title": sb["title"],
+                "mount_dir": mdir,
+                "source": "pool",
+                "reason": "reserved",
+            })
+            continue
+        if sb["in_progress"]:
+            skipped.append({
+                "conv_id": full_cid,
+                "title": sb["title"],
+                "mount_dir": mdir,
+                "source": "pool",
+                "reason": "in_progress",
+            })
+            continue
+        if sb["needs_attention"]:
+            skipped.append({
+                "conv_id": full_cid,
+                "title": sb["title"],
+                "mount_dir": mdir,
+                "source": "pool",
+                "reason": "needs_attention",
+            })
+            continue
+
+        healthy = (entry.get("last_done") is not False) and (str(entry.get("last_outcome") or "") in ("", "done"))
+        pool_idle_by_mount.setdefault(mdir or "__no_mount__", []).append((
+            0 if healthy else 1,
+            -float(entry.get("last_used_ts") or 0.0),
+            int(entry.get("turns") or 0),
+            short_cid,
+            entry,
+            sb,
+        ))
+
+    for mdir, group in sorted(pool_idle_by_mount.items()):
+        group.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+        for idx, (_h, _neg_ts, _turns, _short_cid, entry, sb) in enumerate(group):
+            rec = {
+                "conv_id": sb["conv_id"],
+                "title": sb["title"],
+                "mount_dir": "" if mdir == "__no_mount__" else mdir,
+                "last_used_ts": float(entry.get("last_used_ts") or 0.0),
+                "turns": int(entry.get("turns") or 0),
+                "source": "pool_excess",
+            }
+            if idx < keep:
+                kept.append({
+                    "conv_id": rec["conv_id"],
+                    "title": rec["title"],
+                    "mount_dir": rec["mount_dir"],
+                    "last_used_ts": rec["last_used_ts"],
+                    "turns": rec["turns"],
+                })
+            else:
+                planned_deletes.append(rec)
+
+    for short_cid, sb in sidebar_by_short.items():
+        if short_cid in pool_by_short:
+            continue
+        if short_cid in known_task_cids:
+            if short_cid in live_occupied:
+                skipped.append({
+                    "conv_id": sb["conv_id"],
+                    "title": sb["title"],
+                    "source": "orphan_task",
+                    "reason": "live_task",
+                })
+            elif sb["in_progress"]:
+                skipped.append({
+                    "conv_id": sb["conv_id"],
+                    "title": sb["title"],
+                    "source": "orphan_task",
+                    "reason": "in_progress",
+                })
+            elif sb["needs_attention"]:
+                skipped.append({
+                    "conv_id": sb["conv_id"],
+                    "title": sb["title"],
+                    "source": "orphan_task",
+                    "reason": "needs_attention",
+                })
+            else:
+                planned_deletes.append({
+                    "conv_id": sb["conv_id"],
+                    "title": sb["title"],
+                    "mount_dir": "",
+                    "source": "orphan_task",
+                })
+        else:
+            unknown_source.append({
+                "conv_id": sb["conv_id"],
+                "title": sb["title"],
+                "in_progress": sb["in_progress"],
+                "needs_attention": sb["needs_attention"],
+                "reason": "unknown_source",
+            })
+            skipped.append({
+                "conv_id": sb["conv_id"],
+                "title": sb["title"],
+                "source": "unknown_source",
+                "reason": "unknown_source",
+            })
+
+    deleted: list[dict] = []
+    failed: list[dict] = []
+
+    if dry_run:
+        for item in planned_deletes:
+            deleted.append({**item, "status": "would_delete", "dry_run": True})
+    else:
+        if pool_stale_removed:
+            stale_shorts = {_normalize_backup_conv_id(item["conv_id"]) for item in pool_stale_removed}
+            with fair_lock("gc-convs-pool-stale", LOCK_PRIORITY_HIGH, wait_sec=get_status_lock_wait_sec()) as stale_acq:
+                if stale_acq:
+                    cur_pool = load_pool()
+                    cur_convs = cur_pool.get("conversations")
+                    if isinstance(cur_convs, dict):
+                        changed = False
+                        for key in list(cur_convs.keys()):
+                            if _normalize_backup_conv_id(key) in stale_shorts:
+                                del cur_convs[key]
+                                changed = True
+                        if changed:
+                            save_pool(cur_pool, enqueue_pruned=False)
+            remove_pending_conv_deletes(list(stale_shorts))
+
+        for item in planned_deletes:
+            res = delete_conv_safely(
+                item["conv_id"],
+                mount_dir=str(item.get("mount_dir") or ""),
+                require_user_idle=False,
+                enqueue_if_deferred=False,
+                reason=str(item.get("source") or "gc_convs"),
+            )
+            if res.get("ok"):
+                deleted.append({
+                    **item,
+                    "status": res.get("status", "deleted"),
+                    "backup_removed": int(res.get("backup_removed") or 0),
+                })
+            elif res.get("status") == "skipped":
+                skipped.append({
+                    "conv_id": item["conv_id"],
+                    "title": item.get("title", ""),
+                    "mount_dir": item.get("mount_dir", ""),
+                    "source": item.get("source", ""),
+                    "reason": str(res.get("reason") or "skipped"),
+                })
+            else:
+                failed.append({
+                    **item,
+                    "status": str(res.get("status") or "failed"),
+                    "reason": str(res.get("reason") or "delete_failed"),
+                })
+
+    result_payload = {
+        "ok": len(failed) == 0,
+        "dry_run": dry_run,
+        "keep": keep,
+        "sidebar_total": len(sidebar_by_short),
+        "deleted_count": len(deleted),
+        "kept_count": len(kept),
+        "skipped_count": len(skipped),
+        "unknown_source_count": len(unknown_source),
+        "deleted": deleted,
+        "kept": kept,
+        "skipped": skipped,
+        "unknown_source": unknown_source,
+        "pool_stale_removed": pool_stale_removed,
+        "failed": failed,
+    }
+
+    if as_json:
+        print(json.dumps(result_payload, ensure_ascii=False, indent=2))
+    else:
+        mode_tag = "[DRY-RUN] " if dry_run else ""
+        print(
+            f"{mode_tag}gc-convs 完成: 侧栏共 {len(sidebar_by_short)} 条 | "
+            f"{'计划删除' if dry_run else '已删除'} {len(deleted)} | "
+            f"保留 {len(kept)} | 跳过 {len(skipped)} | "
+            f"来源不明(未删) {len(unknown_source)} | "
+            f"失效池条目 {len(pool_stale_removed)} | 失败 {len(failed)} (keep={keep})"
+        )
+        if deleted:
+            label = "计划删除" if dry_run else "已删除"
+            print(f"\n[{label}] ({len(deleted)})")
+            for item in deleted:
+                title = f" {item['title']}" if item.get("title") else ""
+                mdir = f" mount={item['mount_dir']}" if item.get("mount_dir") else ""
+                print(f"  - {item['conv_id']} ({item.get('source', '')}){mdir}{title}")
+        if kept:
+            print(f"\n[保留] ({len(kept)})")
+            for item in kept:
+                title = f" {item['title']}" if item.get("title") else ""
+                mdir = f" mount={item['mount_dir']}" if item.get("mount_dir") else ""
+                print(f"  - {item['conv_id']}{mdir}{title}")
+        if unknown_source:
+            print(f"\n[来源不明 / 未删除] ({len(unknown_source)})")
+            for item in unknown_source:
+                title = f" {item['title']}" if item.get("title") else ""
+                print(f"  - {item['conv_id']}{title}")
+        non_unknown_skipped = [s for s in skipped if s.get("reason") != "unknown_source"]
+        if non_unknown_skipped:
+            print(f"\n[受保护跳过] ({len(non_unknown_skipped)})")
+            for item in non_unknown_skipped:
+                print(f"  - {item['conv_id']} reason={item.get('reason', '')}")
+        if pool_stale_removed:
+            action_lbl = "将清理" if dry_run else "已清理"
+            print(f"\n[失效池条目({action_lbl})] ({len(pool_stale_removed)})")
+            for item in pool_stale_removed:
+                print(f"  - {item['conv_id']} mount={item.get('mount_dir', '')}")
+        if failed:
+            print(f"\n[删除失败] ({len(failed)})")
+            for item in failed:
+                print(f"  - {item['conv_id']} reason={item.get('reason', '')}")
+
+    return 0 if len(failed) == 0 else 1
+
+
 def cmd_status(args) -> int:
     ensure_state_dirs()
     drain_pending_backup_cleanups(max_items=10)
@@ -5627,8 +6002,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "gc-backups"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model / gc-backups",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "gc-backups", "gc-convs"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model / gc-backups / gc-convs",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -5649,8 +6024,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
-    p.add_argument("--dry-run", action="store_true", help="配合 gc-backups 使用，仅统计将删除的会话 backup/ 个数与大小，不实际删除")
-    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model / gc-backups 使用，输出原始 JSON")
+    p.add_argument("--keep", type=int, default=None, help="配合 gc-convs 使用，每个挂载目录保留的空闲对话数（默认取 MAX_IDLE_CONVS_PER_MOUNT）")
+    p.add_argument("--dry-run", action="store_true", help="配合 gc-backups / gc-convs 使用，仅预览计划删除项，不实际删除")
+    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model / gc-backups / gc-convs 使用，输出原始 JSON")
     return p
 
 
@@ -5662,6 +6038,8 @@ def main() -> int:
         return cmd_status(args)
     if args.command == "gc-backups":
         return cmd_gc_backups(args)
+    if args.command == "gc-convs":
+        return cmd_gc_convs(args)
     if args.command == "check":
         return cmd_check(args)
     if args.command == "dump":
