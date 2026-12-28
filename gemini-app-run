@@ -2628,6 +2628,21 @@ def cleanup_conv_backup(
             eprint(f"[gemini-app-run] 会话 {cid} 仍有存活任务占用，暂不删 backup/，已记入待清单。")
         return 0, 0
 
+    pool_data = load_pool()
+    pool_convs = pool_data.get("conversations") if isinstance(pool_data, dict) else {}
+    now = time.time()
+    if isinstance(pool_convs, dict):
+        for k, entry in pool_convs.items():
+            if (
+                isinstance(entry, dict)
+                and _normalize_backup_conv_id(k) == cid
+                and _is_entry_actively_reserved(entry, now)
+            ):
+                if enqueue_if_busy:
+                    enqueue_pending_backup_cleanup(cid, user_alias=user_alias, reason="reserved", last_outcome=last_outcome)
+                    eprint(f"[gemini-app-run] 会话 {cid} 处于有效保留期，暂不删 backup/，已记入待清单。")
+                return 0, 0
+
     full_cid = _full_conv_id(cid)
     ok, cs_data = try_check_conv_status_nonblocking(full_cid)
     safe, safe_reason = _is_conv_status_safe_to_clean(ok, cs_data)
@@ -6779,6 +6794,14 @@ def cmd_run(args) -> int:
             time.sleep(sleep_for)
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
+        cleanup_target_cid = active_conv_id or leased_conv_id
+        if cleanup_target_cid:
+            cleanup_conv_backup(
+                cleanup_target_cid,
+                user_alias=active_user_alias,
+                last_outcome=lease_last_outcome,
+                exclude_pid=my_pid,
+            )
         run_auto_lightweight_gc(
             trigger="task_end_finally",
             mount_dir=str(actual_mount or mount_dir or project_dir),

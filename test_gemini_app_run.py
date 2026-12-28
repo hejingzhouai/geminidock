@@ -5311,10 +5311,10 @@ function run(argv) {
         (wdir / "keep.txt").write_text("workspace-intact", encoding="utf-8")
         return bdir, wdir
 
-    def test_idle_pool_conv_keeps_backup_after_done_followup_and_timeout(self):
-        """任务 done、followup、timeout 结束时，只要会话仍在池内可复用，backup/ 必须保留。"""
-        tasks_base = self.root / "gemini_tasks_keep_bk"
-        cid = "sidebar.conversation.c_bk_keep01"
+    def test_task_end_deletes_backup_even_when_conv_returns_to_pool(self):
+        """任务 done、followup、timeout 结束回池时，立即删除该会话 backup/，但保留对话目录、workspace/ 与池登记。"""
+        tasks_base = self.root / "gemini_tasks_clean_on_end"
+        cid = "sidebar.conversation.c_bk_end01"
         bdir, wdir = self._create_fake_conv_backup(tasks_base, cid, payload=b"k" * 120)
 
         env_done = self._base_env(
@@ -5331,9 +5331,13 @@ function run(argv) {
             env=env_done, capture_output=True, text=True,
         )
         self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
-        self.assertTrue(bdir.is_dir(), "done 后会话仍在复用池内，backup/ 必须保留")
+        self.assertFalse(bdir.exists(), "done 回池后应立即删除该会话 backup/")
         self.assertTrue((wdir / "keep.txt").is_file())
+        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8")).get("conversations", {})
+        self.assertIn(cid, pool_after, "对话本身与池登记不得被删")
 
+        # 模拟 followup 轮次重新产生 backup/
+        bdir, wdir = self._create_fake_conv_backup(tasks_base, cid, payload=b"f" * 120)
         env_fu = self._base_env(
             connected=[self.parent_a],
             extra={
@@ -5350,9 +5354,11 @@ function run(argv) {
             env=env_fu, capture_output=True, text=True,
         )
         self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
-        self.assertTrue(bdir.is_dir(), "followup 后会话仍在复用池内，backup/ 必须保留")
+        self.assertFalse(bdir.exists(), "followup 回池后应立即删除该会话 backup/")
         self.assertTrue((wdir / "keep.txt").is_file())
 
+        # 模拟 timeout 轮次重新产生 backup/
+        bdir, wdir = self._create_fake_conv_backup(tasks_base, cid, payload=b"t" * 120)
         env_to = self._base_env(
             connected=[self.parent_a],
             extra={
@@ -5369,8 +5375,49 @@ function run(argv) {
             env=env_to, capture_output=True, text=True,
         )
         self.assertEqual(p3.returncode, 124, (p3.stdout, p3.stderr))
-        self.assertTrue(bdir.is_dir(), "timeout 后会话仍在池内，backup/ 必须保留")
+        self.assertFalse(bdir.exists(), "timeout 结束确认 idle 后应立即删除该会话 backup/")
         self.assertTrue((wdir / "keep.txt").is_file())
+
+    def test_task_end_skips_backup_cleanup_when_reserved_or_in_progress(self):
+        """任务结束时，若对话处于有效预留期（GEMINI_APP_RUN_RESERVE_SEC>0）或仍在运行（in_progress），一律不删 backup/。"""
+        tasks_base = self.root / "gemini_tasks_skip_reserved_busy"
+        c_res = "sidebar.conversation.c_bk_res01"
+        b_res, w_res = self._create_fake_conv_backup(tasks_base, c_res, payload=b"r" * 100)
+        env_res = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": c_res,
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({c_res: "idle"}),
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_RESERVE_SEC": "600",
+            },
+        )
+        p_res = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_res, capture_output=True, text=True,
+        )
+        self.assertEqual(p_res.returncode, 0, (p_res.stdout, p_res.stderr))
+        self.assertTrue(b_res.is_dir(), "处于有效保留期的会话绝不能删 backup/")
+        self.assertTrue((w_res / "keep.txt").is_file())
+
+        c_busy = "sidebar.conversation.c_bk_busy01"
+        b_busy, w_busy = self._create_fake_conv_backup(tasks_base, c_busy, payload=b"b" * 100)
+        env_busy = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": c_busy,
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({c_busy: "busy"}),
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p_busy = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--timeout", "1", "--poll", "0.2"],
+            env=env_busy, capture_output=True, text=True,
+        )
+        self.assertEqual(p_busy.returncode, 0, (p_busy.stdout, p_busy.stderr))
+        self.assertTrue(b_busy.is_dir(), "实时状态仍在运行（in_progress）的会话绝不能删 backup/")
+        self.assertTrue((w_busy / "keep.txt").is_file())
 
     def test_delete_conv_safely_removes_sidebar_and_backup_without_following_symlinks(self):
         """超额空闲会话被 delete_conv_safely 淘汰时同步删侧栏和 backup/，不跟软链，不碰 workspace/；留池会话保留 backup/。"""
@@ -5429,7 +5476,7 @@ function run(argv) {
         self.assertTrue(outside_file.is_file(), "绝不能跟随软链删除外部文件")
         self.assertEqual(outside_file.read_text(encoding="utf-8"), "do-not-delete")
         self.assertTrue(b_old_2.is_dir(), "保留在池内的 c_old_2 必须保留 backup/")
-        self.assertTrue(b_new_3.is_dir(), "保留在池内的 c_new_3 必须保留 backup/")
+        self.assertFalse(b_new_3.exists(), "刚完成任务的 c_new_3 回池时应立即清理 backup/")
         self.assertTrue((w_old_2 / "keep.txt").is_file())
         self.assertTrue((w_new_3 / "keep.txt").is_file())
 
@@ -5496,7 +5543,7 @@ function run(argv) {
         self.assertFalse(b_act_1.exists(), "补删侧栏成功后，backup/ 应同步被删")
         self.assertTrue((w_act_1 / "keep.txt").is_file(), "workspace/ 必须保留")
         self.assertTrue(b_act_2.is_dir(), "未淘汰会话 backup/ 仍保留")
-        self.assertTrue(b_act_3.is_dir(), "未淘汰会话 backup/ 仍保留")
+        self.assertFalse(b_act_3.exists(), "刚完成任务的 c_act_3 回池时应立即清理 backup/")
 
     def test_delete_conv_failure_keeps_backup_and_defers(self):
         """delete-conv 返回失败时：保留 pending_conv_deletes，绝不删 backup/。"""
@@ -5989,7 +6036,7 @@ function run(argv) {
         self.assertNotIn(old_cid, pool_after, "被放弃的原会话必须移出 conv_pool.json")
         self.assertFalse(b_old.exists(), "原会话侧栏删成功后 backup/ 应同步删掉")
         self.assertTrue((w_old / "keep.txt").is_file())
-        self.assertTrue(b_new.is_dir(), "新会话仍在复用池内，backup/ 必须保留")
+        self.assertFalse(b_new.exists(), "刚完成任务的新会话回池时应立即清理 backup/")
         self.assertTrue((w_new / "keep.txt").is_file())
 
     def test_continue_redispatch_abandons_old_conv_deletes_immediately_without_hid_gate(self):
@@ -6025,7 +6072,7 @@ function run(argv) {
         self.assertNotIn(old_cid, pool_after, "被放弃的原会话应先移出 conv_pool.json")
         self.assertFalse(b_old.exists(), "删侧栏成功后同步删被放弃会话的 backup/")
         self.assertTrue((w_old / "keep.txt").is_file())
-        self.assertTrue(b_new.is_dir(), "新会话留池保留 backup/")
+        self.assertFalse(b_new.exists(), "刚完成任务的新会话回池时应立即清理 backup/")
 
     def test_continue_redispatch_defers_busy_abandoned_conv_to_pending_conv_deletes_and_drains(self):
         """放弃原会话时若其仍 busy，不删侧栏也不删 backup/，切 idle 后 status 补删侧栏+backup/。"""
@@ -6058,7 +6105,7 @@ function run(argv) {
         )
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertTrue(b_old.is_dir(), "原会话 busy 时绝不能删 backup/")
-        self.assertTrue(b_new.is_dir(), "新会话留池保留 backup/")
+        self.assertFalse(b_new.exists(), "刚完成任务的新会话回池时应立即清理 backup/")
         pending_file = self.state_dir / "pending_conv_deletes.json"
         self.assertTrue(pending_file.is_file())
         self.assertIn(old_cid, json.loads(pending_file.read_text(encoding="utf-8")).get("pending", {}))
@@ -6114,7 +6161,7 @@ function run(argv) {
         self.assertIn(temp_cid, delete_calls)
         self.assertFalse(b_temp.exists())
         self.assertTrue((w_temp / "keep.txt").is_file())
-        self.assertTrue(b_reuse.is_dir(), "最终完成任务的复用会话仍在池内，backup/ 必须保留")
+        self.assertFalse(b_reuse.exists(), "最终完成任务的复用会话回池时应立即清理 backup/")
         self.assertTrue((w_reuse / "keep.txt").is_file())
 
     def test_initial_dispatch_code14_abandons_old_conv_via_delete_conv_safely(self):
@@ -6152,7 +6199,7 @@ function run(argv) {
         self.assertNotIn(old_cid, pool_after)
         self.assertFalse(b_old.exists())
         self.assertTrue((w_old / "keep.txt").is_file())
-        self.assertTrue(b_new.is_dir(), "重派成功的新会话仍在池内，backup/ 必须保留")
+        self.assertFalse(b_new.exists(), "重派成功并完成任务的新会话回池时应立即清理 backup/")
         self.assertTrue((w_new / "keep.txt").is_file())
 
     def test_gc_backups_cleans_abandoned_orphan_not_in_pool_and_skips_active_or_reused(self):
