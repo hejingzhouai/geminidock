@@ -2675,7 +2675,7 @@ def cleanup_conv_backup(
 
 
 def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> tuple[int, int]:
-    """仅补清「不在 conv_pool.json 且不在侧栏（conv_found is False 且 gemini_running is True）」的孤儿 backup/。"""
+    """补清待清单中的孤儿 backup/ 与池内空闲（未预留/未在跑）会话的 backup/，跳过在跑、已预留及非池侧栏会话。"""
     if not is_backup_cleanup_enabled():
         return 0, 0
     if not _pending_backup_cleanups_file().is_file():
@@ -2688,11 +2688,13 @@ def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> 
     live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
     pool_data = load_pool()
     pool_convs = pool_data.get("conversations") if isinstance(pool_data, dict) else {}
-    pool_cids = {
-        _normalize_backup_conv_id(k)
-        for k in (pool_convs.keys() if isinstance(pool_convs, dict) else ())
-        if _normalize_backup_conv_id(k)
-    }
+    pool_entries_by_short: dict[str, dict] = {}
+    if isinstance(pool_convs, dict):
+        for k, v in pool_convs.items():
+            norm_k = _normalize_backup_conv_id(k)
+            if norm_k and isinstance(v, dict):
+                pool_entries_by_short[norm_k] = v
+    now = time.time()
 
     removed_convs: list[str] = []
     updated_entries: dict[str, dict] = {}
@@ -2718,8 +2720,9 @@ def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> 
         if cid in live_occupied:
             updated_entries[key] = {**entry, "reason": "live_task", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
             continue
-        if cid in pool_cids:
-            updated_entries[key] = {**entry, "reason": "in_pool", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
+        pool_entry = pool_entries_by_short.get(cid)
+        if pool_entry is not None and _is_entry_actively_reserved(pool_entry, now):
+            updated_entries[key] = {**entry, "reason": "reserved", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
             continue
         if gemini_not_running_seen:
             updated_entries[key] = {**entry, "reason": "gemini_not_running", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
@@ -2733,16 +2736,23 @@ def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> 
             updated_entries[key] = {**entry, "reason": "gemini_not_running", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
             continue
         if cs_data.get("conv_found") is True:
-            skip_reason = "in_progress" if cs_data.get("in_progress") else ("needs_attention" if cs_data.get("needs_attention") else "in_sidebar")
-            updated_entries[key] = {**entry, "reason": skip_reason, "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
-            continue
-        msg = str(cs_data.get("message") or "")
-        if "未能读取" in msg or cs_data.get("screen_locked") or cs_data.get("window_unavailable_reason"):
-            updated_entries[key] = {**entry, "reason": "window_unavailable", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
-            continue
-        if not (cs_data.get("gemini_running") is True and cs_data.get("conv_found") is False):
-            updated_entries[key] = {**entry, "reason": "conv_status_unavailable", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
-            continue
+            if cs_data.get("in_progress"):
+                updated_entries[key] = {**entry, "reason": "in_progress", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
+                continue
+            if cs_data.get("needs_attention"):
+                updated_entries[key] = {**entry, "reason": "needs_attention", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
+                continue
+            if pool_entry is None:
+                updated_entries[key] = {**entry, "reason": "in_sidebar", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
+                continue
+        else:
+            msg = str(cs_data.get("message") or "")
+            if "未能读取" in msg or cs_data.get("screen_locked") or cs_data.get("window_unavailable_reason"):
+                updated_entries[key] = {**entry, "reason": "window_unavailable", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
+                continue
+            if not (cs_data.get("gemini_running") is True and cs_data.get("conv_found") is False):
+                updated_entries[key] = {**entry, "reason": "conv_status_unavailable", "last_checked_at": time.time(), "attempts": int(entry.get("attempts") or 0) + 1}
+                continue
         all_ok = True
         for bdir in bdirs:
             ok_rm, sz = _remove_backup_dir_no_follow(bdir)
@@ -4588,11 +4598,13 @@ def cmd_gc_backups(args) -> int:
     live_occupied = collect_live_occupied_conv_ids()
     pool_data = load_pool()
     pool_convs = pool_data.get("conversations") if isinstance(pool_data, dict) else {}
-    pool_cids = {
-        _normalize_backup_conv_id(k)
-        for k in (pool_convs.keys() if isinstance(pool_convs, dict) else ())
-        if _normalize_backup_conv_id(k)
-    }
+    pool_entries_by_short: dict[str, dict] = {}
+    if isinstance(pool_convs, dict):
+        for k, v in pool_convs.items():
+            norm_k = _normalize_backup_conv_id(k)
+            if norm_k and isinstance(v, dict):
+                pool_entries_by_short[norm_k] = v
+    now = time.time()
     cleaned: list[dict] = []
     skipped: list[dict] = []
     deleted_bytes = 0
@@ -4601,11 +4613,16 @@ def cmd_gc_backups(args) -> int:
 
     for alias, cid, bdir in candidates:
         full_cid = _full_conv_id(cid)
+        if not _is_valid_conv_backup_dir(bdir):
+            eprint(f"[gemini-app-run] 警告：gc-backups 跳过非法 backup/ 路径（须为 .../users/<user>/<conv_id>/backup）：{bdir}")
+            skipped.append({"conv_id": full_cid, "user_alias": alias, "path": str(bdir), "reason": "invalid_path"})
+            continue
         if cid in live_occupied:
             skipped.append({"conv_id": full_cid, "user_alias": alias, "path": str(bdir), "reason": "live_task"})
             continue
-        if cid in pool_cids:
-            skipped.append({"conv_id": full_cid, "user_alias": alias, "path": str(bdir), "reason": "in_pool"})
+        pool_entry = pool_entries_by_short.get(cid)
+        if pool_entry is not None and _is_entry_actively_reserved(pool_entry, now):
+            skipped.append({"conv_id": full_cid, "user_alias": alias, "path": str(bdir), "reason": "reserved"})
             continue
         if gemini_not_running_seen:
             safe, safe_reason = False, "gemini_not_running"
@@ -4623,6 +4640,8 @@ def cmd_gc_backups(args) -> int:
                     safe, safe_reason = False, "in_progress"
                 elif cs_data.get("needs_attention"):
                     safe, safe_reason = False, "needs_attention"
+                elif pool_entry is not None:
+                    safe, safe_reason = True, "pool_idle"
                 else:
                     safe, safe_reason = False, "in_sidebar"
             else:

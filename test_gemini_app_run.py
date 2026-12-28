@@ -5593,32 +5593,40 @@ function run(argv) {
         pending_data = json.loads((self.state_dir / "pending_conv_deletes.json").read_text(encoding="utf-8"))
         self.assertIn(c_fail, pending_data.get("pending", {}))
 
-    def test_drain_pending_backup_cleanups_skips_in_pool_and_in_sidebar_only_deletes_orphan(self):
-        """status / pool-status 补清旧待清单时跳过 in_pool / in_sidebar / in_progress / needs_attention，仅删孤儿。"""
+    def test_drain_pending_backup_cleanups_cleans_orphan_and_idle_pool_skips_reserved_and_sidebar(self):
+        """status / pool-status 补清待清单时清理孤儿与池内空闲会话 backup/，跳过已预留（reserved）与非池侧栏会话（in_sidebar）。"""
         tasks_base = self.root / "gemini_tasks_drain_v2"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         pending_file = self.state_dir / "pending_backup_cleanups.json"
 
         c_orphan = "sidebar.conversation.c_dr_orphan"
-        c_in_pool = "sidebar.conversation.c_dr_in_pool"
+        c_in_pool_idle = "sidebar.conversation.c_dr_in_pool"
+        c_in_pool_reserved = "sidebar.conversation.c_dr_reserved"
         c_in_sidebar = "sidebar.conversation.c_dr_in_sidebar"
 
         b_orphan, w_orphan = self._create_fake_conv_backup(tasks_base, c_orphan)
-        b_in_pool, _ = self._create_fake_conv_backup(tasks_base, c_in_pool)
+        b_in_pool_idle, w_in_pool_idle = self._create_fake_conv_backup(tasks_base, c_in_pool_idle)
+        b_in_pool_reserved, _ = self._create_fake_conv_backup(tasks_base, c_in_pool_reserved)
         b_in_sidebar, _ = self._create_fake_conv_backup(tasks_base, c_in_sidebar)
 
+        now = time.time()
         (self.state_dir / "conv_pool.json").write_text(json.dumps({
             "conversations": {
-                c_in_pool: {
+                c_in_pool_idle: {
                     "mount_dir": str(self.parent_a.resolve()), "status": "idle", "busy_pid": 0, "task_id": "",
                     "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                },
+                c_in_pool_reserved: {
+                    "mount_dir": str(self.parent_a.resolve()), "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": now, "reserved_until": now + 600.0, "last_done": True, "last_outcome": "done",
                 },
             }
         }), encoding="utf-8")
         pending_file.write_text(json.dumps({
             "pending": {
                 c_orphan: {"conv_id": c_orphan, "user_alias": "user1", "reason": "window_unavailable"},
-                c_in_pool: {"conv_id": c_in_pool, "user_alias": "user1", "reason": "window_unavailable"},
+                c_in_pool_idle: {"conv_id": c_in_pool_idle, "user_alias": "user1", "reason": "window_unavailable"},
+                c_in_pool_reserved: {"conv_id": c_in_pool_reserved, "user_alias": "user1", "reason": "window_unavailable"},
                 c_in_sidebar: {"conv_id": c_in_sidebar, "user_alias": "user1", "reason": "window_unavailable"},
             }
         }), encoding="utf-8")
@@ -5628,22 +5636,27 @@ function run(argv) {
             extra={
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({
                     c_orphan: "not_found",
-                    c_in_pool: "idle",
+                    c_in_pool_idle: "idle",
+                    c_in_pool_reserved: "idle",
                     c_in_sidebar: "idle",
                 }),
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_RESERVE_SEC": "600",
             },
         )
         ps = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
         self.assertEqual(ps.returncode, 0, (ps.stdout, ps.stderr))
         self.assertFalse(b_orphan.exists(), "孤儿 backup/ 应被补清")
         self.assertTrue((w_orphan / "keep.txt").is_file())
-        self.assertTrue(b_in_pool.is_dir(), "in_pool backup/ 必须跳过保留")
-        self.assertTrue(b_in_sidebar.is_dir(), "in_sidebar backup/ 必须跳过保留")
+        self.assertFalse(b_in_pool_idle.exists(), "池内空闲未预留会话 backup/ 应被补清")
+        self.assertTrue((w_in_pool_idle / "keep.txt").is_file())
+        self.assertTrue(b_in_pool_reserved.is_dir(), "已预留池会话 backup/ 必须跳过保留")
+        self.assertTrue(b_in_sidebar.is_dir(), "非池侧栏会话 backup/ 必须跳过保留")
 
         pending_after = json.loads(pending_file.read_text(encoding="utf-8")).get("pending", {})
         self.assertNotIn(c_orphan, pending_after)
-        self.assertEqual(pending_after[c_in_pool]["reason"], "in_pool")
+        self.assertNotIn(c_in_pool_idle, pending_after)
+        self.assertEqual(pending_after[c_in_pool_reserved]["reason"], "reserved")
         self.assertEqual(pending_after[c_in_sidebar]["reason"], "in_sidebar")
 
     def test_backup_cleanup_env_switch_disables_auto_cleanup(self):
@@ -5682,30 +5695,49 @@ function run(argv) {
         self.assertIn(c_old1, [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"])
         self.assertTrue(b_old1.is_dir(), "关闭开关后不应删除 backup/")
 
-    def test_gc_backups_only_deletes_orphan_not_in_pool_and_not_in_sidebar(self):
-        """gc-backups 跳过 in_pool/in_sidebar/in_progress/needs_attention/live_task，仅删既不在池也不在侧栏的 not_found 孤儿。"""
+    def test_gc_backups_cleans_orphan_and_idle_pool_skips_reserved_running_and_sidebar(self):
+        """gc-backups 清理孤儿及池内空闲会话（含旧版 7200s 遗留保留期）的 backup/，跳过已预留/在跑/需要注意/非池侧栏，且不动池登记与对话本身。"""
         tasks_base = self.root / "gemini_tasks_gc_v2"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         (self.state_dir / "tasks").mkdir(parents=True, exist_ok=True)
 
         c_orphan = "sidebar.conversation.c_gc_orphan"
-        c_in_pool = "sidebar.conversation.c_gc_in_pool"
+        c_pool_idle = "sidebar.conversation.c_gc_pool_idle"
+        c_pool_legacy_res = "sidebar.conversation.c_gc_pool_legacy"
+        c_pool_reserved = "sidebar.conversation.c_gc_pool_reserved"
         c_in_sidebar = "sidebar.conversation.c_gc_in_sidebar"
         c_busy = "sidebar.conversation.c_gc_busy"
         c_attn = "sidebar.conversation.c_gc_attn"
         c_live = "sidebar.conversation.c_gc_live"
 
         b_orphan, w_orphan = self._create_fake_conv_backup(tasks_base, c_orphan, payload=b"o" * 200)
-        b_in_pool, _ = self._create_fake_conv_backup(tasks_base, c_in_pool, payload=b"p" * 100)
+        b_pool_idle, w_pool_idle = self._create_fake_conv_backup(tasks_base, c_pool_idle, payload=b"p" * 100)
+        b_pool_legacy, w_pool_legacy = self._create_fake_conv_backup(tasks_base, c_pool_legacy_res, payload=b"g" * 100)
+        b_pool_reserved, _ = self._create_fake_conv_backup(tasks_base, c_pool_reserved, payload=b"r" * 100)
         b_in_sidebar, _ = self._create_fake_conv_backup(tasks_base, c_in_sidebar, payload=b"s" * 100)
         b_busy, _ = self._create_fake_conv_backup(tasks_base, c_busy, payload=b"b" * 100)
         b_attn, _ = self._create_fake_conv_backup(tasks_base, c_attn, payload=b"a" * 100)
         b_live, _ = self._create_fake_conv_backup(tasks_base, c_live, payload=b"l" * 100)
 
+        now = time.time()
         mount = str(self.parent_a.resolve())
         (self.state_dir / "conv_pool.json").write_text(json.dumps({
             "conversations": {
-                c_in_pool: {
+                c_pool_idle: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                },
+                c_pool_legacy_res: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": now - 60.0, "reserved_until": now - 60.0 + 7200.0,
+                    "last_done": True, "last_outcome": "done",
+                },
+                c_pool_reserved: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": now, "reserved_until": now + 600.0,
+                    "last_done": True, "last_outcome": "done",
+                },
+                c_busy: {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
                     "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
                 },
@@ -5717,7 +5749,9 @@ function run(argv) {
 
         status_map = {
             c_orphan: "not_found",
-            c_in_pool: "not_found",
+            c_pool_idle: "idle",
+            c_pool_legacy_res: "idle",
+            c_pool_reserved: "idle",
             c_in_sidebar: "idle",
             c_busy: "busy",
             c_attn: "needs_attention",
@@ -5728,26 +5762,39 @@ function run(argv) {
             extra={
                 "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
             },
         )
         p_dry = subprocess.run([str(CLI_BIN), "gc-backups", "--dry-run", "--json"], env=env, capture_output=True, text=True)
         self.assertEqual(p_dry.returncode, 0, (p_dry.stdout, p_dry.stderr))
         dry_data = json.loads(p_dry.stdout)
-        self.assertEqual(dry_data["deleted_count"], 1, dry_data)
-        self.assertEqual([x["conv_id"] for x in dry_data["cleaned"]], [c_orphan])
+        self.assertEqual(dry_data["deleted_count"], 3, dry_data)
+        self.assertEqual(
+            {x["conv_id"] for x in dry_data["cleaned"]},
+            {c_orphan, c_pool_idle, c_pool_legacy_res},
+        )
         reasons = {x["conv_id"]: x["reason"] for x in dry_data["skipped"]}
-        self.assertEqual(reasons[c_in_pool], "in_pool")
+        self.assertEqual(reasons[c_pool_reserved], "reserved")
         self.assertEqual(reasons[c_in_sidebar], "in_sidebar")
         self.assertEqual(reasons[c_busy], "in_progress")
         self.assertEqual(reasons[c_attn], "needs_attention")
         self.assertEqual(reasons[c_live], "live_task")
         self.assertTrue(b_orphan.is_dir(), "dry-run 不得真删")
+        self.assertTrue(b_pool_idle.is_dir(), "dry-run 不得真删")
 
         p_exec = subprocess.run([str(CLI_BIN), "gc-backups", "--json"], env=env, capture_output=True, text=True)
         self.assertEqual(p_exec.returncode, 0, (p_exec.stdout, p_exec.stderr))
         self.assertFalse(b_orphan.exists(), "孤儿 backup/ 应已删除")
+        self.assertFalse(b_pool_idle.exists(), "池内空闲对话 backup/ 应已删除")
+        self.assertFalse(b_pool_legacy.exists(), "旧版 7200s 遗留保留期池对话 backup/ 应已删除")
         self.assertTrue((w_orphan / "keep.txt").is_file())
-        for kept in (b_in_pool, b_in_sidebar, b_busy, b_attn, b_live):
+        self.assertTrue((w_pool_idle / "keep.txt").is_file())
+        self.assertTrue((w_pool_legacy / "keep.txt").is_file())
+        self.assertTrue(b_pool_idle.parent.is_dir(), "对话目录本身不得被删")
+        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8")).get("conversations", {})
+        self.assertIn(c_pool_idle, pool_after, "gc-backups 不得改动池登记")
+        self.assertIn(c_pool_legacy_res, pool_after, "gc-backups 不得改动池登记")
+        for kept in (b_pool_reserved, b_in_sidebar, b_busy, b_attn, b_live):
             self.assertTrue(kept.is_dir(), f"{kept} 必须跳过保留")
 
     def test_ax_helper_auto_approve_real_captured_cards_and_button_priority(self):
