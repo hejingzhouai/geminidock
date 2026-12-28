@@ -4410,9 +4410,6 @@ if cmd == "conv-status" {
         ))
     }
     let tSidebar0 = CFAbsoluteTimeGetCurrent()
-    if getMainWindow(axApp) == nil {
-        _ = ensureBackgroundWindowForSilentAction(axApp, app: app)
-    }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
         let failure = snapshotFailureContext()
         emitAndExit(JSONResult(
@@ -5688,7 +5685,8 @@ func captureDesktopSnapshotWithoutWindow(app: NSRunningApplication) -> DesktopSn
     )
 }
 
-/// 确保 Gemini 主窗口处于普通后台可见状态（非隐藏、非最小化），若原为最小化/隐藏则后台恢复并立刻归还前台焦点给原非 Gemini 应用。
+/// 确保当前 Space 上的 Gemini 主窗口处于普通后台可见状态（非隐藏、非最小化）。
+/// 严禁在找不到当前 Space 窗口时点击「打开应用」或 `open`（那会触发 macOS 跨全屏 Space 左右来回切换画面）。
 func ensureBackgroundWindowForSilentAction(
     _ axApp: AXUIElement,
     app: NSRunningApplication
@@ -5717,12 +5715,8 @@ func ensureBackgroundWindowForSilentAction(
         }
         winOutcome = .window(win)
     case .failed(let failure):
-        if !failure.snapshot.screenLocked && !failure.snapshot.displayAsleep {
-            changedWindowState = true
-            winOutcome = ensureMainWindowDetailed(axApp, app: app)
-        } else {
-            winOutcome = .failed(failure)
-        }
+        // 不再调用 ensureMainWindowDetailed / 打开应用，避免跨 Space 来回切换画面
+        winOutcome = .failed(failure)
     }
 
     if changedWindowState {
@@ -6203,9 +6197,6 @@ if cmd == "list-convs" {
             window_unavailable_reason: failure.reason.rawValue,
             conversations: []
         ))
-    }
-    if getMainWindow(axApp) == nil {
-        _ = ensureBackgroundWindowForSilentAction(axApp, app: app)
     }
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         let failure = snapshotFailureContext()

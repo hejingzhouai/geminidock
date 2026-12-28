@@ -3283,7 +3283,8 @@ def _collect_task_abandoned_and_orphan_conv_ids(
     if not TASKS_DIR.is_dir():
         return abandoned, orphans
     try:
-        files = sorted(TASKS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        # 按最新修改时间倒序，优先清理近期真正仍在侧栏里的旧任务孤儿，避免被几百条早已删掉的历史记录饿死
+        files = sorted(TASKS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return abandoned, orphans
     for path in files:
@@ -3462,30 +3463,7 @@ def run_auto_lightweight_gc(
         conv_candidates: list[tuple[str, str, str, str, str, bool]] = []
         seen_short: set[str] = set()
 
-        # 优先级 0：已入队的待删记录（含历史被延后的 ①超额空闲 / ②被放弃 / ③旧任务孤儿 / pool_pruned）
-        active_pending.sort(
-            key=lambda kv: (
-                float(kv[1].get("last_checked_at") or kv[1].get("enqueued_at") or 0.0),
-                float(kv[1].get("enqueued_at") or 0.0),
-            )
-        )
-        for key, item in active_pending:
-            full_cid = _full_conv_id(str(item.get("conv_id") or key))
-            sc = _normalize_backup_conv_id(full_cid)
-            if not sc or sc in seen_short or sc in live_occupied or sc in protected_short:
-                continue
-            seen_short.add(sc)
-            imount = str(item.get("mount_dir") or "")
-            conv_candidates.append((
-                full_cid,
-                sc,
-                os.path.realpath(imount) if imount else "",
-                str(item.get("user_alias") or user_alias),
-                str(item.get("reason") or "pending_drain"),
-                True,
-            ))
-
-        # ① 全挂载目录超额空闲对话（每目录 > MAX_IDLE_CONVS_PER_MOUNT，保留期条目优先留前 cap 个但超额仍淘汰）
+        # ① 优先：全挂载目录超额空闲对话（每目录 > MAX_IDLE_CONVS_PER_MOUNT），避免被大量旧历史待删项饿死
         cap = get_max_idle_convs_per_mount()
         idle_by_mount: dict[str, list[tuple[int, int, float, int, str]]] = {}
         for key, entry in pool_convs.items():
@@ -3524,7 +3502,31 @@ def run_auto_lightweight_gc(
                 seen_short.add(sc)
                 conv_candidates.append((_full_conv_id(sc), sc, mkey, user_alias, "excess_idle", sc in pending_short_set))
 
-        # ② TASKS_DIR 中记录的被放弃会话 + ③ TASKS_DIR 中可追溯来源的旧任务孤儿会话
+        # ② 已有待删队列（按最近入队优先或待重试项）
+        active_pending.sort(
+            key=lambda kv: (
+                0 if str(kv[1].get("reason") or "") in ("excess_idle", "pool_pruned", "abandoned") else 1,
+                float(kv[1].get("last_checked_at") or kv[1].get("enqueued_at") or 0.0),
+                -float(kv[1].get("enqueued_at") or 0.0),
+            )
+        )
+        for key, item in active_pending:
+            full_cid = _full_conv_id(str(item.get("conv_id") or key))
+            sc = _normalize_backup_conv_id(full_cid)
+            if not sc or sc in seen_short or sc in live_occupied or sc in protected_short:
+                continue
+            seen_short.add(sc)
+            imount = str(item.get("mount_dir") or "")
+            conv_candidates.append((
+                full_cid,
+                sc,
+                os.path.realpath(imount) if imount else "",
+                str(item.get("user_alias") or user_alias),
+                str(item.get("reason") or "pending_drain"),
+                True,
+            ))
+
+        # ③ TASKS_DIR 中记录的被放弃会话 + 可追溯来源的旧任务孤儿会话（按最新时间倒序，优先清刚跑完还在侧栏的对话）
         abandoned_cands, orphan_cands = _collect_task_abandoned_and_orphan_conv_ids(
             live_occupied=live_occupied,
             pool_cids=pool_short_set,
