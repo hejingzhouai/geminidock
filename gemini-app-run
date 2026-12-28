@@ -290,10 +290,6 @@ MIN_LOCK_BUSY_ALERT_SEC = 0.2
 MAX_IDLE_CONVS_PER_MOUNT = 2
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
-# 依据: 用户至少 120s 无键鼠输入才自动弹出右键菜单删对话，避免打断当前操作
-DEFAULT_CONV_DELETE_HID_IDLE_SEC = 120.0
-# 依据: ioreg -c IOHIDSystem 正常耗时 <50ms，3s 超时足以兜底且不拖慢收尾
-HID_IDLE_CMD_TIMEOUT_SEC = 3.0
 # 依据: 自动删对话属低优先级后台收尾，最多等锁 5s，拿不到即入队延迟处理
 DELETE_CONV_LOCK_WAIT_SEC = 5.0
 # 依据: 对齐 drain_pending_backup_cleanups 单次上限 10 条，避免单次命令耗时过长
@@ -2752,62 +2748,13 @@ def cleanup_conv_backup_db_files(conv_id: str, user_alias: str = "") -> tuple[in
     return cleanup_conv_backup(conv_id, user_alias=user_alias)
 
 
-_HID_IDLE_TIME_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 _CONV_DELETE_FALSY_ENV = {"0", "false", "no", "off"}
 
 
 def is_auto_delete_convs_enabled() -> bool:
-    """检查是否允许任务终态与待删队列自动删除超额空闲对话（默认开启）。"""
+    """检查是否允许任务终态与待删队列自动删除超额空闲/被放弃/孤儿对话（默认开启，随用随清）。"""
     raw = os.environ.get("GEMINI_APP_RUN_AUTO_DELETE_CONVS", "1").strip().lower()
     return raw not in _CONV_DELETE_FALSY_ENV
-
-
-def get_conv_delete_idle_threshold_sec() -> float:
-    """读取自动删对话所需的最小 HID 空闲秒数阈值（默认 120.0s，下限 0.0s）。"""
-    raw = os.environ.get("GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC", "").strip()
-    if not raw:
-        return DEFAULT_CONV_DELETE_HID_IDLE_SEC
-    try:
-        val = float(raw)
-    except ValueError:
-        return DEFAULT_CONV_DELETE_HID_IDLE_SEC
-    return max(0.0, val)
-
-
-def get_hid_idle_seconds() -> float | None:
-    """获取 macOS 当前用户 HID 空闲秒数；支持 GEMINI_APP_RUN_HID_IDLE_SEC 覆盖，失败返回 None 视为非空闲。"""
-    override = os.environ.get("GEMINI_APP_RUN_HID_IDLE_SEC")
-    if override is not None and override.strip() != "":
-        try:
-            return max(0.0, float(override.strip()))
-        except ValueError:
-            return None
-    try:
-        proc = subprocess.run(
-            ["ioreg", "-c", "IOHIDSystem"],
-            capture_output=True,
-            text=True,
-            timeout=HID_IDLE_CMD_TIMEOUT_SEC,
-            check=False,
-        )
-    except Exception:
-        return None
-    if proc.returncode != 0 or not proc.stdout:
-        return None
-    m = _HID_IDLE_TIME_RE.search(proc.stdout)
-    if not m:
-        return None
-    try:
-        return int(m.group(1)) / 1e9
-    except (ValueError, OverflowError):
-        return None
-
-
-def is_user_idle_for_conv_delete() -> tuple[bool, float | None]:
-    """判断用户是否空闲足够久以允许自动弹右键菜单删对话。"""
-    idle_sec = get_hid_idle_seconds()
-    threshold = get_conv_delete_idle_threshold_sec()
-    return (idle_sec is not None and idle_sec >= threshold, idle_sec)
 
 
 def _pending_conv_deletes_file() -> Path:
@@ -2968,12 +2915,11 @@ def delete_conv_safely(
     user_alias: str = "",
     mount_dir: str = "",
     exclude_pid: int = 0,
-    require_user_idle: bool = True,
     enqueue_if_deferred: bool = True,
     reason: str = "excess_idle",
     ignore_reserved: bool = False,
 ) -> dict:
-    """安全删除单个侧栏对话：活任务/预留保护 -> HID 空闲保护 -> conv-status 校验 -> 先清 backup/ -> 低优先级锁删侧栏 -> 同步清池与队列。"""
+    """安全删除单个侧栏对话（随用随清，不再看 HID 空闲）：活任务/预留保护 -> conv-status 校验 -> 低优先级锁删侧栏 -> 成功后同步清池、队列与 backup/。"""
     cid = _normalize_backup_conv_id(conv_id)
     if not cid:
         return {"ok": False, "status": "skipped", "reason": "invalid_conv_id", "conv_id": str(conv_id or "")}
@@ -2998,13 +2944,6 @@ def delete_conv_safely(
         if not ignore_reserved and _is_entry_actively_reserved(entry, time.time()):
             remove_pending_conv_deletes([full_cid, cid])
             return {"ok": False, "status": "skipped", "reason": "reserved", "conv_id": full_cid}
-
-    if require_user_idle:
-        idle_ok, idle_sec = is_user_idle_for_conv_delete()
-        if not idle_ok:
-            if enqueue_if_deferred:
-                enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=user_alias, reason="user_active")
-            return {"ok": False, "status": "deferred", "reason": "user_active", "conv_id": full_cid, "idle_sec": idle_sec}
 
     cs_ok, cs_data = try_check_conv_status_nonblocking(full_cid)
     safe_to_clean, safe_reason = _is_conv_status_safe_to_clean(cs_ok, cs_data)
@@ -3133,21 +3072,14 @@ def cleanup_excess_idle_convs_for_mount(
     if not candidates:
         return 0, 0
 
-    idle_ok, _ = is_user_idle_for_conv_delete()
-    if not idle_ok:
-        for full_cid, alias in candidates:
-            enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=alias, reason="user_active")
-        return 0, len(candidates)
-
     deleted_count = 0
     deferred_count = 0
-    for idx, (full_cid, alias) in enumerate(candidates):
+    for full_cid, alias in candidates:
         res = delete_conv_safely(
             full_cid,
             user_alias=alias,
             mount_dir=mount_key,
             exclude_pid=exclude_pid,
-            require_user_idle=True,
             enqueue_if_deferred=True,
             reason="excess_idle",
             ignore_reserved=True,
@@ -3156,22 +3088,16 @@ def cleanup_excess_idle_convs_for_mount(
             deleted_count += 1
         elif res.get("status") == "deferred":
             deferred_count += 1
-            if res.get("reason") == "user_active":
-                for rem_cid, rem_alias in candidates[idx + 1:]:
-                    enqueue_pending_conv_delete(rem_cid, mount_dir=mount_key, user_alias=rem_alias, reason="user_active")
-                    deferred_count += 1
+            if str(res.get("reason") or "") in ("gemini_not_running", "window_unavailable", "lock_busy"):
                 break
     return deleted_count, deferred_count
 
 
 def drain_pending_conv_deletes(max_items: int = CONV_DELETE_MAX_DRAIN_ITEMS, exclude_pid: int = 0) -> tuple[int, int]:
-    """顺手排空待删对话队列（挂钩于 cmd_status / cmd_pool_status / cmd_run 入口）。未开启/无队列/非空闲时零锁秒返。"""
+    """顺手排空待删对话队列（未开启或无队列时零锁秒返；不再受 HID 空闲门槛阻塞）。"""
     if not is_auto_delete_convs_enabled():
         return 0, 0
     if not _pending_conv_deletes_file().is_file():
-        return 0, 0
-    idle_ok, _ = is_user_idle_for_conv_delete()
-    if not idle_ok:
         return 0, 0
 
     pending_map = load_pending_conv_deletes().get("pending") or {}
@@ -3205,7 +3131,6 @@ def drain_pending_conv_deletes(max_items: int = CONV_DELETE_MAX_DRAIN_ITEMS, exc
             user_alias=str(item.get("user_alias") or ""),
             mount_dir=str(item.get("mount_dir") or ""),
             exclude_pid=exclude_pid,
-            require_user_idle=True,
             enqueue_if_deferred=True,
             reason="pending_drain",
         )
@@ -3213,7 +3138,7 @@ def drain_pending_conv_deletes(max_items: int = CONV_DELETE_MAX_DRAIN_ITEMS, exc
             deleted_count += 1
         elif res.get("status") == "deferred":
             deferred_count += 1
-            if res.get("reason") == "user_active":
+            if str(res.get("reason") or "") in ("gemini_not_running", "window_unavailable", "lock_busy"):
                 break
     return deleted_count, deferred_count
 
@@ -3620,74 +3545,36 @@ def run_auto_lightweight_gc(
             conv_candidates.append((full_cid, sc, os.path.realpath(mdir) if mdir else "", user_alias, "orphan_task", sc in pending_short_set))
 
         if conv_candidates:
-            idle_ok, _ = is_user_idle_for_conv_delete()
-            if not idle_ok:
-                # 用户活跃（HID <120s）：绝不弹窗，仅把尚未入队的候选项写入待删队列（最多入队 budget 条）
-                enq_count = 0
-                for full_cid, _sc, mkey, alias, cand_reason, in_pending in conv_candidates:
-                    if in_pending:
-                        continue
-                    if enq_count >= budget:
-                        break
-                    enqueue_pending_conv_delete(
-                        full_cid,
-                        mount_dir=mkey,
-                        user_alias=alias,
-                        reason=cand_reason if cand_reason != "pending_drain" else "user_active",
-                    )
-                    enq_count += 1
-                    stats["enqueued"] += 1
+            for full_cid, sc, mkey, alias, cand_reason, _in_pending in conv_candidates:
+                if remaining <= 0:
+                    break
+                res = delete_conv_safely(
+                    full_cid,
+                    user_alias=alias,
+                    mount_dir=mkey,
+                    exclude_pid=exclude_pid,
+                    enqueue_if_deferred=True,
+                    reason=cand_reason,
+                    ignore_reserved=(cand_reason in ("excess_idle", "pool_pruned", "abandoned")),
+                )
+                remaining -= 1
+                stats["processed"] += 1
+                handled_short.add(sc)
+                if res.get("ok"):
+                    stats["conv_deleted"] += 1
+                    if sc not in gone_set:
+                        gone_set.add(sc)
+                        gone_list.append(sc)
+                        state_dirty = True
+                    if sc in backup_skip_until:
+                        del backup_skip_until[sc]
+                        state_dirty = True
+                    pool_short_set.discard(sc)
+                elif res.get("status") == "deferred":
                     stats["conv_deferred"] += 1
-            else:
-                for idx, (full_cid, sc, mkey, alias, cand_reason, _in_pending) in enumerate(conv_candidates):
-                    if remaining <= 0:
+                    defer_reason = str(res.get("reason") or "")
+                    if defer_reason in ("gemini_not_running", "window_unavailable", "lock_busy"):
                         break
-                    res = delete_conv_safely(
-                        full_cid,
-                        user_alias=alias,
-                        mount_dir=mkey,
-                        exclude_pid=exclude_pid,
-                        require_user_idle=True,
-                        enqueue_if_deferred=True,
-                        reason=cand_reason,
-                        ignore_reserved=(cand_reason in ("excess_idle", "pool_pruned", "abandoned")),
-                    )
-                    remaining -= 1
-                    stats["processed"] += 1
-                    handled_short.add(sc)
-                    if res.get("ok"):
-                        stats["conv_deleted"] += 1
-                        if sc not in gone_set:
-                            gone_set.add(sc)
-                            gone_list.append(sc)
-                            state_dirty = True
-                        if sc in backup_skip_until:
-                            del backup_skip_until[sc]
-                            state_dirty = True
-                        pool_short_set.discard(sc)
-                    elif res.get("status") == "deferred":
-                        stats["conv_deferred"] += 1
-                        defer_reason = str(res.get("reason") or "")
-                        if defer_reason == "user_active":
-                            # 执行中途用户恢复键鼠输入：立刻停手，把剩余未入队候选写入队列（受 budget 约束）
-                            enq_rem = 0
-                            for rem_full, _rem_sc, rem_mkey, rem_alias, rem_reason, rem_in_pending in conv_candidates[idx + 1:]:
-                                if rem_in_pending:
-                                    continue
-                                if enq_rem >= budget:
-                                    break
-                                enqueue_pending_conv_delete(
-                                    rem_full,
-                                    mount_dir=rem_mkey,
-                                    user_alias=rem_alias,
-                                    reason=rem_reason if rem_reason != "pending_drain" else "user_active",
-                                )
-                                enq_rem += 1
-                                stats["enqueued"] += 1
-                                stats["conv_deferred"] += 1
-                            break
-                        if defer_reason in ("gemini_not_running", "window_unavailable", "lock_busy"):
-                            break
 
     # ── 阶段 B（④ 不在池且不在侧栏的孤儿 backup/ 清理）──────────────────
     if remaining > 0 and is_backup_cleanup_enabled():
@@ -4970,7 +4857,6 @@ def cmd_gc_convs(args) -> int:
             res = delete_conv_safely(
                 item["conv_id"],
                 mount_dir=str(item.get("mount_dir") or ""),
-                require_user_idle=False,
                 enqueue_if_deferred=False,
                 reason=str(item.get("source") or "gc_convs"),
             )
@@ -5387,9 +5273,9 @@ def cmd_run(args) -> int:
             user_alias=active_user_alias,
             mount_dir=str(state.get("mount_dir") or mount_dir or project_dir),
             exclude_pid=my_pid,
-            require_user_idle=True,
             enqueue_if_deferred=True,
             reason="abandoned",
+            ignore_reserved=True,
         )
         cleanup_excess_idle_convs_for_mount(
             str(state.get("mount_dir") or mount_dir or project_dir),

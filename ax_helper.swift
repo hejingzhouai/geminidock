@@ -1262,10 +1262,26 @@ func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -
     }
     _ = acquireDisplaySleepAssertionIfNeeded()
 
-    // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
-    let wasHidden = app.isHidden
-    var created = false
-    if let mb = axAttr(axApp, kAXMenuBarAttribute) {
+    // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗、或被最小化在 Dock）时后台建窗/恢复，并立即把焦点还给原非 Gemini 应用，让 Gemini 留作普通后台窗口（不再最小化）。
+    let prevFront = NSWorkspace.shared.frontmostApplication
+    var prevNonGemini: NSRunningApplication? = nil
+    var prevFocusedEl: AXUIElement? = nil
+    if let fm = prevFront,
+       fm.bundleIdentifier != kGeminiBundleID,
+       fm.processIdentifier != app.processIdentifier,
+       !fm.isTerminated {
+        prevNonGemini = fm
+        let prevAXApp = AXUIElementCreateApplication(fm.processIdentifier)
+        if let focusedObj = axAttr(prevAXApp, kAXFocusedUIElementAttribute) {
+            prevFocusedEl = (focusedObj as! AXUIElement)
+        }
+    }
+    if app.isHidden {
+        _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+        usleep(120_000)
+    }
+    var created = getMainWindow(axApp) != nil
+    if !created, let mb = axAttr(axApp, kAXMenuBarAttribute) {
         let openTitles = Set(["打开应用", "Open App", "Open Gemini"])
         if let openItem = axFind(mb as! AXUIElement, maxDepth: 4, pred: { openTitles.contains(axString($0, kAXTitleAttribute)) }) {
             axPress(openItem)
@@ -1284,10 +1300,15 @@ func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -
         }
         return .failed(snapshotFailureContext(failSnap))
     }
-    if wasHidden {
-        _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
-    } else {
-        _ = AXUIElementSetAttributeValue(mw, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    if axBool(mw, kAXMinimizedAttribute) == true {
+        _ = AXUIElementSetAttributeValue(mw, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 60) { axBool(mw, kAXMinimizedAttribute) != true }
+    }
+    if let prev = prevNonGemini {
+        _ = restorePreviousNonGeminiApp(prev, geminiPID: app.processIdentifier)
+        if let foc = prevFocusedEl {
+            _ = AXUIElementSetAttributeValue(foc, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
     }
     return .window(getMainWindow(axApp) ?? mw)
 }
@@ -2320,14 +2341,10 @@ func captureDesktopSnapshot(app: NSRunningApplication, axApp: AXUIElement, mw: A
     )
 }
 
-/// 纯函数：根据原桌面快照计算需要执行的恢复步骤（便于单元测试覆盖全部 4 种窗口状态）。
+/// 纯函数：根据原桌面快照计算需要执行的恢复步骤。
+/// 派发与删除后 Gemini 窗口留作普通后台窗口（压在其他窗口后面），不再重新最小化或隐藏，只恢复原非 Gemini 前台应用及其键盘焦点。
 func computeDesktopRestoreSteps(geminiPrevState: String, hasPrevNonGeminiApp: Bool, hasPrevFocus: Bool) -> [String] {
     var steps: [String] = []
-    if geminiPrevState == "minimized" {
-        steps.append("minimize_gemini")
-    } else if geminiPrevState == "hidden" {
-        steps.append("hide_gemini")
-    }
     if hasPrevNonGeminiApp {
         steps.append("reactivate_prev_app")
         if hasPrevFocus {
@@ -5637,6 +5654,80 @@ if cmd == "find-task-conv" {
     ))
 }
 
+func captureDesktopSnapshotWithoutWindow(app: NSRunningApplication) -> DesktopSnapshot {
+    let frontmost = NSWorkspace.shared.frontmostApplication
+    let geminiState: String
+    if app.isHidden {
+        geminiState = "hidden"
+    } else if frontmost?.bundleIdentifier == kGeminiBundleID || frontmost?.processIdentifier == app.processIdentifier {
+        geminiState = "front"
+    } else {
+        geminiState = "minimized"
+    }
+    var prevApp: NSRunningApplication? = nil
+    var prevFocused: AXUIElement? = nil
+    let prevName = frontmost?.localizedName ?? ""
+    if let fm = frontmost,
+       fm.bundleIdentifier != kGeminiBundleID,
+       fm.processIdentifier != app.processIdentifier,
+       !fm.isTerminated {
+        prevApp = fm
+        let prevAXApp = AXUIElementCreateApplication(fm.processIdentifier)
+        if let focusedObj = axAttr(prevAXApp, kAXFocusedUIElementAttribute) {
+            prevFocused = (focusedObj as! AXUIElement)
+        }
+    }
+    return DesktopSnapshot(
+        geminiPrevState: geminiState,
+        prevNonGeminiApp: prevApp,
+        prevFocusedElement: prevFocused,
+        prevAppName: prevName
+    )
+}
+
+/// 确保 Gemini 主窗口处于普通后台可见状态（非隐藏、非最小化），若原为最小化/隐藏则后台恢复并立刻归还前台焦点给原非 Gemini 应用。
+func ensureBackgroundWindowForSilentAction(
+    _ axApp: AXUIElement,
+    app: NSRunningApplication
+) -> (outcome: WakeLoopOutcome<AXUIElement>, snapshot: DesktopSnapshot) {
+    let snap: DesktopSnapshot
+    if let existing = getMainWindow(axApp) {
+        snap = captureDesktopSnapshot(app: app, axApp: axApp, mw: existing)
+    } else {
+        snap = captureDesktopSnapshotWithoutWindow(app: app)
+    }
+
+    var changedWindowState = false
+    if app.isHidden {
+        _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+        changedWindowState = true
+        usleep(120_000)
+    }
+
+    let winOutcome: WakeLoopOutcome<AXUIElement>
+    switch getMainWindowWithSafeWakeDetailed(axApp) {
+    case .window(let win):
+        if axBool(win, kAXMinimizedAttribute) == true {
+            _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            changedWindowState = true
+            _ = waitUntil(timeoutSec: 1.5, intervalMs: 60) { axBool(win, kAXMinimizedAttribute) != true }
+        }
+        winOutcome = .window(win)
+    case .failed(let failure):
+        if !failure.snapshot.screenLocked && !failure.snapshot.displayAsleep {
+            changedWindowState = true
+            winOutcome = ensureMainWindowDetailed(axApp, app: app)
+        } else {
+            winOutcome = .failed(failure)
+        }
+    }
+
+    if changedWindowState {
+        _ = restoreDesktopAfterFolderMenu(snapshot: snap, app: app, axApp: axApp)
+    }
+    return (winOutcome, snap)
+}
+
 if cmd == "delete-conv" {
     var convId = ""
     var i = 1
@@ -5655,25 +5746,18 @@ if cmd == "delete-conv" {
     guard let app = getGeminiApp() else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法删除会话", conv_id: convId, deleted: false))
     }
-    if app.isHidden {
-        emitAndExit(JSONResult(
-            ok: false,
-            code: 14,
-            error: "Gemini.app 当前处于最小化或隐藏状态，跳过删除以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默删除）",
-            conv_id: convId,
-            deleted: false
-        ))
-    }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    let mwPre: AXUIElement
-    switch getMainWindowWithSafeWakeDetailed(axApp) {
-    case .window(let win):
-        mwPre = win
+    let bgPrep = ensureBackgroundWindowForSilentAction(axApp, app: app)
+    let deleteSnap = bgPrep.snapshot
+    switch bgPrep.outcome {
+    case .window(_):
+        break
     case .failed(let failure):
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
             error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法删除会话", context: failure),
+            prev_app: deleteSnap.prevAppName,
             conv_id: convId,
             screen_locked: failure.snapshot.screenLocked,
             display_asleep: failure.snapshot.displayAsleep,
@@ -5685,22 +5769,19 @@ if cmd == "delete-conv" {
             deleted: false
         ))
     }
-    if axBool(mwPre, kAXMinimizedAttribute) == true {
-        emitAndExit(JSONResult(
-            ok: false,
-            code: 14,
-            error: "Gemini.app 当前处于最小化或隐藏状态，跳过删除以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默删除）",
-            conv_id: convId,
-            deleted: false
-        ))
-    }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
+        let r = restoreDesktopAfterFolderMenu(snapshot: deleteSnap, app: app, axApp: axApp)
         let failure = snapshotFailureContext()
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
             error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法删除会话", context: failure),
+            prev_app: deleteSnap.prevAppName,
             conv_id: convId,
+            desktop_restored: r.restored,
+            gemini_prev_state: deleteSnap.geminiPrevState,
+            restore_steps: r.steps,
+            restore_sec: r.elapsedSec,
             screen_locked: failure.snapshot.screenLocked,
             display_asleep: failure.snapshot.displayAsleep,
             password_required: failure.snapshot.isPasswordRequiredFailSafe,
@@ -5717,9 +5798,15 @@ if cmd == "delete-conv" {
     func finishDelete(_ res: JSONResult) -> Never {
         var out = res
         let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled || postVerifyScrolled)
+        let r = restoreDesktopAfterFolderMenu(snapshot: deleteSnap, app: app, axApp: axApp)
         out.sidebar_scrolled = search.scrolled || postVerifyScrolled
         out.sidebar_scroll_before = search.scrollBefore
         out.sidebar_scroll_after = scrollAfter
+        out.prev_app = deleteSnap.prevAppName
+        out.desktop_restored = r.restored
+        out.gemini_prev_state = deleteSnap.geminiPrevState
+        out.restore_steps = r.steps
+        out.restore_sec = r.elapsedSec
         emitAndExit(out)
     }
     guard let foundItem = search.item else {
@@ -6113,6 +6200,9 @@ if cmd == "list-convs" {
             window_unavailable_reason: failure.reason.rawValue,
             conversations: []
         ))
+    }
+    if getMainWindow(axApp) == nil {
+        _ = ensureBackgroundWindowForSilentAction(axApp, app: app)
     }
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         let failure = snapshotFailureContext()
