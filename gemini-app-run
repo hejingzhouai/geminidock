@@ -172,6 +172,18 @@ def _fmt_wait_minutes(minutes: float) -> str:
     return f"{minutes:g}"
 
 
+def resolve_allow_folder_menu(args) -> bool:
+    """解析是否允许在无空闲槽时自动新建对话（默认 True）。"""
+    if getattr(args, "no_new_conv", False):
+        return False
+    raw = os.environ.get("GEMINI_APP_RUN_ALLOW_FOLDER_MENU", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return True
+
+
 def get_fresh_retry_backoff_sec() -> float:
     raw = os.environ.get("GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC", "").strip()
     if raw:
@@ -4466,9 +4478,7 @@ def cmd_run(args) -> int:
     allow_open_panel = bool(
         args.allow_open_panel or os.environ.get("GEMINI_APP_RUN_ALLOW_OPEN_PANEL") == "1"
     )
-    allow_folder_menu = bool(
-        args.allow_folder_menu or os.environ.get("GEMINI_APP_RUN_ALLOW_FOLDER_MENU") == "1"
-    )
+    allow_folder_menu = resolve_allow_folder_menu(args)
 
     # 先只读解析最深已连接父目录（不碰 Gemini UI、不抢前台）
     queued_ts = time.time()
@@ -4582,7 +4592,6 @@ def cmd_run(args) -> int:
                             mount_mode = "exact"
                             mount_dir = str(cf_data.get("mount_dir") or project_dir)
                         auto_connected = True
-                        allow_folder_menu = True
                     else:
                         cf_err = str(cf_data.get("error") or f"connect-folder 退出码 {cf_code}")
 
@@ -4671,6 +4680,7 @@ def cmd_run(args) -> int:
     redispatch_count = 0
     requested_fresh = bool(getattr(args, "fresh", False))
     force_new_conv = requested_fresh
+    auto_new_conv_attempt = False
     fresh_fallback = ""
     local_excluded_convs: set[str] = set()
     dispatch_enter_ts: float | None = None
@@ -5058,9 +5068,13 @@ def cmd_run(args) -> int:
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
 
+                # 若无任何可复用空闲候选且允许新建（尚未触发 fresh_fallback=reuse），直接转入 fresh-dispatch 单锁新建流程
+                remaining_pref_candidates = [c for c in pref_candidates if c not in prechecked_bad]
+                if not force_new_conv and not auto_new_conv_attempt and effective_allow_folder_menu and not remaining_pref_candidates:
+                    auto_new_conv_attempt = True
                 # 第 3 步（全程持锁派发）：新开对话走单一 fresh-dispatch 锁覆盖建聊/选目录/切任务/拿 conv_id/入池全流程
                 has_known_busy_after_dispatch = False
-                dispatch_lock_action = "fresh-dispatch" if force_new_conv else "dispatch"
+                dispatch_lock_action = "fresh-dispatch" if (force_new_conv or auto_new_conv_attempt) else "dispatch"
                 with fair_lock(dispatch_lock_action, LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
                     if not locked:
                         code = 13
@@ -5092,10 +5106,16 @@ def cmd_run(args) -> int:
                     if force_new_conv:
                         preferred_convs = []
                         excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
+                    elif auto_new_conv_attempt:
+                        preferred_convs = []
+                        excluded_set = set(excluded_convs) | set(excl_candidates) | local_excluded_convs | prechecked_bad
+                        excluded_convs = sorted(excluded_set)
                     else:
                         excluded_set = set(excluded_convs) | set(excl_candidates) | local_excluded_convs | prechecked_bad
                         preferred_convs = [c for c in preferred_convs if c not in excluded_set]
                         excluded_convs = sorted(excluded_set)
+                        if not preferred_convs and effective_allow_folder_menu:
+                            auto_new_conv_attempt = True
                         if fresh_fallback == "reuse" and preferred_convs:
                             convs_map = pool.get("conversations") or {}
                             zero_turn_convs = [c for c in preferred_convs if int((convs_map.get(c) or {}).get("turns") or 0) == 0]
@@ -5121,7 +5141,7 @@ def cmd_run(args) -> int:
                             helper_args += ["--exclude-conv", cid]
                         if force_new_conv:
                             helper_args.append("--fresh")
-                        if (allow_folder_menu or force_new_conv) and fresh_fallback != "reuse":
+                        if (allow_folder_menu or force_new_conv or auto_new_conv_attempt) and fresh_fallback != "reuse":
                             helper_args.append("--allow-folder-menu")
                         if allow_open_panel:
                             helper_args.append("--allow-open-panel")
@@ -5213,7 +5233,7 @@ def cmd_run(args) -> int:
                     if not resp.get("error"):
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
-                if force_new_conv and (code == 12 or is_missing_conv_id) and fresh_retry_count < MAX_FRESH_RETRIES:
+                if (force_new_conv or auto_new_conv_attempt) and (code == 12 or is_missing_conv_id) and fresh_retry_count < MAX_FRESH_RETRIES:
                     failed_fresh_cid = leased_conv_id or str(resp.get("conv_id") or "")
                     if failed_fresh_cid:
                         abandon_conv(failed_fresh_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
@@ -5238,8 +5258,7 @@ def cmd_run(args) -> int:
                         break
                     continue
                 can_fresh_fallback = (
-                    requested_fresh
-                    and force_new_conv
+                    (force_new_conv or auto_new_conv_attempt)
                     and fresh_fallback != "reuse"
                     and not is_maybe_sent(resp)
                     and not resp.get("timeout")
@@ -5252,12 +5271,15 @@ def cmd_run(args) -> int:
                     failed_fresh_cid = leased_conv_id or str(resp.get("conv_id") or "")
                     if failed_fresh_cid:
                         abandon_conv(failed_fresh_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
+                    was_explicit_fresh = force_new_conv
                     force_new_conv = False
+                    auto_new_conv_attempt = False
                     fresh_fallback = "reuse"
                     state["fresh_fallback"] = "reuse"
                     save_state(state_file, state)
+                    prefix_msg = "--fresh 新开对话" if was_explicit_fresh else "无空闲自动新建对话"
                     eprint(
-                        f"[gemini-app-run] 警告：--fresh 新开对话重试后仍失败（退出码 {code}："
+                        f"[gemini-app-run] 警告：{prefix_msg}重试后仍失败（退出码 {code}："
                         f"{resp.get('error') or '未知错误'}），fresh_fallback=reuse 自动退回复用空闲槽..."
                     )
                     dispatch_deadline_ts = time.time() + dispatch_timeout_sec
@@ -5273,9 +5295,34 @@ def cmd_run(args) -> int:
                         f"改开新对话重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
                     )
                     continue
+                can_auto_new_conv_after_reuse_busy = (
+                    code == 13
+                    and not force_new_conv
+                    and not auto_new_conv_attempt
+                    and effective_allow_folder_menu
+                    and not resp.get("timeout")
+                    and not resp.get("screen_locked")
+                    and resp.get("folder_mode") != "unconnected"
+                    and (not gemini_was_running or bool(get_gemini_app_pids()))
+                    and (
+                        bool(resp.get("pool_all_busy"))
+                        or (
+                            resp.get("dispatch_mode") == "reuse_failed"
+                            and (not resp.get("invalid_convs") or has_known_busy_after_dispatch)
+                        )
+                    )
+                )
+                if can_auto_new_conv_after_reuse_busy:
+                    auto_new_conv_attempt = True
+                    eprint(
+                        f"[gemini-app-run] 无空闲可复用槽位（{resp.get('error') or 'pool_all_busy'}），"
+                        f"自动转入新建对话流程（fresh-dispatch 单锁串行）..."
+                    )
+                    continue
                 is_no_idle_slot = (
                     code == 13
                     and not force_new_conv
+                    and not auto_new_conv_attempt
                     and not effective_allow_folder_menu
                     and not resp.get("timeout")
                     and resp.get("folder_mode") != "unconnected"
@@ -6021,7 +6068,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--fresh", action="store_true", help="强制新开 Gemini 对话，不复用会话池中的旧对话（默认关闭，沿用会话池复用）")
     p.add_argument("--wait-slot", type=float, default=None, help="无空闲可复用会话且不允许建槽时最长排队等待分钟数（默认 30；环境变量 GEMINI_APP_RUN_WAIT_SLOT_MIN 可覆盖；0=旧行为立刻失败）")
-    p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
+    p.add_argument("--no-new-conv", action="store_true", help="关闭无空闲槽时自动新建对话，仅复用已有空闲槽（全忙时走 --wait-slot 排队）")
+    p.add_argument("--allow-folder-menu", action="store_true", help="兼容参数：无空闲已挂载会话时允许新建对话（现已默认开启，可用 --no-new-conv 关闭）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
     p.add_argument("--keep", type=int, default=None, help="配合 gc-convs 使用，每个挂载目录保留的空闲对话数（默认取 MAX_IDLE_CONVS_PER_MOUNT）")

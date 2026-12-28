@@ -1375,9 +1375,9 @@ function run(argv) {
         pool_file = self.state_dir / "conv_pool.json"
         env_base = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_RESERVE_SEC": "0"})
 
-        # 1) 空池不带授权且 --wait-slot 0 -> 立刻失败退 13
+        # 1) 空池显式传 --no-new-conv 禁用新建且 --wait-slot 0 -> 立刻失败退 13
         p_denied = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5", "--wait-slot", "0"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5", "--no-new-conv", "--wait-slot", "0"],
             env=env_base, capture_output=True, text=True,
         )
         self.assertEqual(p_denied.returncode, 13, (p_denied.stdout, p_denied.stderr))
@@ -3931,7 +3931,7 @@ function run(argv) {
         self.assertEqual(prechecks, [], prechecks)
 
     def test_without_fresh_flag_reuses_idle_pool_slot_as_before(self):
-        """不传 --fresh 时保持原有行为：复用池内同目录空闲槽位且不自动开 --allow-folder-menu。"""
+        """不传 --fresh 时保持优先复用池内同目录空闲槽位（默认 allow_folder_menu=True；传 --no-new-conv 时为 False）。"""
         mount = os.path.realpath(str(self.parent_a))
         self.state_dir.mkdir(parents=True, exist_ok=True)
         (self.state_dir / "conv_pool.json").write_text(json.dumps({
@@ -3955,14 +3955,16 @@ function run(argv) {
         self.assertEqual(len(dispatches), 1, dispatches)
         self.assertEqual(dispatches[0]["preferred_convs"], ["sidebar.conversation.c_idle"])
         self.assertNotIn("sidebar.conversation.c_idle", dispatches[0]["excluded_convs"])
-        self.assertFalse(dispatches[0]["allow_folder_menu"])
+        self.assertTrue(dispatches[0]["allow_folder_menu"])
+        self.assertFalse(dispatches[0]["fresh"])
 
     def test_pool_all_busy_stops_after_max_retries(self):
-        """Issue #10: 连续 pool_all_busy 达到最大重试上限后应快速退出 13，避免死循环高频扫侧边栏。"""
+        """Issue #10: 禁止新建时连续 pool_all_busy 达到最大重试上限后应快速退出 13，避免死循环高频扫侧边栏。"""
         env = self._base_env(
             connected=[self.parent_a],
             extra={
                 "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0",
                 "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0",
                 "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "2",
                 "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
@@ -3978,13 +3980,14 @@ function run(argv) {
         self.assertIn("已停止重试", p.stderr)
 
     def test_pool_all_busy_aborts_when_gemini_app_manually_closed(self):
-        """Issue #10: 重试期间检测到 Gemini.app 被手动关闭，立即退出 13，不再强行拉起客户端。"""
+        """Issue #10: 禁止新建时重试期间检测到 Gemini.app 被手动关闭，立即退出 13，不再强行拉起客户端。"""
         pids_file = self.root / "fake_gemini_pids.txt"
         pids_file.write_text("99999\n", encoding="utf-8")
         env = self._base_env(
             connected=[self.parent_a],
             extra={
                 "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0",
                 "GEMINI_APP_RUN_FAKE_PIDS_FILE": str(pids_file),
                 "FAKE_CLEAR_PIDS_ON_DISPATCH": str(pids_file),
                 "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "5",
@@ -4585,10 +4588,10 @@ function run(argv) {
         self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
 
     def test_wait_slot_zero_fails_immediately(self):
-        """--wait-slot 0 与 GEMINI_APP_RUN_WAIT_SLOT_MIN=0 均保持旧行为立刻退出 13，不排队等待。"""
+        """关闭新建时 --wait-slot 0 与 GEMINI_APP_RUN_WAIT_SLOT_MIN=0 均保持旧行为立刻退出 13，不排队等待。"""
         env_cli = self._base_env(
             connected=[self.parent_a],
-            extra={"FAKE_POOL_BUSY_ALWAYS": "1"},
+            extra={"FAKE_POOL_BUSY_ALWAYS": "1", "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0"},
         )
         p1 = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "0", "--timeout", "1", "--poll", "0.2"],
@@ -4603,7 +4606,7 @@ function run(argv) {
             extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_WAIT_SLOT_MIN": "0"},
         )
         p2 = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--no-new-conv", "--timeout", "1", "--poll", "0.2"],
             env=env_env, capture_output=True, text=True,
         )
         self.assertEqual(p2.returncode, 13, (p2.stdout, p2.stderr))
@@ -4650,7 +4653,7 @@ function run(argv) {
             },
         )
         p = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--no-new-conv", "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
         )
         t.join(timeout=3)
@@ -4695,12 +4698,12 @@ function run(argv) {
             },
         )
         p_a = subprocess.Popen(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(brief_a), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(brief_a), "--no-new-conv", "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(0.35)
         p_b = subprocess.Popen(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(brief_b), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(brief_b), "--no-new-conv", "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(0.35)
@@ -4726,11 +4729,12 @@ function run(argv) {
         self.assertIn("第 2 位", err_b)
 
     def test_wait_slot_timeout_exits_13_with_clear_message(self):
-        """等待空闲槽超时仍按退出码 13 失败，并写明「等待 N 分钟无空闲槽」且输出心跳。"""
+        """关闭新建时等待空闲槽超时仍按退出码 13 失败，并写明「等待 N 分钟无空闲槽」且输出心跳。"""
         env = self._base_env(
             connected=[self.parent_a],
             extra={
                 "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0",
                 "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "0.15",
                 "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
                 "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.2",
@@ -6710,6 +6714,136 @@ function run(argv) {
         self.assertTrue((w2 / "keep.txt").exists())
         self.assertTrue(b3.exists())
         self.assertTrue((w3 / "keep.txt").exists())
+
+
+    def test_default_no_idle_slot_auto_creates_and_retries_exit_12(self):
+        """默认无空闲槽（不传 --allow-folder-menu、不设环境变量）时直接走 fresh-dispatch 新建，退出码 12 自动重试 1 次并成功。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1]),
+                "FAKE_DISPATCH_FAIL_CODE": "12",
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.15",
+            },
+        )
+        t0 = time.monotonic()
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertGreaterEqual(elapsed, 0.14)
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 2, dispatches)
+        self.assertTrue(dispatches[0]["allow_folder_menu"])
+        self.assertEqual(dispatches[0]["preferred_convs"], [])
+        self.assertFalse(dispatches[0]["fresh"])
+        self.assertTrue(dispatches[1]["allow_folder_menu"])
+        self.assertEqual(dispatches[1]["preferred_convs"], [])
+        lock_file = self.state_dir / "lock_hold.jsonl"
+        self.assertTrue(lock_file.is_file())
+        lock_actions = [json.loads(ln)["action"] for ln in lock_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertIn("fresh-dispatch", lock_actions)
+        self.assertIn("第 1/1 次", p.stderr)
+
+    def test_default_no_idle_slot_new_conv_retry_fails_falls_back_to_wait_slot(self):
+        """默认无空闲槽自动新建重试后仍失败时，自动触发 fresh_fallback=reuse 并进入 --wait-slot FCFS 排队等待释放。"""
+        import threading
+        mount = os.path.realpath(str(self.parent_a))
+        cid = "sidebar.conversation.c_busy_auto_fb01"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "busy", "busy_pid": os.getpid(),
+                    "task_id": "t_other", "turns": 1, "last_used_ts": time.time(),
+                    "last_done": False, "last_outcome": "running",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        def free_later():
+            deadline = time.time() + 5.0
+            q_root = self.state_dir / "slot_queue"
+            while time.time() < deadline:
+                if q_root.is_dir() and any(q_root.rglob("*.ticket")):
+                    break
+                time.sleep(0.05)
+            time.sleep(0.15)
+            pool_file.write_text(json.dumps({
+                "conversations": {
+                    cid: {
+                        "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                        "turns": 1, "last_used_ts": time.time(), "last_done": True,
+                        "last_outcome": "done", "reserved_until": 0.0,
+                    },
+                }
+            }, ensure_ascii=False), encoding="utf-8")
+
+        t = threading.Thread(target=free_later, daemon=True)
+        t.start()
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1, 2]),
+                "FAKE_DISPATCH_FAIL_CODE": "12",
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+                "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "0.15",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "1", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        t.join(timeout=3)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn("fresh_fallback=reuse", p.stderr)
+        self.assertIn("进入等待队列", p.stderr)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("fresh_fallback"), "reuse")
+        self.assertTrue(st.get("slot_waited"))
+        self.assertEqual(st.get("conv_id"), cid)
+
+    def test_no_new_conv_flag_and_env_disable_auto_create_and_wait_slot(self):
+        """传 --no-new-conv 与设 GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0 均关闭新建，无空闲槽时进入 --wait-slot 排队（--wait-slot 0 立即退 13）。"""
+        env_flag = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_POOL_BUSY_ALWAYS": "1"},
+        )
+        p_flag = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--no-new-conv", "--wait-slot", "0", "--timeout", "1", "--poll", "0.2"],
+            env=env_flag, capture_output=True, text=True,
+        )
+        self.assertEqual(p_flag.returncode, 13, (p_flag.stdout, p_flag.stderr))
+        dispatches_flag = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches_flag), 1, dispatches_flag)
+        self.assertFalse(dispatches_flag[0]["allow_folder_menu"])
+
+        self.log_file.unlink(missing_ok=True)
+        env_env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_ALLOW_FOLDER_MENU": "0",
+                "GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC": "0.15",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+            },
+        )
+        p_env = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "0.01", "--timeout", "1", "--poll", "0.2"],
+            env=env_env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_env.returncode, 13, (p_env.stdout, p_env.stderr))
+        dispatches_env = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertTrue(dispatches_env)
+        self.assertTrue(all(not r["allow_folder_menu"] for r in dispatches_env))
+        self.assertIn("进入等待队列", p_env.stderr)
 
 
 if __name__ == "__main__":
