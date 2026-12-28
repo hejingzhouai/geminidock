@@ -97,13 +97,14 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_RUN_ALLOW_FOLDER_MENU` | `1` | 默认开启（`allow_folder_menu=True`），无空闲槽时直接新建对话（单锁串行 + 退出码 `12` 自动退避重试 1 次）；设为 `0` 或传 `--no-new-conv` 可恢复旧的「仅复用、不新建」行为 |
 | `GEMINI_APP_RUN_WAIT_SLOT_MIN` | `30` | 关闭自动新建或新建对话重试仍失败（`fresh_fallback=reuse`）时，按 FCFS 排队等待的最长分钟数（`--wait-slot` 优先；设为 `0` 恢复立刻退出 `13`） |
-| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `2` | 每个挂载目录在任务结束后保留在 `conv_pool.json` 中的最大空闲槽位数（当前未设每目录总会话/并发硬上限） |
+| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `2` | 每个挂载目录在任务结束后保留在 `conv_pool.json` 中的最大空闲槽位数，超出部分随用随清立即淘汰（当前未设每目录总会话/并发硬上限） |
+| `GEMINI_APP_RUN_RESERVE_SEC` | `0` | 任务结束后空闲槽位对原调用方的保留秒数（默认 `0` 秒，避免锁死 2 小时导致新建而不复用、也不阻塞超额清理；支持显式覆盖；`pool_candidates_for_mount_detailed` 跳过任何同目录 `idle` 槽时均向 `stderr` 打印明确原因） |
 | `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` | `5~10`（随机） | `--fresh` 及无空闲槽自动新建遇退出码 `12` 或未拿到 `conv_id` 时重试前的退避等待秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | `--wait-slot 0` 模式下显式启用时，派发遇 `pool_all_busy` 的最大重试次数 |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
-| `GEMINI_APP_RUN_CLEANUP_BACKUP` | `1` | 设为 `0`/`false`/`no`/`off` 关闭删除会话时同步整删 `backup/`（兼容旧变量 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB`）。注：任务结束（`done`/`failed`/`timeout`）后不再立即删 `backup/`；清理统一收口到 `delete_conv_safely`（超额空闲清理 / `gc-convs` / 被放弃会话在侧边栏删成功且 `conv-status` 确认非生成中、非需要注意、无存活任务占用时同步删，绝不碰 `workspace/`、不跟软链；`HIDIdleTime < 120s` 或删失败则延后入 `pending_conv_deletes.json` 待补删）；`gc-backups` 与旧 `pending_backup_cleanups.json` 仅清 `conv_found=false` 且不在池中、无存活任务占用的孤儿 `backup/` |
-| `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` | `10` | 全自动轻量清理（挂钩于任务结束 / `status` / `pool-status` / 派发入口）每次触发最多处理条数；依次自动清理 ① 超额空闲对话（每目录 >2）对话+备份、② 被放弃会话对话+备份、③ 有明确任务记录来源的旧任务孤儿对话+备份、④ 不在池且不在侧栏的孤儿 `backup/`；用户活跃（`HIDIdleTime < 120s`）时 ①②③ 自动入 `pending_conv_deletes.json` 零弹窗延后，绝不自动删来源不明对话，`gc-convs` / `gc-backups` 仅作手动兜底 |
+| `GEMINI_APP_RUN_CLEANUP_BACKUP` | `1` | 设为 `0`/`false`/`no`/`off` 关闭删除会话时同步整删 `backup/`（兼容旧变量 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB`）。注：任务结束（`done`/`failed`/`timeout`）后不再立即删 `backup/`；清理统一收口到 `delete_conv_safely`（随用随清，不再受 `HIDIdleTime` 用户活跃延后阻塞：超额空闲清理 / `gc-convs` / 被放弃会话在侧边栏删成功且 `conv-status` 确认非生成中、非需要注意、无存活任务占用时同步删，绝不碰 `workspace/`、不跟软链；仅在会话仍忙碌/锁忙/窗口暂不可用或删失败时入 `pending_conv_deletes.json` 待下次触发补删）；`gc-backups` 与旧 `pending_backup_cleanups.json` 仅清 `conv_found=false` 且不在池中、无存活任务占用的孤儿 `backup/` |
+| `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` | `10` | 随用随清全自动轻量清理（挂钩于任务结束 / `status` / `pool-status` / 派发入口，在普通后台窗口下当场静默执行）每次触发最多处理条数；依次自动处理 ① 侧边栏已不存在（`conv_found=false` 且 `gemini_running=true`）的幽灵池记录清除 + 孤儿 `backup/` 清理、② 超额空闲对话（每目录 >2）对话+备份、③ 被放弃会话对话+备份、④ 有明确任务记录来源的旧任务孤儿对话+备份、⑤ 不在池且不在侧栏的孤儿 `backup/`；绝不自动删来源不明对话，`gc-convs` / `gc-backups` 仅作手动兜底 |
 | `GEMINI_APP_RUN_CONNECT_RELOAD` | `1` | `connect-folder` 新写入书签且 Gemini.app 空闲无草稿时是否自动后台重载菜单（有在跑任务绝不重启；设为 `0` 关闭） |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
 | `GEMINIDOCK_COLAB_CLI_BIN` | `~/.local/share/geminidock/colab-mcp/.cli-venv/bin/colab` | 覆盖 `colab_mcp_bridge.py` 调用的官方无头 `google-colab-cli` 路径 |
@@ -123,7 +124,8 @@ bash uninstall.sh [--dry-run] [--all]
 
 ### `GeminiDock` 如何实现 0 浮窗、0 升层、0 抢焦点？
 
-- **零弹窗会话复用池（`conv_pool.json`）**：默认派发全程仅做侧边栏 `AXPress` 切换 → `AXValue` 写入提示词 → `AXPress(send_button)`，代码中彻底移除 `AXRaise` / `activate` / `unhide` 与不带 `-g` 的 `open`。
+- **零弹窗会话复用池（`conv_pool.json`，默认 `0` 秒保留期）**：默认派发全程仅做侧边栏 `AXPress` 切换 → `AXValue` 写入提示词 → `AXPress(send_button)`；`RESERVE_SECONDS` 默认 `0` 秒使任务结束后的空闲槽可立即被复用，代码中禁止对 `Gemini.app` 执行抢焦点的 `AXRaise` / `NSApp.activate` 与不带 `-g` 的 `open`。
+- **普通后台窗口驻留与随用随清静默删除**：`ax_helper.swift` 在派发与删除会话后保持 `Gemini.app` 为普通后台窗口（不再执行 `minimize_gemini` 将窗口最小化）；执行侧边栏删除时若检测到 `Gemini.app` 已被最小化或隐藏，会在后台将其恢复为普通后台窗口后静默完成删除，并立即通过 `restorePreviousNonGeminiApp` 将焦点恢复给原前台非 Gemini 应用，无需 `HIDIdleTime` 空闲等待即可做到随用随清且不打断用户当前操作。
 - **四重防串话护栏**：
   1. `fcntl.flock`（`dispatch.lock`）下原子租用 `conv_id` 并绑定存活进程 PID，进程退出自动回收；
   2. 实时检查侧边栏「进行中 / 需要注意」状态与正文 `stop_button`；

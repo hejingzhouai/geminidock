@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### 变更
+- **默认 `0` 秒保留期、随用随清、幽灵池记录自动清除与普通后台窗口静默删除**：
+  - **空闲槽默认 `0` 秒保留期（`RESERVE_SECONDS=0`）**：默认值由 `7200`（2 小时）改为 `0`，任务完成后空闲槽不再被锁定 2 小时，下一次同目录派发可立即复用，且超额空闲清理（每目录 `MAX_IDLE_CONVS_PER_MOUNT=2`）在任务结束 / `status` / `pool-status` / 派发入口立即生效；保留 `GEMINI_APP_RUN_RESERVE_SEC` 支持显式覆盖；`pool_candidates_for_mount_detailed` 跳过任何同目录 `idle` 槽时向 `stderr` 打印明确跳过原因。
+  - **随用随清 + 普通后台窗口静默删除**：整段移除 `120s` `HIDIdleTime` 延后护栏，不再因用户键鼠活跃拖延删对话，任务结束当场删除超额空闲 / 被放弃 / 旧任务孤儿 / 幽灵会话及 `backup/`；`ax_helper.swift` 在派发与删除后保持 `Gemini.app` 为普通后台窗口（不再 `minimize_gemini`），遇到已最小化或隐藏状态时在后台恢复为普通后台窗口后静默完成删除，并立即将焦点切回原前台非 Gemini 应用。
+  - **幽灵池记录全入口自动清除**：`conv_found=false` 且 `gemini_running=true` 的幽灵池记录检测扩展到 `status` / `pool-status` 的 `run_auto_lightweight_gc`，发现即从 `conv_pool.json` 清除并同步清理孤儿 `backup/`。
 - **无空闲槽时默认直接新建对话（`allow_folder_menu` 默认 `True`，新增 `--no-new-conv`）**：
   - 有可复用空闲槽时仍优先零弹窗复用；池中无可用空闲槽时，现默认直接走新建对话流程（沿用 `fresh-dispatch` 单锁串行与退出码 `12` 自动退避重试 `1` 次）。
   - 如需恢复旧的「仅复用、不新建」行为，可传 CLI 参数 `--no-new-conv` 或设环境变量 `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`。
@@ -13,12 +17,12 @@
 - **`backup/` 清理统一收口到会话删除路径（`delete_conv_safely`）**：
   - 只要会话还留在 `conv_pool.json` 或侧边栏中可能被复用，任务结束（`done`/`failed`/`timeout`）后不再立即删除其 `backup/`，避免复用会话的备份状态被提前破坏。
   - 超额空闲会话自动清理（每目录保留 2 个空闲槽）、`gc-convs` 清理，或被放弃会话（换对话重派 / `fresh` 退回复用 / 首派退出码 `14`，先从池摘除并标 `abandoned`）走删对话流程时，在侧边栏删除成功（且 `conv-status` 确认非生成中、非需要注意、无存活任务占用）的那一刻同步整删 `backup/`（绝不碰 `workspace/`、不跟软链）。
-  - 若因用户在操作电脑（`HIDIdleTime < 120s`）或删除失败而延后入 `pending_conv_deletes.json`，`backup/` 也一并延后，直到后续 `status`/`pool-status`/派发入口补删对话成功时才删。
+  - 若目标会话仍忙碌/需要注意、低优先级锁忙、窗口暂不可用或删除失败而延后入 `pending_conv_deletes.json`，`backup/` 也一并延后，直到后续 `status`/`pool-status`/派发入口补删对话成功时才删。
   - `gc-backups` 与旧待清单 `pending_backup_cleanups.json` 补删现在仅清理「对应会话既不在 `conv_pool.json` 里、也不在侧边栏里（`conv_found=false`）」且无存活任务占用的孤儿 `backup/`。
 - **全自动轻量清理（`run_auto_lightweight_gc`，日常无需手动执行 `gc-convs` / `gc-backups`）**：
-  - 自动挂钩于每次任务结束（正常完成 / 超时 / 派发失败 / 信号中断）、`status`、`pool-status`、派发入口（`cmd_run`），每次触发最多处理 `10` 条（可用 `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` 覆盖）。
-  - 自动清理 4 类对象：① 超额空闲对话（每目录 >2）删对话+备份；② 被放弃的会话删对话+备份；③ 能查到来源的旧任务孤儿对话删对话+备份；④ 不在池且不在侧栏（`conv_found=false`）的孤儿 `backup/`。
-  - 用户活跃（`HIDIdleTime < 120s`）时 ①②③ 零弹窗写入 `pending_conv_deletes.json`，空闲后自动补删；来源不明的对话绝不自动删；`gc-convs` / `gc-backups` 保留为手动兜底。
+  - 自动挂钩于每次任务结束（正常完成 / 超时 / 派发失败 / 信号中断）、`status`、`pool-status`、派发入口（`cmd_run`），随用随清当场执行，每次触发最多处理 `10` 条（可用 `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` 覆盖）。
+  - 自动处理 5 类对象：① 侧边栏已不存在（`conv_found=false` 且 `gemini_running=true`）的幽灵池记录清除 + 孤儿 `backup/` 清理；② 超额空闲对话（每目录 >2）删对话+备份；③ 被放弃的会话删对话+备份；④ 能查到来源的旧任务孤儿对话删对话+备份；⑤ 不在池且不在侧栏（`conv_found=false`）的孤儿 `backup/`。
+  - 来源不明的对话绝不自动删；`gc-convs` / `gc-backups` 保留为手动兜底。
 
 ### 新增
 - **无空闲槽 FCFS 排队等待（`--wait-slot` / MCP `wait_slot_minutes`）**：
@@ -32,7 +36,7 @@
   - `mcp_server.py` 的 `dispatch` 工具 Schema 新增可选布尔参数 `fresh`（默认 `false`），为 `true` 时透传 `--fresh` 给 `gemini-app-run`（`followup` 固定续接 `conv_id`，不暴露 `fresh`）。
 
 ### 改进
-- **每目录空闲槽位默认上限由 `3` 提升至 `6`**：`MAX_IDLE_CONVS_PER_MOUNT` 默认值改为 `6`（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量仍可覆盖），原因：多 Agent 并发派活时 3 个不够。
+- **每目录保留空闲槽上限收敛为 `2`（`MAX_IDLE_CONVS_PER_MOUNT=2`）**：配合无总并发硬上限、缺槽默认直接新建对话与默认 `0` 秒保留期，任务结束后每挂载目录仅保留 `2` 个健康空闲槽供零弹窗快速复用，多余空闲槽随用随清释放侧边栏与 `backup/` 空间（仍可通过 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖）。
 
 ### 修复
 - **新开对话全程串行与自动重试**：`--fresh` 新开对话全过程（新建对话→选文件夹→切任务模式→拿 `conv_id`→入池）合并为单一 `fresh-dispatch` 排他锁避免并发抢 UI；`ax_helper.swift` 等待新 `conv_id` 窗口由 `3s` 延至 `5s`；遇到退出码 `12` 或「派发未拿到 `conv_id`」自动退避 `5~10` 秒重试 `1` 次（可通过 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖）。
