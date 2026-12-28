@@ -4410,6 +4410,9 @@ if cmd == "conv-status" {
         ))
     }
     let tSidebar0 = CFAbsoluteTimeGetCurrent()
+    if getMainWindow(axApp) == nil {
+        _ = ensureBackgroundWindowForSilentAction(axApp, app: app)
+    }
     guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
         let failure = snapshotFailureContext()
         emitAndExit(JSONResult(
