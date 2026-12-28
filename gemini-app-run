@@ -3426,14 +3426,12 @@ def run_auto_lightweight_gc(
 ) -> dict:
     """
     全自动轻量清理（挂钩于任务结束 / status / pool-status / 派发入口），单次最多处理 max_items 条（默认 10）：
-      ① 超额空闲对话（每挂载目录 > MAX_IDLE_CONVS_PER_MOUNT）删侧栏对话 + backup/；
-      ② 被放弃的会话（待删队列 + TASKS_DIR abandoned_conv_ids）删侧栏对话 + backup/；
-      ③ 能查到来源的旧任务孤儿对话（TASKS_DIR 历史记录且不在池/无活任务）删侧栏对话 + backup/；
-      ④ 会话已不在池且不在侧栏的孤儿 backup/ 目录（pending_backup_cleanups + users/*/*/backup）删掉。
+      - 阶段 A0（trigger 为 status / pool_status 时）：幽灵池记录审计（gemini_running=True 且 conv_found=False），清除池记录、待删项及孤儿 backup/（受 AUTO_GC_POOL_ALIVE_TTL_SEC 缓存控制，单次上限 max(budget, 10)）；
+      - 阶段 A（启用 GEMINI_APP_RUN_AUTO_DELETE_CONVS 时）：直接调用 delete_conv_safely 删除侧栏对话 + backup/，顺序为 ① 超额空闲对话（每挂载目录 > MAX_IDLE_CONVS_PER_MOUNT）、② pending_conv_deletes.json 待删队列、③ TASKS_DIR abandoned_conv_ids 与有明确来源的终态旧任务孤儿对话；
+      - 阶段 B（启用 backup 清理时）：消化 pending_backup_cleanups.json 并扫描 users/*/*/backup，清理不在池且不在侧栏（gemini_running=True 且 conv_found=False）的孤儿 backup/（受 AUTO_GC_BACKUP_SKIP_TTL_SEC 缓存控制）。
     规则：
-      - 用户活跃（HID 空闲 <120s）时：①②③绝不弹窗，仅写入 pending_conv_deletes.json，待空闲后自动补删；
       - 来源不明的对话绝不自动删；
-      - 单次总处理条数严格不超过 budget（默认 10）。
+      - 阶段 A 与 B 合计处理条数严格不超过 budget（默认 10）。
     """
     budget = get_auto_gc_max_items(max_items)
     remaining = budget
