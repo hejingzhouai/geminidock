@@ -107,6 +107,16 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
 | `GEMINI_APP_RUN_CLEANUP_BACKUP` | `1` | 设为 `0`/`false`/`no`/`off` 关闭删除会话时同步整删 `backup/`（兼容旧变量 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB`）。注：任务结束（`done`/`failed`/`timeout`）后不再立即删 `backup/`；清理统一收口到 `delete_conv_safely`（随用随清，不再受 `HIDIdleTime` 用户活跃延后阻塞：超额空闲清理 / `gc-convs` / 被放弃会话在侧边栏删成功且 `conv-status` 确认非生成中、非需要注意、无存活任务占用时同步删，绝不碰 `workspace/`、不跟软链；仅在会话仍忙碌/锁忙/窗口暂不可用或删失败时入 `pending_conv_deletes.json` 待下次触发补删）；`gc-backups` 与旧 `pending_backup_cleanups.json` 仅清 `conv_found=false` 且不在池中、无存活任务占用的孤儿 `backup/` |
 | `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` | `10` | 随用随清全自动轻量清理（挂钩于任务结束 / `status` / `pool-status` / 派发入口，在普通后台窗口下当场静默执行）每次触发最多处理条数；依次自动处理 ① 侧边栏已不存在（`conv_found=false` 且 `gemini_running=true`）的幽灵池记录清除 + 孤儿 `backup/` 清理、② 超额空闲对话（每目录 >2）对话+备份、③ 被放弃会话对话+备份、④ 有明确任务记录来源的旧任务孤儿对话+备份、⑤ 不在池且不在侧栏的孤儿 `backup/`；绝不自动删来源不明对话，`gc-convs` / `gc-backups` 仅作手动兜底 |
+| `GEMINI_APP_RUN_AUTO_DELETE_CONVS` | `1` | 控制任务结束与待删队列是否自动删除超额空闲、被放弃及孤儿对话（设为 `0`/`false`/`no`/`off` 关闭） |
+| `GEMINI_APP_RUN_AUTO_GC_SKIP_TTL_SEC` | `600` | 自动清理扫描 `backup/` 时，对仍在侧栏的个人/非池对话跳过复查的冷却秒数 |
+| `GEMINI_APP_RUN_AUTO_GC_POOL_ALIVE_TTL_SEC` | `60` | `status` / `pool-status` 幽灵池记录审计时，已确认存活池条目的缓存秒数 |
+| `GEMINI_APP_RUN_AUTO_GC_FRESH_GRACE_SEC` | `120` | 保护新建或派发中、尚未写入池的非终态任务对话免被误判为孤儿/超额清理的宽限秒数 |
+| `GEMINI_APP_RUN_TASKS_BASE_DIR` | `~/.gemini/tasks` | 覆盖自动清理与 `gc-backups` 扫描 `users/<alias>/<conv>/backup/` 的根目录 |
+| `GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC` | `60` | FCFS 槽位排队等待期间向 `stderr` 打印心跳日志的间隔秒数（下限 `0.05`） |
+| `GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC` | `2` | FCFS 槽位排队等待期间的轮询间隔秒数（下限 `0.05`） |
+| `GEMINI_APP_RUN_HELPER_TIMEOUT_SEC` | `150` | 调用 `gemini-ax-helper`（`conv-status` 除外）的单次超时秒数（下限 `0.2`） |
+| `GEMINI_APP_RUN_CONV_STATUS_TIMEOUT_SEC` | `60` | 调用 `gemini-ax-helper conv-status` 的专用超时秒数（下限 `0.2`） |
+| `GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC` | `480` | 派发阶段整体超时秒数（下限 `0.2`），超时后释放锁并退出 `13` |
 | `GEMINI_APP_RUN_CONNECT_RELOAD` | `1` | `connect-folder` 新写入书签且 Gemini.app 空闲无草稿时是否自动后台重载菜单（有在跑任务绝不重启；设为 `0` 关闭） |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
 | `GEMINIDOCK_COLAB_CLI_BIN` | `~/.local/share/geminidock/colab-mcp/.cli-venv/bin/colab` | 覆盖 `colab_mcp_bridge.py` 调用的官方无头 `google-colab-cli` 路径 |
