@@ -2038,13 +2038,48 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
     return [x[2] for x in preferred], sorted(set(excluded))
 
 
+def _is_conv_confirmed_missing_in_sidebar(chk_code: int, chk_data: dict) -> bool:
+    """确认 Gemini.app 正在运行、窗口可读，且指定会话在侧边栏中确实已不存在。"""
+    if chk_code != 0 or not isinstance(chk_data, dict) or not chk_data.get("ok"):
+        return False
+    if chk_data.get("gemini_running") is not True or chk_data.get("conv_found") is not False:
+        return False
+    if chk_data.get("screen_locked") or chk_data.get("window_unavailable_reason"):
+        return False
+    if "未能读取" in str(chk_data.get("message") or ""):
+        return False
+    return True
+
+
+def _is_transient_folder_menu_error(code: int, resp: dict) -> bool:
+    """判断新建对话失败是否属于文件夹菜单瞬时未弹出/未就绪（退出码 13，可退避重试）。"""
+    if code != 13 or not isinstance(resp, dict):
+        return False
+    if resp.get("timeout") or resp.get("screen_locked") or resp.get("pool_all_busy"):
+        return False
+    fmode = str(resp.get("folder_mode") or "")
+    if fmode == "unconnected":
+        return False
+    if fmode == "menu_empty":
+        return True
+    err = str(resp.get("error") or "")
+    return any(
+        marker in err
+        for marker in (
+            "未出现已填充的文件夹菜单",
+            "文件夹菜单为空",
+            "未在任务模式界面找到「文件夹」按钮",
+        )
+    )
+
+
 def filter_preferred_convs_live(
     preferred_convs: list[str],
     excluded_convs: list[str],
     pool: dict,
     dispatch_deadline_ts: float | None = None,
 ) -> tuple[list[str], list[str], bool]:
-    """派发前对候选复用会话做实时 conv-status 校验，排除 needs_attention / in_progress / 超时的会话。"""
+    """派发前对候选复用会话做实时 conv-status 校验，排除 needs_attention / in_progress / 超时的会话，并自动清理侧栏已不存在的幽灵池记录。"""
     if not preferred_convs:
         return [], excluded_convs, False
     filtered: list[str] = []
@@ -2052,8 +2087,10 @@ def filter_preferred_convs_live(
     pool_dirty = False
     convs = pool.setdefault("conversations", {})
     checks = 0
+    ghost_prunes = 0
+    max_ghost_prunes = MAX_LIVE_CONV_CHECKS * 4
     for cid in preferred_convs:
-        if filtered or checks >= MAX_LIVE_CONV_CHECKS:
+        if filtered or checks >= MAX_LIVE_CONV_CHECKS or ghost_prunes >= max_ghost_prunes:
             filtered.append(cid)  # 不再逐个实时查,保持原顺序交给派发;发不出去另有换新对话兜底
             continue
         chk_timeout = get_helper_conv_status_timeout_sec()
@@ -2062,21 +2099,25 @@ def filter_preferred_convs_live(
             if rem <= 0:
                 break
             chk_timeout = min(chk_timeout, max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
-        checks += 1
         chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
         if chk_data.get("timeout"):
+            checks += 1
             excluded_set.add(cid)
             eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
             continue
+        if _is_conv_confirmed_missing_in_sidebar(chk_code, chk_data):
+            ghost_prunes += 1
+            excluded_set.add(cid)
+            norm_cid = _normalize_backup_conv_id(cid)
+            for k in list(convs.keys()):
+                if k == cid or (norm_cid and _normalize_backup_conv_id(k) == norm_cid):
+                    del convs[k]
+                    pool_dirty = True
+            remove_pending_conv_deletes([cid])
+            eprint(f"[gemini-app-run] 自动清除侧边栏已不存在的池记录 {cid}。")
+            continue
+        checks += 1
         if chk_code == 0 and chk_data.get("ok"):
-            if (
-                chk_data.get("gemini_running")
-                and not chk_data.get("conv_found")
-                and "未能读取" not in str(chk_data.get("message") or "")
-            ):
-                excluded_set.add(cid)
-                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
-                continue
             if chk_data.get("conv_found"):
                 if chk_data.get("needs_attention"):
                     excluded_set.add(cid)
@@ -5420,6 +5461,25 @@ def cmd_run(args) -> int:
                                         entry["last_done"] = False
                                         entry["last_outcome"] = "mount_mismatch"
                                         save_pool(pool)
+                                elif (
+                                    c_resp.get("conv_found") is False
+                                    and c_resp.get("gemini_running") is not False
+                                    and not c_resp.get("screen_locked")
+                                    and not c_resp.get("window_unavailable_reason")
+                                    and "未能读取" not in raw_err
+                                ):
+                                    convs_f = pool.get("conversations")
+                                    norm_target = _normalize_backup_conv_id(target_conv_id)
+                                    if isinstance(convs_f, dict):
+                                        removed_f = False
+                                        for k in list(convs_f.keys()):
+                                            if k == target_conv_id or (norm_target and _normalize_backup_conv_id(k) == norm_target):
+                                                del convs_f[k]
+                                                removed_f = True
+                                        if removed_f:
+                                            save_pool(pool, enqueue_pruned=False)
+                                            remove_pending_conv_deletes([target_conv_id])
+                                            eprint(f"[gemini-app-run] 追问目标 {target_conv_id} 在侧边栏已不存在，已自动从会话池移除。")
                                 err_f = f"{raw_err}，请改用新派"
                             resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
                             resp.update(extract_ax_lock_diagnostics(c_resp))
@@ -5522,6 +5582,7 @@ def cmd_run(args) -> int:
                 pref_candidates: list[str] = []
                 excl_candidates: list[str] = []
                 prechecked_bad: set[str] = set()
+                ghost_pruned_cids: set[str] = set()
                 if not force_new_conv:
                     # 第 1 步（短锁）：读取会话池并回收死租约，立刻放锁
                     with fair_lock("pool-read", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
@@ -5556,32 +5617,47 @@ def cmd_run(args) -> int:
                     # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
                     if pref_candidates:
                         checks_done = 0
+                        ghost_prunes_done = 0
+                        max_ghost_prunes = MAX_LIVE_CONV_CHECKS * 4
                         found_healthy = False
                         for cid in pref_candidates:
-                            if found_healthy or checks_done >= MAX_LIVE_CONV_CHECKS:
+                            if found_healthy or checks_done >= MAX_LIVE_CONV_CHECKS or ghost_prunes_done >= max_ghost_prunes:
                                 break
                             rem = dispatch_deadline_ts - time.time()
                             if rem <= 0:
                                 break
                             chk_timeout = min(get_helper_conv_status_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
-                            checks_done += 1
                             with fair_lock("precheck-conv-status", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_chk:
                                 if not locked_chk:
                                     break
                                 chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
                                 if chk_data.get("timeout"):
+                                    checks_done += 1
                                     prechecked_bad.add(cid)
                                     eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
-                                elif (
-                                    chk_code == 0
-                                    and chk_data.get("ok")
-                                    and chk_data.get("gemini_running")
-                                    and not chk_data.get("conv_found")
-                                    and "未能读取" not in str(chk_data.get("message") or "")
-                                ):
+                                elif _is_conv_confirmed_missing_in_sidebar(chk_code, chk_data):
+                                    ghost_prunes_done += 1
                                     prechecked_bad.add(cid)
-                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
+                                    ghost_pruned_cids.add(cid)
+                                    p_now = load_pool()
+                                    convs_now = p_now.get("conversations")
+                                    norm_cid = _normalize_backup_conv_id(cid)
+                                    if isinstance(convs_now, dict):
+                                        removed_any = False
+                                        for k in list(convs_now.keys()):
+                                            if k == cid or (norm_cid and _normalize_backup_conv_id(k) == norm_cid):
+                                                del convs_now[k]
+                                                removed_any = True
+                                        if removed_any:
+                                            save_pool(p_now, enqueue_pruned=False)
+                                    remove_pending_conv_deletes([cid])
+                                    if is_backup_cleanup_enabled():
+                                        for bdir in _find_conv_backup_dirs(cid, user_alias=active_user_alias):
+                                            _remove_backup_dir_no_follow(bdir)
+                                        remove_pending_backup_cleanups([cid])
+                                    eprint(f"[gemini-app-run] 自动清除侧边栏已不存在的池记录 {cid}（不计入占用/排队）。")
                                 elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
+                                    checks_done += 1
                                     if chk_data.get("needs_attention"):
                                         prechecked_bad.add(cid)
                                         p_now = load_pool()
@@ -5597,6 +5673,7 @@ def cmd_run(args) -> int:
                                     else:
                                         found_healthy = True
                                 else:
+                                    checks_done += 1
                                     found_healthy = True
 
                 if time.time() >= dispatch_deadline_ts:
@@ -5769,7 +5846,12 @@ def cmd_run(args) -> int:
                     if not resp.get("error"):
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
-                if (force_new_conv or auto_new_conv_attempt) and (code == 12 or is_missing_conv_id) and fresh_retry_count < MAX_FRESH_RETRIES:
+                is_transient_folder_menu = _is_transient_folder_menu_error(code, resp)
+                if (
+                    (force_new_conv or auto_new_conv_attempt)
+                    and (code == 12 or is_missing_conv_id or is_transient_folder_menu)
+                    and fresh_retry_count < MAX_FRESH_RETRIES
+                ):
                     failed_fresh_cid = leased_conv_id or str(resp.get("conv_id") or "")
                     if failed_fresh_cid:
                         abandon_conv(failed_fresh_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
@@ -5866,10 +5948,33 @@ def cmd_run(args) -> int:
                         bool(resp.get("pool_all_busy"))
                         or (
                             resp.get("dispatch_mode") == "reuse_failed"
-                            and (not resp.get("invalid_convs") or has_known_busy_after_dispatch)
+                            and (
+                                has_known_busy_after_dispatch
+                                or (not resp.get("invalid_convs") and fresh_fallback != "reuse" and not ghost_pruned_cids)
+                            )
                         )
                     )
                 )
+                if (
+                    not is_no_idle_slot
+                    and code == 13
+                    and resp.get("dispatch_mode") == "reuse_failed"
+                    and not has_known_busy_after_dispatch
+                    and not resp.get("pool_all_busy")
+                    and (fresh_fallback == "reuse" or bool(ghost_pruned_cids))
+                ):
+                    pruned_note = (
+                        f"已自动清除 {len(ghost_pruned_cids)} 条侧边栏不存在的失效池记录；"
+                        if ghost_pruned_cids else ""
+                    )
+                    resp = {
+                        **resp,
+                        "error": (
+                            f"{pruned_note}当前目录无可用空闲槽也无在跑活跃槽位，不进入空等排队（原错误："
+                            f"{resp.get('error') or 'reuse_failed'}）。"
+                        ),
+                    }
+                    break
                 if is_no_idle_slot:
                     if get_gemini_app_pids():
                         gemini_was_running = True

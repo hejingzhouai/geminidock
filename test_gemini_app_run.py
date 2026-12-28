@@ -7231,6 +7231,137 @@ function run(argv) {
         self.assertEqual(set(del_all), set(cids))
         self.assertTrue(all(not backups[cid].exists() for cid in cids))
 
+    def test_ghost_idle_pool_slots_auto_pruned_and_creates_new_conv_without_queuing(self):
+        """池内 3 个 idle 槽在侧栏均已不存在时：自动清除全部失效池记录并直接走新建对话，绝不进入排队。"""
+        tasks_base = self.root / "gemini_tasks_ghost_idle"
+        mount = os.path.realpath(str(self.parent_a))
+        ghosts = [
+            "sidebar.conversation.c_290a97aca36379e0",
+            "sidebar.conversation.c_3fc23e6f71ad2610",
+            "sidebar.conversation.c_4633af52e8b3b781",
+        ]
+        ghost_backups = {}
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_convs = {}
+        for idx, gid in enumerate(ghosts):
+            bdir, _ = self._create_fake_conv_backup(tasks_base, gid)
+            ghost_backups[gid] = bdir
+            pool_convs[gid] = {
+                "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                "turns": 1, "last_used_ts": 100.0 + idx, "last_done": True, "last_outcome": "done",
+            }
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({"conversations": pool_convs}, ensure_ascii=False), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({gid: "not_found" for gid in ghosts}),
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        t0 = time.monotonic()
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--wait-slot", "60", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertLess(elapsed, 15.0, f"不应进入排队空等，实际耗时 {elapsed:.1f}s")
+        self.assertNotIn("进入等待队列", p.stderr)
+
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertTrue(dispatches[0]["allow_folder_menu"])
+        self.assertEqual(dispatches[0]["preferred_convs"], [])
+
+        pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
+        for gid in ghosts:
+            self.assertNotIn(gid, pool_after, f"幽灵池记录 {gid} 必须自动从 conv_pool.json 清除")
+            self.assertFalse(ghost_backups[gid].exists(), f"幽灵会话孤儿 backup/ 应同步清理: {gid}")
+        self.assertIn("sidebar.conversation.c_new001", pool_after)
+
+    def test_fresh_transient_folder_menu_exit13_retries_once_and_succeeds(self):
+        """--fresh 遇退出码 13「点击文件夹按钮后未出现已填充的文件夹菜单(AXMenu)」自动退避重试 1 次并成功。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1]),
+                "FAKE_DISPATCH_FAIL_CODE": "13",
+                "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps(
+                    {"error": "点击「文件夹」按钮后未出现已填充的文件夹菜单(AXMenu)"},
+                    ensure_ascii=False,
+                ),
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--wait-slot", "60", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertNotIn("fresh_fallback=reuse", p.stderr)
+        self.assertNotIn("进入等待队列", p.stderr)
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 2, dispatches)
+        self.assertTrue(all(r["fresh"] and r["allow_folder_menu"] for r in dispatches))
+
+    def test_fresh_folder_menu_fails_after_retry_prunes_ghost_idle_slots_without_queuing(self):
+        """--fresh 重试仍报文件夹菜单未出现并触发 fresh_fallback=reuse，池内仅剩 3 个幽灵 idle 槽时：清掉幽灵记录且绝不落入 60 分钟假空闲排队。"""
+        mount = os.path.realpath(str(self.parent_a))
+        ghosts = [
+            "sidebar.conversation.c_290a97aca36379e0",
+            "sidebar.conversation.c_3fc23e6f71ad2610",
+            "sidebar.conversation.c_4633af52e8b3b781",
+        ]
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                gid: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0 + i, "last_done": True, "last_outcome": "done",
+                }
+                for i, gid in enumerate(ghosts)
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1, 2]),
+                "FAKE_DISPATCH_FAIL_CODE": "13",
+                "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps(
+                    {"error": "点击「文件夹」按钮后未出现已填充的文件夹菜单(AXMenu)"},
+                    ensure_ascii=False,
+                ),
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({gid: "not_found" for gid in ghosts}),
+                "GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC": "0.1",
+                "GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC": "0.1",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+            },
+        )
+        t0 = time.monotonic()
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--fresh", "--wait-slot", "60", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        self.assertLess(elapsed, 15.0, f"幽灵槽清空后不应落入 60 分钟空等排队，实际耗时 {elapsed:.1f}s")
+        self.assertIn("fresh_fallback=reuse", p.stderr)
+        self.assertNotIn("进入等待队列", p.stderr)
+        self.assertIn("不进入空等排队", p.stderr)
+
+        pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
+        for gid in ghosts:
+            self.assertNotIn(gid, pool_after, f"fresh_fallback=reuse 预检必须清除幽灵池记录 {gid}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

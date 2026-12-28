@@ -2152,47 +2152,68 @@ func withBackgroundFolderMenu<T>(
     _ axApp: AXUIElement,
     _ handler: (AXUIElement, [AXUIElement]) -> (result: T, keepOpenForOpenPanel: Bool)
 ) -> (ok: Bool, value: T?, error: String?) {
-    guard let mw = getMainWindow(axApp) else {
+    guard getMainWindow(axApp) != nil else {
         return (false, nil, "未找到 Gemini 主窗口")
-    }
-    guard let folderBtn = findFolderButton(mw) else {
-        return (false, nil, "未在任务模式界面找到「文件夹」按钮")
-    }
-
-    let sem = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .userInteractive).async {
-        AXUIElementSetMessagingTimeout(folderBtn, kFolderMenuPressTimeoutSec)
-        _ = AXUIElementPerformAction(folderBtn, kAXPressAction as CFString)
-        sem.signal()
     }
 
     var foundMenu: AXUIElement? = nil
     var items: [AXUIElement] = []
-    let appeared = waitUntil(timeoutSec: kFolderMenuAppearTimeoutSec, intervalMs: kMenuPollIntervalMs) {
-        guard let w = getMainWindow(axApp) else { return false }
-        var menus: [AXUIElement] = []
-        axFindAll(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
-        for m in menus {
-            var curItems: [AXUIElement] = []
-            axFindAll(m, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &curItems)
-            let hasFolderContent = curItems.contains { it in
-                !axString(it, kAXValueAttribute).isEmpty || axString(it, "AXIdentifier") == "performAction"
-            }
-            if hasFolderContent {
-                foundMenu = m
-                items = curItems
-                return true
-            }
-        }
-        return false
-    }
+    var activeSem: DispatchSemaphore? = nil
+    var sawFolderBtn = false
 
-    guard appeared, let menu = foundMenu else {
+    for attempt in 0..<2 {
+        if attempt > 0 {
+            usleep(400_000)
+        }
+        guard let mw = getMainWindow(axApp) else {
+            return (false, nil, "未找到 Gemini 主窗口")
+        }
+        guard let folderBtn = findFolderButton(mw) else {
+            continue
+        }
+        sawFolderBtn = true
+
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            AXUIElementSetMessagingTimeout(folderBtn, kFolderMenuPressTimeoutSec)
+            _ = AXUIElementPerformAction(folderBtn, kAXPressAction as CFString)
+            sem.signal()
+        }
+
+        let appeared = waitUntil(timeoutSec: kFolderMenuAppearTimeoutSec, intervalMs: kMenuPollIntervalMs) {
+            guard let w = getMainWindow(axApp) else { return false }
+            var menus: [AXUIElement] = []
+            axFindAll(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+            for m in menus {
+                var curItems: [AXUIElement] = []
+                axFindAll(m, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &curItems)
+                let hasFolderContent = curItems.contains { it in
+                    !axString(it, kAXValueAttribute).isEmpty || axString(it, "AXIdentifier") == "performAction"
+                }
+                if hasFolderContent {
+                    foundMenu = m
+                    items = curItems
+                    return true
+                }
+            }
+            return false
+        }
+
+        if appeared, foundMenu != nil {
+            activeSem = sem
+            break
+        }
         if let w = getMainWindow(axApp),
            let staleMenu = axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
             axCancel(staleMenu)
         }
         _ = sem.wait(timeout: .now() + kMenuCloseWaitSec)
+    }
+
+    if !sawFolderBtn {
+        return (false, nil, "未在任务模式界面找到「文件夹」按钮")
+    }
+    guard let menu = foundMenu, let sem = activeSem else {
         return (false, nil, "点击「文件夹」按钮后未出现已填充的文件夹菜单(AXMenu)")
     }
 
