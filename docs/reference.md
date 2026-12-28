@@ -21,8 +21,9 @@ gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
 
-# 状态观测与排查
+# 状态观测、备份清理与排查
 gemini-app-run status [--all]
+gemini-app-run gc-backups [--dry-run] [--json]
 gemini-app-run check
 gemini-app-run dump
 gemini-app-run dismiss-backup-prompt
@@ -50,7 +51,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `10` | 缺少辅助功能权限 | 在「系统设置 → 隐私与安全性 → 辅助功能」勾选宿主应用与 `gemini-ax-helper`（macOS 27.3+ 支持在「系统与 App 保护覆盖」中仅限定授权给 `Gemini.app`；升级过的应用先 `-` 删再 `+` 加） |
 | `11` | Gemini.app 不可用 | 未安装 `/Applications/Gemini.app` 或无法打开主窗口 |
 | `12` | 会话或任务模式异常 | 无法新建对话或切换任务模式；`--fresh` 遇此错误会自动退避 5~10 秒重试 1 次，仍失败时自动退回复用空闲槽（`fresh_fallback=reuse`） |
-| `13` | 目录未连、无空闲槽或派发超时 | 目录未连接时先在 Gemini App 添加父目录；无空闲槽时默认按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
+| `13` | 目录未连、无空闲槽或派发超时 | 遇未连接目录时先零弹窗自动执行 `connect-folder` 写入书签并在空闲时后台重载菜单，仍失败才返回 `13`；无空闲槽时默认按 FCFS 排队等待 `--wait-slot`（默认 30 分钟，每 60 秒打印心跳），超时报「等待 N 分钟无空闲槽」；派发超时/缺 `conv_id` 会先按 `task_id` 回查侧边栏尝试恢复，确认未启动才退 `13` 并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` |
 | `14` | 发送提示词失败 | 后台写入 `AXValue` 或点击发送按钮失败 |
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |
@@ -86,7 +87,7 @@ bash uninstall.sh [--dry-run] [--all]
 | :--- | :--- | :--- |
 | `GEMINIDOCK_DIR` | `~/.local/share/geminidock` | 安装根目录 |
 | `GEMINI_APP_RUN_BIN` | `<脚本目录>/gemini-app-run` | 覆盖 `mcp_server.py` 调用的 CLI 路径 |
-| `GEMINI_APP_RUN_STATE_DIR` | `/tmp/gemini-app-run-state` | 任务状态、派发公平锁（`dispatch.lock`）与槽位池（`conv_pool.json`）目录 |
+| `GEMINI_APP_RUN_STATE_DIR` | `/tmp/gemini-app-run-state` | 任务状态、派发公平锁（`dispatch.lock`）、槽位池（`conv_pool.json`）、待清备份队列（`pending_backup_cleanups.json`）与自动放行日志（`auto-approve.log`）目录 |
 | `GEMINI_APP_RUN_HELPER_BIN` | `<脚本目录>/gemini-ax-helper` | 覆盖原生 Swift 助手路径（测试用） |
 | `GEMINI_APP_RUN_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | 覆盖 Gemini App 配置 plist 路径（测试用） |
 | `GEMINI_APP_RUN_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | 覆盖 Gemini App 当前账号配置文件路径（多账号解析与测试用） |
@@ -99,6 +100,8 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | `--wait-slot 0` 模式下显式启用时，派发遇 `pool_all_busy` 的最大重试次数 |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
+| `GEMINI_APP_RUN_CLEANUP_BACKUP` | `1` | 设为 `0`/`false`/`no`/`off` 关闭会话完成后自动整删 `backup/` 目录（兼容旧变量 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB`） |
+| `GEMINI_APP_RUN_CONNECT_RELOAD` | `1` | `connect-folder` 新写入书签且 Gemini.app 空闲无草稿时是否自动后台重载菜单（有在跑任务绝不重启；设为 `0` 关闭） |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
 | `GEMINIDOCK_COLAB_CLI_BIN` | `~/.local/share/geminidock/colab-mcp/.cli-venv/bin/colab` | 覆盖 `colab_mcp_bridge.py` 调用的官方无头 `google-colab-cli` 路径 |
 | `GEMINIDOCK_COLAB_AUTH` | `oauth2` | 无头 `google-colab-cli` 鉴权方式（`oauth2` 钥匙串默认，或 `adc`） |
