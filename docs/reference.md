@@ -57,6 +57,8 @@ bash uninstall.sh [--dry-run] [--all]
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |
 | `17` | 等待人工确认超时 | 检查对应 Gemini App 对话是否存在未自动放行的确认卡片 |
+| `18` | 追问目标会话不健康 | `EXIT_CODE_CONV_UNHEALTHY`：追问目标会话在跑、需要注意或找不到，提示改用新派 |
+| `19` | 会话持续失联 | `EXIT_CODE_CONV_LOST`：对话在侧栏持续找不到超过 `CONV_LOST_THRESHOLD_SEC`（默认 `600` 秒）且任务文件无动静 |
 | `124` | 总超时 | 调大 `--timeout`，或读 `result.md` 后用 `--conv-id` 续跑 |
 | `130` | 中断退出 | 收到 `SIGINT` / `SIGTERM` |
 
