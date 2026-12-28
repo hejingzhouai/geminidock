@@ -22,10 +22,12 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import itertools
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -45,8 +47,11 @@ HELPER_SRC = SCRIPT_DIR / "ax_helper.swift"
 HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_HELPER_BIN", str(SCRIPT_DIR / "gemini-ax-helper")))
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
 TASKS_DIR = STATE_DIR / "tasks"
+TASK_ID_LOCK_FILE = STATE_DIR / "task_id.lock"
+TASK_ID_REGISTRY_DIR = STATE_DIR / "task_ids"
 LOCK_FILE = STATE_DIR / "dispatch.lock"
 LOCK_QUEUE_DIR = STATE_DIR / "lock_queue"
+SLOT_QUEUE_DIR = STATE_DIR / "slot_queue"
 LOCK_HOLD_LOG_FILE = STATE_DIR / "lock_hold.jsonl"
 HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 APP_HEALTH_STATE_FILE = STATE_DIR / "app_health.json"
@@ -92,9 +97,19 @@ MAX_CONTINUE_SEND_FAILS = 3
 MAX_LIVE_CONV_CHECKS = 3  # 依据: 12-11 17:40 实测池里 73 个空闲对话逐个 conv-status(每个 10-35 秒)占着派发锁 30 分钟,堵住 10 件派发;找到 1 个健康的就停,最多查 3 个,都不行改开新对话
 # 依据: 任务书约定续跑或派发连续发送失败后最多改开新对话重派 1 次，避免无限开新对话刷屏
 MAX_REDISPATCH_NEW_CONV = 1
+# 依据: 新开对话遇到退出码 12 或未拿到 conv_id 时退避 5~10 秒自动重试 1 次
+MAX_FRESH_RETRIES = 1
+FRESH_RETRY_BACKOFF_MIN_SEC = 5.0
+FRESH_RETRY_BACKOFF_MAX_SEC = 10.0
 # 依据: Issue #10 — pool_all_busy 时限制最大重试次数与退避间隔，避免在 480s 内每 2 秒狂点侧边栏
 DEFAULT_MAX_POOL_BUSY_RETRIES = 3
 DEFAULT_POOL_BUSY_RETRY_WAIT_SECS = 10.0
+# 依据: 无空闲可复用槽位且不允许建槽时，默认按 FCFS 排队最多等 30 分钟；0 表示旧行为立刻失败
+DEFAULT_WAIT_SLOT_MIN = 30.0
+WAIT_SLOT_HEARTBEAT_SEC = 60.0
+WAIT_SLOT_POLL_SEC = 2.0
+MIN_WAIT_SLOT_TEST_SEC = 0.05
+SLOT_TICKET_GRACE_SEC = 0.5
 
 
 def get_max_pool_busy_retries() -> int:
@@ -115,6 +130,58 @@ def get_pool_busy_retry_wait_sec() -> float:
         except ValueError:
             pass
     return DEFAULT_POOL_BUSY_RETRY_WAIT_SECS
+
+
+def get_wait_slot_min(args=None) -> float:
+    if args is not None and getattr(args, "wait_slot", None) is not None:
+        return float(args.wait_slot)
+    raw = os.environ.get("GEMINI_APP_RUN_WAIT_SLOT_MIN", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_WAIT_SLOT_MIN
+
+
+def get_wait_slot_heartbeat_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_WAIT_SLOT_HEARTBEAT_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_WAIT_SLOT_TEST_SEC, float(raw))
+        except ValueError:
+            pass
+    return WAIT_SLOT_HEARTBEAT_SEC
+
+
+def get_wait_slot_poll_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_WAIT_SLOT_POLL_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_WAIT_SLOT_TEST_SEC, float(raw))
+        except ValueError:
+            pass
+    return WAIT_SLOT_POLL_SEC
+
+
+def _fmt_wait_minutes(minutes: float) -> str:
+    if float(minutes).is_integer():
+        return str(int(minutes))
+    return f"{minutes:g}"
+
+
+def get_fresh_retry_backoff_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return random.uniform(FRESH_RETRY_BACKOFF_MIN_SEC, FRESH_RETRY_BACKOFF_MAX_SEC)
 
 
 # ax_helper 在 code 11 等窗口/锁屏失败场景返回的诊断字段，派发或建槽失败时须透传至任务状态与错误日志便于排障
@@ -207,8 +274,8 @@ LOCK_TICKET_GRACE_SEC = 0.5
 LOCK_BUSY_ALERT_SEC = 300.0
 # 依据: 允许单元测试通过环境变量调低连续锁忙告警阈值，防止 0 或负数误触发
 MIN_LOCK_BUSY_ALERT_SEC = 0.2
-# 依据: 任务书约定每个挂载目录最多保留 3 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏），防止池膨胀拖慢派发
-MAX_IDLE_CONVS_PER_MOUNT = 3
+# 依据: 多 Agent 并发派活时 3 个不够，每个挂载目录默认最多保留 6 个空闲对话（GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖），多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）
+MAX_IDLE_CONVS_PER_MOUNT = 6
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
@@ -219,8 +286,12 @@ HELPER_METRICS_KEEP_LINES = 100
 SLOW_CONV_STATUS_WINDOW = 5
 # 依据: 12-11 20:35 重启后实测 conv-status 正常约 3.1s，28h 卡顿期实测 25s；取 15.0s（正常约 5 倍、卡顿 60%）作为中位数慢阈值
 SLOW_CONV_STATUS_MEDIAN_SEC = 15.0
-# 依据: 12-11 20:1x 实测卡顿期派发 helper 150s 仍超时；连续 2 次 dispatch 超时说明 App AX 已卡死，立即重启恢复
+# 依据: 12-11 20:1x 实测卡顿期派发 helper 150s 仍超时；连续 2 次真实 dispatch 超时说明 App AX 已卡死，立即重启恢复
 SLOW_DISPATCH_TIMEOUT_STREAK = 2
+# 依据: 连续 dispatch 超时计数仅在最近 30 分钟(1800s)时效窗口内生效，过期超时记录不累计误触发自动重启
+DISPATCH_TIMEOUT_STREAK_WINDOW_SEC = 1800.0
+# 依据: 允许单元测试通过环境变量调低 dispatch 超时窗口，防止 0 或负数误触发
+MIN_DISPATCH_TIMEOUT_WINDOW_SEC = 0.1
 # 依据: 两次自动重启间隔下限 30 分钟(1800s)；12-11 实测重启后正常可持续数小时，既防反复重启抖动又能在半小时内兜底再次卡死
 APP_RESTART_COOLDOWN_SEC = 1800.0
 # 依据: 允许单元测试通过环境变量调低重启冷却时间，防止 0 或负数误触发
@@ -484,7 +555,25 @@ def is_auto_restart_enabled() -> bool:
     return True
 
 
-def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bool, code: int) -> None:
+def get_dispatch_timeout_streak_window_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_DISPATCH_TIMEOUT_WINDOW_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_DISPATCH_TIMEOUT_WINDOW_SEC, float(raw))
+        except ValueError:
+            pass
+    return DISPATCH_TIMEOUT_STREAK_WINDOW_SEC
+
+
+def record_helper_metric(
+    subcmd: str,
+    duration_sec: float,
+    ok: bool,
+    timeout: bool,
+    code: int,
+    *,
+    custom_timeout: bool = False,
+) -> None:
     """将 conv-status / dispatch 的调用耗时追加记入滚动文件 helper_metrics.jsonl。"""
     if subcmd not in ("conv-status", "dispatch"):
         return
@@ -497,6 +586,7 @@ def record_helper_metric(subcmd: str, duration_sec: float, ok: bool, timeout: bo
             "ok": bool(ok),
             "timeout": bool(timeout),
             "code": int(code),
+            "custom_timeout": bool(custom_timeout),
         }
         with open(HELPER_METRICS_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -560,11 +650,12 @@ def evaluate_app_slow(
     metrics: list[dict] | None = None,
     *,
     since_ts: float | None = None,
+    now_ts: float | None = None,
 ) -> tuple[bool, str, dict]:
     """根据最近 helper 调用耗时判定 Gemini App 是否变慢。
     判据：
     1) 最近 SLOW_CONV_STATUS_WINDOW(5) 次 conv-status 耗时中位数 > SLOW_CONV_STATUS_MEDIAN_SEC(15.0s)
-    2) 连续 SLOW_DISPATCH_TIMEOUT_STREAK(2) 次 dispatch 超时
+    2) 时效窗口内连续 SLOW_DISPATCH_TIMEOUT_STREAK(2) 次真实 dispatch 超时（人为改小超时不计入，任一成功派发即清零，过期不算）
     """
     if metrics is None:
         if since_ts is None:
@@ -574,7 +665,7 @@ def evaluate_app_slow(
     cs_samples = [
         float(m.get("duration_sec") or 0.0)
         for m in metrics
-        if m.get("subcmd") == "conv-status"
+        if m.get("subcmd") == "conv-status" and not m.get("custom_timeout")
     ]
     recent_cs = cs_samples[-SLOW_CONV_STATUS_WINDOW:]
     cs_median = statistics.median(recent_cs) if recent_cs else 0.0
@@ -590,15 +681,27 @@ def evaluate_app_slow(
             },
         )
 
-    dp_samples = [m for m in metrics if m.get("subcmd") == "dispatch"]
-    recent_dp = dp_samples[-SLOW_DISPATCH_TIMEOUT_STREAK:]
-    if len(recent_dp) >= SLOW_DISPATCH_TIMEOUT_STREAK and all(bool(m.get("timeout")) for m in recent_dp):
+    now = time.time() if now_ts is None else float(now_ts)
+    streak_cutoff = now - get_dispatch_timeout_streak_window_sec()
+    dp_samples = [m for m in metrics if m.get("subcmd") == "dispatch" and not m.get("custom_timeout")]
+    timeout_streak = 0
+    for m in reversed(dp_samples):
+        if bool(m.get("ok")) and not bool(m.get("timeout")):
+            break
+        if bool(m.get("timeout")):
+            ts_val = float(m.get("ts") or 0.0)
+            if ts_val > 0.0 and ts_val < streak_cutoff:
+                break
+            timeout_streak += 1
+        else:
+            break
+    if timeout_streak >= SLOW_DISPATCH_TIMEOUT_STREAK:
         return (
             True,
-            f"连续 {len(recent_dp)} 次 dispatch 超时",
+            f"连续 {timeout_streak} 次 dispatch 超时",
             {
                 "reason_type": "dispatch_timeout_streak",
-                "timeout_streak": len(recent_dp),
+                "timeout_streak": timeout_streak,
                 "conv_status_median_sec": round(cs_median, 2),
                 "sample_count": len(recent_cs),
             },
@@ -610,6 +713,7 @@ def evaluate_app_slow(
         {
             "conv_status_median_sec": round(cs_median, 2),
             "sample_count": len(recent_cs),
+            "timeout_streak": timeout_streak,
         },
     )
 
@@ -891,12 +995,27 @@ def maybe_auto_restart_gemini_app_locked(
     if last_ts > 0.0 and (now - last_ts) < cooldown:
         return False, {"skipped": "cooldown", "remaining_sec": round(cooldown - (now - last_ts), 1)}
 
-    is_slow, slow_reason, details = evaluate_app_slow(since_ts=last_ts)
+    is_slow, slow_reason, details = evaluate_app_slow(since_ts=last_ts, now_ts=now)
     reason = ""
     before_timing = ""
     draft_backup_path: Path | None = None
+    busy_cids = [
+        cid for cid, entry in (pool.get("conversations") or {}).items()
+        if isinstance(entry, dict) and entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0))
+    ]
     if is_slow:
         reason = slow_reason
+        if busy_cids:
+            eprint(
+                f"[gemini-app-run] 检测到 Gemini App 异常（{reason}），但当前有 {len(busy_cids)} 个 busy 会话正在生成，"
+                f"禁止自动重启 App 以免打断在跑任务。"
+            )
+            return False, {
+                "skipped": "busy_convs",
+                "busy_abort": True,
+                "reason": reason,
+                "busy_count": len(busy_cids),
+            }
         if details.get("reason_type") == "conv_status_slow":
             before_timing = f"conv-status 中位数 {details['conv_status_median_sec']:.1f}s"
         else:
@@ -909,7 +1028,7 @@ def maybe_auto_restart_gemini_app_locked(
     else:
         uptime_sec = get_gemini_app_uptime_sec()
         max_uptime = get_app_max_uptime_sec()
-        if uptime_sec is not None and uptime_sec >= max_uptime and not has_busy_pool_convs(pool):
+        if uptime_sec is not None and uptime_sec >= max_uptime and not busy_cids:
             has_draft, draft_len, _ = inspect_composer_draft(include_text=False)
             if has_draft:
                 eprint(f"[gemini-app-run] 跳过主动预防重启：检测到 Gemini 输入框存在未发送草稿（{draft_len} 字），待发送或清空后再重启。")
@@ -922,10 +1041,6 @@ def maybe_auto_restart_gemini_app_locked(
         else:
             return False, {"skipped": "healthy"}
 
-    busy_cids = [
-        cid for cid, entry in (pool.get("conversations") or {}).items()
-        if isinstance(entry, dict) and entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0))
-    ]
     probe_cid = busy_cids[0] if busy_cids else ""
     eprint(f"[gemini-app-run] 触发 Gemini App 自动重启（入口={trigger}）：{reason}")
     ok, after_timing, elapsed = restart_gemini_app_process(probe_conv_id=probe_cid)
@@ -1138,6 +1253,131 @@ def fair_lock(
             pass
 
 
+def _slot_queue_dir_for_mount(mount_dir: str) -> Path:
+    canon = os.path.realpath(mount_dir) if mount_dir else "default"
+    digest = hashlib.sha1(canon.encode("utf-8")).hexdigest()[:12]
+    return SLOT_QUEUE_DIR / digest
+
+
+def _parse_slot_ticket_pid(ticket_name: str) -> int:
+    if not ticket_name.endswith(".ticket"):
+        return 0
+    parts = ticket_name[:-7].split("_")
+    if len(parts) < 3:
+        return 0
+    try:
+        return int(parts[1])
+    except ValueError:
+        return 0
+
+
+def _list_live_slot_tickets(queue_dir: Path, now_ts: float) -> list[Path]:
+    """返回按入队时间排序的存活等槽票据，并清理已死进程的残留票据。"""
+    if not queue_dir.exists():
+        return []
+    live: list[Path] = []
+    try:
+        candidates = sorted(queue_dir.glob("*.ticket"), key=lambda p: p.name)
+    except OSError:
+        return []
+    for p in candidates:
+        t_pid = _parse_slot_ticket_pid(p.name)
+        if t_pid > 0 and not pid_alive(t_pid):
+            try:
+                st = p.stat()
+                if (now_ts - st.st_mtime) >= SLOT_TICKET_GRACE_SEC:
+                    p.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+        live.append(p)
+    return live
+
+
+def _has_other_live_slot_waiters(mount_dir: str) -> bool:
+    qdir = _slot_queue_dir_for_mount(mount_dir)
+    my_pid = os.getpid()
+    for p in _list_live_slot_tickets(qdir, time.time()):
+        if _parse_slot_ticket_pid(p.name) != my_pid:
+            return True
+    return False
+
+
+class _SlotWaitTicket:
+    """按挂载目录隔离的 FCFS 等槽票据，复用与 LOCK_QUEUE_DIR 同款的原子票据文件机制。"""
+
+    def __init__(self, mount_dir: str, task_id: str = ""):
+        self.mount_dir = mount_dir
+        self.task_id = task_id
+        self.queue_dir = _slot_queue_dir_for_mount(mount_dir)
+        self.ticket_name = ""
+        self.ticket_path: Path | None = None
+        self.entered_ts: float = 0.0
+
+    def enter(self) -> int:
+        if self.ticket_path is not None and self.ticket_path.exists():
+            return self.position()
+        ensure_state_dirs()
+        self.queue_dir.mkdir(parents=True, exist_ok=True)
+        seq = next(_TICKET_SEQ)
+        self.entered_ts = time.time()
+        self.ticket_name = f"{time.time_ns():019d}_{os.getpid()}_{seq:06d}.ticket"
+        self.ticket_path = self.queue_dir / self.ticket_name
+        tmp_ticket = self.queue_dir / f".{self.ticket_name}.{os.getpid()}.tmp"
+        payload = f"{os.getpid()} {self.task_id}\n"
+        try:
+            tmp_ticket.write_text(payload, encoding="utf-8")
+            os.replace(tmp_ticket, self.ticket_path)
+        except OSError:
+            tmp_ticket.unlink(missing_ok=True)
+            try:
+                self.ticket_path.write_text(payload, encoding="utf-8")
+            except OSError:
+                pass
+        return self.position()
+
+    def position(self) -> int:
+        if not self.ticket_name:
+            return 1
+        live = _list_live_slot_tickets(self.queue_dir, time.time())
+        for idx, p in enumerate(live, start=1):
+            if p.name == self.ticket_name:
+                return idx
+        return 1
+
+    def leave(self) -> None:
+        if self.ticket_path is not None:
+            try:
+                self.ticket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.ticket_path = None
+            self.ticket_name = ""
+
+
+def _mount_has_busy_or_reserved_slots(pool: dict, mount_dir: str) -> bool:
+    """判断 conv_pool.json 中该挂载目录是否存在活跃忙碌或保留期内的槽位。"""
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    if not mount_canon:
+        return False
+    now = time.time()
+    for entry in (pool.get("conversations") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
+        if emount != mount_canon:
+            continue
+        bpid = int(entry.get("busy_pid") or 0)
+        if entry.get("status") == "busy" and pid_alive(bpid):
+            return True
+        try:
+            if float(entry.get("reserved_until") or 0.0) > now:
+                return True
+        except (ValueError, TypeError):
+            pass
+    return False
+
+
 def acquire_dispatch_lock(lf, deadline_ts: float) -> bool:
     """带截止时间的非阻塞轮询获取 dispatch.lock，超时返回 False，避免长期卡在 dispatching。"""
     while True:
@@ -1151,6 +1391,28 @@ def acquire_dispatch_lock(lf, deadline_ts: float) -> bool:
             time.sleep(min(LOCK_POLL_INTERVAL_SEC, remaining))
 
 
+def _is_custom_short_timeout(subcmd: str, effective_timeout: float) -> bool:
+    """判断本次 helper 调用是否因人为/环境变量改小超时而缩短（测试/人为超时不计入 App 卡死重启计数）。"""
+    if subcmd == "dispatch":
+        if effective_timeout < HELPER_CALL_TIMEOUT_SEC:
+            return True
+        for env_key, default_val in (
+            ("GEMINI_APP_RUN_HELPER_TIMEOUT_SEC", HELPER_CALL_TIMEOUT_SEC),
+            ("GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC", DISPATCH_TIMEOUT_SEC),
+        ):
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                try:
+                    if float(raw) < default_val:
+                        return True
+                except ValueError:
+                    pass
+    elif subcmd == "conv-status":
+        if effective_timeout < HELPER_CONV_STATUS_TIMEOUT_SEC:
+            return True
+    return False
+
+
 def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[int, dict]:
     helper = ensure_helper_binary()
     if timeout_sec is not None:
@@ -1160,12 +1422,20 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
     else:
         effective_timeout = get_helper_call_timeout_sec()
     subcmd = args[0] if args else "helper"
+    custom_short = _is_custom_short_timeout(subcmd, effective_timeout)
     t0 = time.monotonic()
     try:
         res = subprocess.run([str(helper)] + args, capture_output=True, text=True, timeout=effective_timeout)
     except subprocess.TimeoutExpired:
         elapsed = max(0.0, time.monotonic() - t0)
-        record_helper_metric(subcmd=subcmd, duration_sec=elapsed, ok=False, timeout=True, code=13)
+        record_helper_metric(
+            subcmd=subcmd,
+            duration_sec=elapsed,
+            ok=False,
+            timeout=True,
+            code=13,
+            custom_timeout=custom_short,
+        )
         return 13, {
             "ok": False,
             "code": 13,
@@ -1196,25 +1466,86 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
         ok=(res.returncode == 0 and bool(data.get("ok"))),
         timeout=bool(data.get("timeout")),
         code=res.returncode,
+        custom_timeout=custom_short,
     )
     return res.returncode, data
 
 
+def _existing_task_ids_for_prefix(prefix: str) -> set[str]:
+    """收集 TASKS_DIR 与 TASK_ID_REGISTRY_DIR 中以 prefix 开头的已用 task_id，确保跨目录全局唯一。"""
+    taken: set[str] = set()
+    if TASK_ID_REGISTRY_DIR.is_dir():
+        try:
+            for p in TASK_ID_REGISTRY_DIR.glob(f"{prefix}*.id"):
+                taken.add(p.stem)
+        except OSError:
+            pass
+    if TASKS_DIR.is_dir():
+        try:
+            for p in TASKS_DIR.glob(f"{prefix}*.json"):
+                stem = p.stem
+                taken.add(stem)
+                if "-" in stem:
+                    head, tail = stem.rsplit("-", 1)
+                    if tail.isdigit():
+                        taken.add(head)
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("task_id"):
+                        taken.add(str(data["task_id"]))
+                except Exception:
+                    pass
+        except OSError:
+            pass
+    return taken
+
+
 def create_task_dir(project_dir: Path) -> tuple[str, Path]:
-    """原子创建 .gemini-task/<task_id> 目录，避免同秒并发触发 FileExistsError。"""
-    base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    """加全局锁并校验全目录已用任务记录，原子分配全局唯一 task_id 并创建 .gemini-task/<task_id>。"""
+    ensure_state_dirs()
+    TASK_ID_REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
     task_root = project_dir / ".gemini-task"
     task_root.mkdir(parents=True, exist_ok=True)
-    candidate = base
-    idx = 1
-    while True:
-        task_dir = task_root / candidate
+    with open(TASK_ID_LOCK_FILE, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            task_dir.mkdir(parents=False, exist_ok=False)
-            return candidate, task_dir
-        except FileExistsError:
-            candidate = f"{base}-{idx:02d}"
-            idx += 1
+            base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            taken = _existing_task_ids_for_prefix(base)
+            candidate = base
+            idx = 1
+            while True:
+                task_dir = task_root / candidate
+                reg_file = TASK_ID_REGISTRY_DIR / f"{candidate}.id"
+                if candidate in taken or reg_file.exists() or task_dir.exists():
+                    candidate = f"{base}-{idx:02d}"
+                    idx += 1
+                    continue
+                try:
+                    task_dir.mkdir(parents=False, exist_ok=False)
+                except FileExistsError:
+                    candidate = f"{base}-{idx:02d}"
+                    idx += 1
+                    continue
+                try:
+                    fd = os.open(str(reg_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                    with os.fdopen(fd, "w", encoding="utf-8") as rf:
+                        rf.write(f"{os.getpid()} {project_dir}\n")
+                except FileExistsError:
+                    try:
+                        task_dir.rmdir()
+                    except OSError:
+                        pass
+                    candidate = f"{base}-{idx:02d}"
+                    idx += 1
+                    continue
+                except OSError:
+                    pass
+                return candidate, task_dir
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
@@ -1722,6 +2053,75 @@ def filter_preferred_convs_live(
     return filtered, sorted(excluded_set), pool_dirty
 
 
+# 依据: Gemini.app 任务模式会在 ~/.gemini/tasks/users/<alias>/<conv>/backup/ 对挂载目录做 APFS 克隆，任务结束后清理 *.db/*.db-wal/*.db-shm 防库写入后旧块撑爆磁盘
+BACKUP_DB_CLEANUP_SUFFIXES = (".db", ".db-wal", ".db-shm")
+BACKUP_DB_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def get_gemini_tasks_base_dir() -> Path:
+    raw = os.environ.get("GEMINI_APP_RUN_TASKS_BASE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".gemini" / "tasks"
+
+
+def cleanup_conv_backup_db_files(conv_id: str, user_alias: str = "") -> tuple[int, int]:
+    """任务结束（done/failed/abandoned/cancelled）后自动删除该会话 backup/ 下的 *.db/*.db-wal/*.db-shm（仅删数据库文件，不跟软链，不删其他文件）。"""
+    if os.environ.get("GEMINI_APP_RUN_CLEANUP_BACKUP_DB", "1").strip().lower() in ("0", "false", "no", "off"):
+        return 0, 0
+    cid = (conv_id or "").strip()
+    if cid.startswith("sidebar.conversation."):
+        cid = cid[len("sidebar.conversation."):]
+    if not cid or ".." in cid or not BACKUP_DB_CONV_ID_RE.match(cid):
+        return 0, 0
+
+    users_root = get_gemini_tasks_base_dir() / "users"
+    if not users_root.is_dir():
+        return 0, 0
+
+    backup_dirs: list[Path] = []
+    alias_clean = (user_alias or "").strip()
+    if alias_clean and "/" not in alias_clean and ".." not in alias_clean:
+        cand = users_root / alias_clean / cid / "backup"
+        if cand.is_dir() and not cand.is_symlink():
+            backup_dirs.append(cand)
+    if not backup_dirs:
+        try:
+            for user_dir in sorted(users_root.iterdir()):
+                if not user_dir.is_dir() or user_dir.is_symlink():
+                    continue
+                cand = user_dir / cid / "backup"
+                if cand.is_dir() and not cand.is_symlink():
+                    backup_dirs.append(cand)
+        except OSError:
+            return 0, 0
+
+    removed_count = 0
+    removed_bytes = 0
+    for bdir in backup_dirs:
+        try:
+            for dirpath, _dirnames, filenames in os.walk(str(bdir), followlinks=False):
+                for fname in filenames:
+                    if not fname.lower().endswith(BACKUP_DB_CLEANUP_SUFFIXES):
+                        continue
+                    fpath = Path(dirpath) / fname
+                    try:
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
+                        sz = fpath.stat().st_size
+                        fpath.unlink()
+                        removed_count += 1
+                        removed_bytes += sz
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    if removed_count > 0:
+        mb = removed_bytes / (1024.0 * 1024.0)
+        eprint(f"[gemini-app-run] 已清理会话 {cid} backup/ 下 {removed_count} 个数据库克隆备份（约 {mb:.1f} MB，其余文件保留）。")
+    return removed_count, removed_bytes
+
+
 def release_pool_lease(
     conv_id: str | None,
     owner_pid: int,
@@ -1978,6 +2378,60 @@ def try_check_conv_status_nonblocking(conv_id: str, *, allow_tool: bool = False)
             argv.append("--allow-tool-confirmation")
         code, data = run_helper_json(argv)
     return (code == 0 and bool(data.get("ok"))), data
+
+
+def recover_task_conv_by_task_id(task_id: str, mount_dir: str = "", timeout_sec: float = 20.0) -> tuple[bool, str, dict]:
+    """派发超时或未拿到 conv_id 时，按 task_id 回查侧边栏确认会话是否已实际启动，避免报失败实则在跑造成迟到写入。"""
+    if not task_id:
+        return False, "", {"ok": False, "error": "empty task_id"}
+    eff_timeout = max(2.0, min(float(timeout_sec), 25.0))
+    cmd = ["find-task-conv", "--task-id", task_id]
+    if mount_dir:
+        cmd += ["--mount-dir", mount_dir]
+    with fair_lock("find-task-conv", LOCK_PRIORITY_HIGH, wait_sec=min(8.0, eff_timeout)) as locked:
+        if not locked:
+            return False, "", {"ok": False, "error": "lock_busy"}
+        rc, data = run_helper_json(cmd, timeout_sec=eff_timeout)
+    if rc == 0 and data.get("ok") and data.get("conv_found") and data.get("conv_id"):
+        return True, str(data["conv_id"]), data
+    return False, "", data
+
+
+def mark_task_abandoned(task_dir: Path, result_path: Path, task_id: str, reason: str, exit_code: int) -> None:
+    """派发确认失败时标记任务目录为 abandoned 并写 result.md 末行 ABANDONED，防迟到写入或误判已完成。"""
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    try:
+        task_dir.mkdir(parents=True, exist_ok=True)
+        abandoned_file = task_dir / ".abandoned"
+        tmp = abandoned_file.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "task_id": task_id,
+                    "abandoned": True,
+                    "abandoned_at": now_iso,
+                    "exit_code": exit_code,
+                    "reason": reason,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(abandoned_file)
+    except OSError:
+        pass
+    try:
+        done_already, _ = check_result_done(result_path)
+        if not done_already:
+            existing = result_path.read_text(encoding="utf-8", errors="replace") if result_path.is_file() else ""
+            tail_lines = [ln.strip() for ln in existing.splitlines() if ln.strip()]
+            if not tail_lines or tail_lines[-1] != "ABANDONED":
+                prefix = (existing.rstrip() + "\n\n") if existing.strip() else ""
+                body = f"{prefix}状态: abandoned\n时间: {now_iso}\n退出码: {exit_code}\n原因: {reason}\n\nABANDONED\n"
+                result_path.write_text(body, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def stop_active_conversation(conv_id: str) -> bool:
@@ -2358,9 +2812,14 @@ def cmd_status(args) -> int:
             elapsed = fmt_duration(now - float(st.get("dispatched_at", st.get("started_ts", now))))
             res_path = Path(st.get("result_path", ""))
             done_flag, detail = check_result_done(res_path) if st.get("result_path") else (False, "")
+            ext_cnt = int(st.get("extended") or 0)
+            ext_note = ""
+            if ext_cnt > 0 and st.get("deadline_ts") and st.get("dispatched_at"):
+                cur_limit_min = round((float(st["deadline_ts"]) - float(st["dispatched_at"])) / 60.0, 1)
+                ext_note = f"(已自动延时{ext_cnt}次->上限{cur_limit_min}分钟)"
             print(
                 f"  - [{st.get('task_id')}] PID={st.get('pid')} 状态={st.get('status')} "
-                f"已跑={elapsed} 超时={st.get('timeout_min')}分钟"
+                f"已跑={elapsed} 超时={st.get('timeout_min')}分钟{ext_note}"
             )
             print(f"    目录: {st.get('dir')} (挂载={st.get('mount_dir') or st.get('dir')})")
             print(f"    结果: {st.get('result_path')} ({'已完成' if done_flag else detail})")
@@ -2398,6 +2857,15 @@ def cmd_run(args) -> int:
         eprint("错误：--timeout 必须大于 0（单位：分钟）")
         return 2
 
+    wait_slot_min = get_wait_slot_min(args)
+    if wait_slot_min < 0:
+        eprint("错误：--wait-slot 不能小于 0（单位：分钟）")
+        return 2
+    wait_slot_sec = wait_slot_min * 60.0
+    wait_slot_label = _fmt_wait_minutes(wait_slot_min)
+    wait_slot_heartbeat_sec = get_wait_slot_heartbeat_sec()
+    wait_slot_poll_sec = get_wait_slot_poll_sec()
+
     allow_open_panel = bool(
         args.allow_open_panel or os.environ.get("GEMINI_APP_RUN_ALLOW_OPEN_PANEL") == "1"
     )
@@ -2415,6 +2883,7 @@ def cmd_run(args) -> int:
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+    active_user_alias = str(res_mount.get("active_user_alias") or os.environ.get("GEMINI_APP_RUN_USER_ALIAS") or "")
 
     try:
         task_id, task_dir = create_task_dir(project_dir)
@@ -2496,10 +2965,13 @@ def cmd_run(args) -> int:
         return 13
 
     leased_conv_id: str | None = None
+    active_slot_ticket: _SlotWaitTicket | None = None
     my_pid = os.getpid()
     def handle_signal(signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if active_slot_ticket is not None:
+            active_slot_ticket.leave()
         not_started = not (leased_conv_id or state.get("conv_id"))
         if signum == signal.SIGTERM and not_started:
             state["status"] = "failed"
@@ -2516,6 +2988,7 @@ def cmd_run(args) -> int:
             sys.exit(13)
         state["stop_verified"] = stop_active_conversation(leased_conv_id or state.get("conv_id", ""))
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="cancelled")
+        cleanup_conv_backup_db_files(leased_conv_id or state.get("conv_id", ""), user_alias=active_user_alias)
         state["status"] = "cancelled"
         state["error"] = f"收到信号 {signum} 中断"
         state["exit_code"] = 130
@@ -2538,9 +3011,72 @@ def cmd_run(args) -> int:
     code = 13
     resp: dict = {}
     redispatch_count = 0
-    force_new_conv = bool(getattr(args, "fresh", False))
+    requested_fresh = bool(getattr(args, "fresh", False))
+    force_new_conv = requested_fresh
+    fresh_fallback = ""
     local_excluded_convs: set[str] = set()
     dispatch_enter_ts: float | None = None
+    dispatch_helper_attempted = False
+    recovery_checked_on_last_attempt = False
+    target_mount_for_wait = mount_dir or str(project_dir)
+
+    def _try_recover_dispatched_task(trigger_reason: str) -> bool:
+        nonlocal code, resp, leased_conv_id, active_slot_ticket, recovery_checked_on_last_attempt
+        if not dispatch_helper_attempted or recovery_checked_on_last_attempt:
+            return False
+        recovery_checked_on_last_attempt = True
+        found, rec_cid, rec_data = recover_task_conv_by_task_id(
+            task_id,
+            mount_dir=target_mount_for_wait,
+            timeout_sec=20.0,
+        )
+        if found and rec_cid:
+            with fair_lock("recover-conv-lease", LOCK_PRIORITY_HIGH, wait_sec=5.0) as r_locked:
+                if r_locked:
+                    pool_rec = load_pool()
+                    reap_dead_pool_leases(pool_rec)
+                    convs_rec = pool_rec.setdefault("conversations", {})
+                    prev_turns_rec = int((convs_rec.get(rec_cid) or {}).get("turns") or 0)
+                    convs_rec[rec_cid] = {
+                        "mount_dir": os.path.realpath(target_mount_for_wait),
+                        "status": "busy",
+                        "busy_pid": my_pid,
+                        "task_id": task_id,
+                        "turns": prev_turns_rec + 1,
+                        "last_used_ts": time.time(),
+                        "last_done": False,
+                        "last_outcome": "running",
+                    }
+                    if conv_title:
+                        convs_rec[rec_cid]["conv_title"] = conv_title
+                    if app_tag:
+                        convs_rec[rec_cid]["app_tag"] = app_tag
+                    save_pool(pool_rec)
+            leased_conv_id = rec_cid
+            if active_slot_ticket is not None:
+                active_slot_ticket.leave()
+                active_slot_ticket = None
+            code = 0
+            resp = {
+                "ok": True,
+                "code": 0,
+                "conv_id": rec_cid,
+                "mount_dir": target_mount_for_wait,
+                "dispatch_mode": "recovered",
+                "recovered_from": trigger_reason,
+            }
+            state["conv_recovered"] = True
+            state["conv_recovered_from"] = trigger_reason
+            eprint(
+                f"[gemini-app-run] 派发异常（{trigger_reason}）后按 task_id={task_id} "
+                f"回查侧边栏命中已启动会话 {rec_cid}，回填 conv_id 并转入正常等待 result.md。"
+            )
+            return True
+        eprint(
+            f"[gemini-app-run] 派发异常（{trigger_reason}）后按 task_id={task_id} "
+            f"回查侧边栏未发现已启动会话（{rec_data.get('message') or rec_data.get('error') or 'not_found'}）。"
+        )
+        return False
     if target_conv_id:
         with fair_lock("followup-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
             if not locked:
@@ -2552,13 +3088,28 @@ def cmd_run(args) -> int:
                 pool = load_pool()
                 if reap_dead_pool_leases(pool):
                     save_pool(pool)
-                restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
-                healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
-                if not healthy:
+                restarted_app, restart_info_fu = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                if restart_info_fu.get("busy_abort"):
+                    code = 13
+                    resp = {
+                        "ok": False,
+                        "code": 13,
+                        "error": (
+                            f"检测到 Gemini App 异常（{restart_info_fu.get('reason')}），但当前有 "
+                            f"{restart_info_fu.get('busy_count', 1)} 个其他任务正在生成，禁止自动重启 App；"
+                            f"本单退出码 13 供调用方重派。"
+                        ),
+                    }
+                    healthy, h_code, h_err, h_data = False, 13, resp["error"], {}
+                else:
+                    if restarted_app:
+                        pool = load_pool()
+                        if reap_dead_pool_leases(pool):
+                            save_pool(pool)
+                    healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
+                if restart_info_fu.get("busy_abort"):
+                    pass
+                elif not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
                     resp.update(extract_ax_lock_diagnostics(h_data))
@@ -2577,6 +3128,8 @@ def cmd_run(args) -> int:
                         ]
                         if effective_model:
                             continue_args += ["--model", effective_model]
+                        dispatch_helper_attempted = True
+                        recovery_checked_on_last_attempt = False
                         c_code, c_resp = run_helper_json(
                             continue_args,
                             timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
@@ -2640,254 +3193,500 @@ def cmd_run(args) -> int:
                             resp.update(extract_ax_lock_diagnostics(c_resp))
     else:
         pool_busy_retries = 0
+        fresh_retry_count = 0
         max_pool_busy_retries = get_max_pool_busy_retries()
         pool_busy_wait_sec = get_pool_busy_retry_wait_sec()
+        explicit_pool_busy_retries_env = bool(os.environ.get("GEMINI_APP_MAX_POOL_BUSY_RETRIES", "").strip())
         gemini_was_running = bool(get_gemini_app_pids())
-        while True:
-            if (pool_busy_retries > 0 or redispatch_count > 0) and gemini_was_running and not get_gemini_app_pids():
-                code = 13
-                resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
-                break
-            if time.time() >= dispatch_deadline_ts:
-                code = 13
-                resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                break
+        slot_wait_started_ts: float | None = None
+        slot_wait_deadline_ts: float | None = None
+        last_slot_heartbeat_ts: float = 0.0
+        slot_waited = False
 
-            # 第 1 步（短锁）：读取会话池并回收死租约，立刻放锁
-            pref_candidates: list[str] = []
-            excl_candidates: list[str] = []
-            with fair_lock("pool-read", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
-                if not locked:
-                    code = 13
-                    resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                    break
-                if dispatch_enter_ts is None:
-                    dispatch_enter_ts = time.time()
-                pool = load_pool()
-                if reap_dead_pool_leases(pool):
-                    save_pool(pool)
-                restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
-                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
-                if force_new_conv:
-                    pref_candidates = []
-                    excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
-
-            # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
-            prechecked_bad: set[str] = set()
-            if not force_new_conv and pref_candidates:
-                checks_done = 0
-                found_healthy = False
-                for cid in pref_candidates:
-                    if found_healthy or checks_done >= MAX_LIVE_CONV_CHECKS:
-                        break
-                    rem = dispatch_deadline_ts - time.time()
-                    if rem <= 0:
-                        break
-                    chk_timeout = min(get_helper_conv_status_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
-                    checks_done += 1
-                    with fair_lock("precheck-conv-status", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_chk:
-                        if not locked_chk:
-                            break
-                        chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
-                        if chk_data.get("timeout"):
-                            prechecked_bad.add(cid)
-                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
-                        elif (
-                            chk_code == 0
-                            and chk_data.get("ok")
-                            and chk_data.get("gemini_running")
-                            and not chk_data.get("conv_found")
-                            and "未能读取" not in str(chk_data.get("message") or "")
-                        ):
-                            prechecked_bad.add(cid)
-                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
-                        elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
-                            if chk_data.get("needs_attention"):
-                                prechecked_bad.add(cid)
-                                p_now = load_pool()
-                                entry = p_now.get("conversations", {}).get(cid)
-                                if isinstance(entry, dict):
-                                    entry["last_done"] = False
-                                    entry["last_outcome"] = "needs_attention"
-                                    save_pool(p_now)
-                                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
-                            elif chk_data.get("in_progress"):
-                                prechecked_bad.add(cid)
-                                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
-                            else:
-                                found_healthy = True
-                        else:
-                            found_healthy = True
-
-            if time.time() >= dispatch_deadline_ts:
-                code = 13
-                resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                break
-
-            # 第 3 步（短锁派发）：重新读池过滤间隙被抢走的会话，--skip-post-wait 把等生成开始移出锁外
-            with fair_lock("dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
-                if not locked:
-                    code = 13
-                    resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                    break
-                pool = load_pool()
-                if reap_dead_pool_leases(pool):
-                    save_pool(pool)
-                restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
-                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
-                if force_new_conv:
-                    preferred_convs = []
-                    excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
-                else:
-                    excluded_set = set(excluded_convs) | set(excl_candidates) | local_excluded_convs | prechecked_bad
-                    preferred_convs = [c for c in preferred_convs if c not in excluded_set]
-                    excluded_convs = sorted(excluded_set)
-
-                rem_dispatch = dispatch_deadline_ts - time.time()
-                if rem_dispatch <= 0:
-                    code = 13
-                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                else:
-                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
-                    if mount_dir:
-                        helper_args += ["--mount-dir", mount_dir]
-                    if effective_model:
-                        helper_args += ["--model", effective_model]
-                    for cid in preferred_convs:
-                        helper_args += ["--preferred-conv", cid]
-                    for cid in excluded_convs:
-                        helper_args += ["--exclude-conv", cid]
-                    if allow_folder_menu or force_new_conv:
-                        helper_args.append("--allow-folder-menu")
-                    if allow_open_panel:
-                        helper_args.append("--allow-open-panel")
-
-                    code, resp = run_helper_json(
-                        helper_args,
-                        timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
-                    )
-                    if code == 0 and resp.get("ok"):
-                        if resp.get("model_tier"):
-                            state["model_tier"] = str(resp.get("model_tier"))
-                            state["model_readable"] = bool(resp.get("model_readable", True))
-                            if resp.get("model_changed"):
-                                eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
-                        cid = resp.get("conv_id") or ""
-                        actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
-                        if cid:
-                            convs = pool.setdefault("conversations", {})
-                            prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
-                            convs[cid] = {
-                                "mount_dir": actual_mount_now,
-                                "status": "busy",
-                                "busy_pid": my_pid,
-                                "task_id": task_id,
-                                "turns": prev_turns + 1,
-                                "last_used_ts": time.time(),
-                                "last_done": False,
-                                "last_outcome": "running",
-                            }
-                            if conv_title:
-                                convs[cid]["conv_title"] = conv_title
-                            if app_tag:
-                                convs[cid]["app_tag"] = app_tag
-                            save_pool(pool)
-                            leased_conv_id = cid
-                            if conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
-                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
-                        bad_cid = resp.get("conv_id") or ""
-                        if bad_cid:
-                            local_excluded_convs.add(bad_cid)
-                            entry = pool.get("conversations", {}).get(bad_cid)
-                            if isinstance(entry, dict):
-                                entry["last_done"] = False
-                                entry["last_outcome"] = "failed"
-                                save_pool(pool)
-                    elif code == 13 and resp.get("invalid_convs"):
-                        invalid_list = [str(c) for c in (resp.get("invalid_convs") or []) if c]
-                        if invalid_list:
-                            dirty_pool = False
-                            for bad_cid in invalid_list:
-                                local_excluded_convs.add(bad_cid)
-                                entry = pool.get("conversations", {}).get(bad_cid)
-                                if isinstance(entry, dict):
-                                    entry["last_done"] = False
-                                    entry["last_outcome"] = "mount_mismatch"
-                                    dirty_pool = True
-                            if dirty_pool:
-                                save_pool(pool)
-                            eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
-
-            if code == 0 and resp.get("ok"):
-                break
-            if time.time() >= dispatch_deadline_ts:
-                code = 13
-                if not resp.get("error"):
-                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                break
-            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
-                redispatch_count += 1
-                force_new_conv = True
+        def _wait_in_slot_queue_until_turn(need_probe_delay: bool) -> tuple[bool, int, dict]:
+            """在 FCFS 等槽队列中等待直到轮到队首且有空闲槽或到达探活间隔；超时/关闭返回 (False, 13, resp)。"""
+            nonlocal active_slot_ticket, slot_wait_started_ts, slot_wait_deadline_ts, last_slot_heartbeat_ts, slot_waited
+            if active_slot_ticket is None:
+                active_slot_ticket = _SlotWaitTicket(target_mount_for_wait, task_id=task_id)
+                pos0 = active_slot_ticket.enter()
+                now_m = time.monotonic()
+                now_w = time.time()
+                slot_wait_started_ts = now_w
+                slot_wait_deadline_ts = now_w + wait_slot_sec
+                last_slot_heartbeat_ts = now_m
+                slot_waited = True
                 eprint(
-                    f"[gemini-app-run] 警告：任务 {task_id} 派发发送失败（退出码 14），"
-                    f"改开新对话重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
+                    f"[gemini-app-run] 无空闲可复用槽位，进入等待队列（第 {pos0} 位，"
+                    f"最长等待 {wait_slot_label} 分钟，目录={target_mount_for_wait}）..."
                 )
-                continue
-            if code == 13 and resp.get("pool_all_busy") and time.time() < dispatch_deadline_ts:
-                if get_gemini_app_pids():
-                    gemini_was_running = True
-                pool_busy_retries += 1
-                if pool_busy_retries > max_pool_busy_retries:
-                    resp = {
+            assert slot_wait_started_ts is not None and slot_wait_deadline_ts is not None
+            probe_start_mono = time.monotonic()
+            while True:
+                if gemini_was_running and not get_gemini_app_pids():
+                    return False, 13, {
+                        "ok": False,
+                        "code": 13,
+                        "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。",
+                    }
+                now_w = time.time()
+                now_m = time.monotonic()
+                pos = active_slot_ticket.position()
+                waited = max(0.0, now_w - slot_wait_started_ts)
+                if now_w >= slot_wait_deadline_ts:
+                    return False, 13, {
                         "ok": False,
                         "code": 13,
                         "pool_all_busy": True,
                         "error": (
-                            f"派发中止：连续 {pool_busy_retries} 次扫描未找到可用空闲复用槽位（pool_all_busy），"
-                            f"已停止重试避免持续切换侧边栏。可等待当前任务完成后重试，或执行 "
-                            f"`gemini-app-run prepare-pool --dir {mount_dir or project_dir}` 补充槽位。"
+                            f"等待 {wait_slot_label} 分钟无空闲槽"
+                            f"（目录={target_mount_for_wait}，排队第 {pos} 位，已等待 {fmt_duration(waited)}）。"
+                            f"可稍后重试，或执行 `gemini-app-run prepare-pool --dir {target_mount_for_wait}` 补充槽位。"
                         ),
                     }
-                    break
-                wait_sec = min(pool_busy_wait_sec, max(0.0, dispatch_deadline_ts - time.time()))
-                eprint(
-                    f"[gemini-app-run] 复用槽位全忙（第 {pool_busy_retries}/{max_pool_busy_retries} 次），"
-                    f"{wait_sec:.1f}s 后重试..."
-                )
-                wait_until = time.monotonic() + wait_sec
-                app_closed_during_wait = False
-                while time.monotonic() < wait_until:
-                    if gemini_was_running and not get_gemini_app_pids():
-                        app_closed_during_wait = True
-                        break
-                    time.sleep(min(0.5, max(0.0, wait_until - time.monotonic())))
-                if app_closed_during_wait or (gemini_was_running and not get_gemini_app_pids()):
+                if (now_m - last_slot_heartbeat_ts) >= wait_slot_heartbeat_sec:
+                    last_slot_heartbeat_ts = now_m
+                    eprint(
+                        f"[gemini-app-run] 等待空闲槽心跳：第 {pos} 位，已等待 {fmt_duration(waited)}"
+                        f"（上限 {wait_slot_label} 分钟，目录={target_mount_for_wait}）"
+                    )
+                if pos == 1:
+                    pool_peek = load_pool()
+                    reap_dead_pool_leases(pool_peek)
+                    pref_peek, _ = pool_candidates_for_mount(pool_peek, target_mount_for_wait)
+                    if pref_peek:
+                        return True, 0, {}
+                    if not need_probe_delay:
+                        return True, 0, {}
+                    has_known_busy = _mount_has_busy_or_reserved_slots(pool_peek, target_mount_for_wait)
+                    probe_interval = max(wait_slot_poll_sec, pool_busy_wait_sec) if has_known_busy else min(wait_slot_poll_sec, pool_busy_wait_sec)
+                    if (now_m - probe_start_mono) >= probe_interval:
+                        return True, 0, {}
+                rem_deadline = max(0.0, slot_wait_deadline_ts - time.time())
+                rem_hb = max(0.0, wait_slot_heartbeat_sec - (time.monotonic() - last_slot_heartbeat_ts))
+                sleep_slice = min(wait_slot_poll_sec, 0.5, rem_deadline, max(MIN_WAIT_SLOT_TEST_SEC, rem_hb))
+                if sleep_slice > 0:
+                    time.sleep(sleep_slice)
+
+        try:
+            while True:
+                if (pool_busy_retries > 0 or redispatch_count > 0 or fresh_retry_count > 0 or slot_waited) and gemini_was_running and not get_gemini_app_pids():
+                    code = 13
                     resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
                     break
-                continue
-            break
+                effective_allow_folder_menu = (allow_folder_menu or force_new_conv) and (fresh_fallback != "reuse")
+                if not force_new_conv and not effective_allow_folder_menu and wait_slot_min > 0:
+                    if active_slot_ticket is None and _has_other_live_slot_waiters(target_mount_for_wait):
+                        ok_wait, w_code, w_resp = _wait_in_slot_queue_until_turn(need_probe_delay=False)
+                        if not ok_wait:
+                            code, resp = w_code, w_resp
+                            break
+                        dispatch_deadline_ts = time.time() + dispatch_timeout_sec
+                if time.time() >= dispatch_deadline_ts:
+                    code = 13
+                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                    break
+
+                # 新开对话（force_new_conv）跳过分步短锁，直接进入单一全程锁，保证 新建对话->选文件夹->切任务模式->拿 conv_id->登记池 全程原子串行
+                pref_candidates: list[str] = []
+                excl_candidates: list[str] = []
+                prechecked_bad: set[str] = set()
+                if not force_new_conv:
+                    # 第 1 步（短锁）：读取会话池并回收死租约，立刻放锁
+                    with fair_lock("pool-read", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+                        if not locked:
+                            code = 13
+                            resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                            break
+                        if dispatch_enter_ts is None:
+                            dispatch_enter_ts = time.time()
+                        pool = load_pool()
+                        if reap_dead_pool_leases(pool):
+                            save_pool(pool)
+                        restarted_app, restart_info_pr = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                        if restart_info_pr.get("busy_abort"):
+                            code = 13
+                            resp = {
+                                "ok": False,
+                                "code": 13,
+                                "error": (
+                                    f"检测到 Gemini App 异常（{restart_info_pr.get('reason')}），但当前有 "
+                                    f"{restart_info_pr.get('busy_count', 1)} 个其他任务正在生成，禁止自动重启 App；"
+                                    f"本单退出码 13 供调用方重派。"
+                                ),
+                            }
+                            break
+                        if restarted_app:
+                            pool = load_pool()
+                            if reap_dead_pool_leases(pool):
+                                save_pool(pool)
+                        pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+
+                    # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
+                    if pref_candidates:
+                        checks_done = 0
+                        found_healthy = False
+                        for cid in pref_candidates:
+                            if found_healthy or checks_done >= MAX_LIVE_CONV_CHECKS:
+                                break
+                            rem = dispatch_deadline_ts - time.time()
+                            if rem <= 0:
+                                break
+                            chk_timeout = min(get_helper_conv_status_timeout_sec(), max(MIN_HELPER_CALL_TIMEOUT_SEC, rem))
+                            checks_done += 1
+                            with fair_lock("precheck-conv-status", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked_chk:
+                                if not locked_chk:
+                                    break
+                                chk_code, chk_data = run_helper_json(["conv-status", "--conv-id", cid], timeout_sec=chk_timeout)
+                                if chk_data.get("timeout"):
+                                    prechecked_bad.add(cid)
+                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
+                                elif (
+                                    chk_code == 0
+                                    and chk_data.get("ok")
+                                    and chk_data.get("gemini_running")
+                                    and not chk_data.get("conv_found")
+                                    and "未能读取" not in str(chk_data.get("message") or "")
+                                ):
+                                    prechecked_bad.add(cid)
+                                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
+                                elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
+                                    if chk_data.get("needs_attention"):
+                                        prechecked_bad.add(cid)
+                                        p_now = load_pool()
+                                        entry = p_now.get("conversations", {}).get(cid)
+                                        if isinstance(entry, dict):
+                                            entry["last_done"] = False
+                                            entry["last_outcome"] = "needs_attention"
+                                            save_pool(p_now)
+                                        eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
+                                    elif chk_data.get("in_progress"):
+                                        prechecked_bad.add(cid)
+                                        eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
+                                    else:
+                                        found_healthy = True
+                                else:
+                                    found_healthy = True
+
+                if time.time() >= dispatch_deadline_ts:
+                    code = 13
+                    resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                    break
+
+                # 第 3 步（全程持锁派发）：新开对话走单一 fresh-dispatch 锁覆盖建聊/选目录/切任务/拿 conv_id/入池全流程
+                has_known_busy_after_dispatch = False
+                dispatch_lock_action = "fresh-dispatch" if force_new_conv else "dispatch"
+                with fair_lock(dispatch_lock_action, LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+                    if not locked:
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                        break
+                    if dispatch_enter_ts is None:
+                        dispatch_enter_ts = time.time()
+                    pool = load_pool()
+                    if reap_dead_pool_leases(pool):
+                        save_pool(pool)
+                    restarted_app, restart_info_dp = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
+                    if restart_info_dp.get("busy_abort"):
+                        code = 13
+                        resp = {
+                            "ok": False,
+                            "code": 13,
+                            "error": (
+                                f"检测到 Gemini App 异常（{restart_info_dp.get('reason')}），但当前有 "
+                                f"{restart_info_dp.get('busy_count', 1)} 个其他任务正在生成，禁止自动重启 App；"
+                                f"本单退出码 13 供调用方重派。"
+                            ),
+                        }
+                        break
+                    if restarted_app:
+                        pool = load_pool()
+                        if reap_dead_pool_leases(pool):
+                            save_pool(pool)
+                    preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                    if force_new_conv:
+                        preferred_convs = []
+                        excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
+                    else:
+                        excluded_set = set(excluded_convs) | set(excl_candidates) | local_excluded_convs | prechecked_bad
+                        preferred_convs = [c for c in preferred_convs if c not in excluded_set]
+                        excluded_convs = sorted(excluded_set)
+                        if fresh_fallback == "reuse" and preferred_convs:
+                            convs_map = pool.get("conversations") or {}
+                            zero_turn_convs = [c for c in preferred_convs if int((convs_map.get(c) or {}).get("turns") or 0) == 0]
+                            if zero_turn_convs:
+                                preferred_convs = zero_turn_convs
+                                eprint(f"[gemini-app-run] fresh_fallback=reuse：新开对话失败，按规则优先复用 0 轮空槽（候选 {len(zero_turn_convs)} 个）。")
+                            else:
+                                eprint(f"[gemini-app-run] fresh_fallback=reuse：新开对话失败且当前无 0 轮空槽，退而复用已有空闲槽（候选 {len(preferred_convs)} 个）。")
+
+                    rem_dispatch = dispatch_deadline_ts - time.time()
+                    if rem_dispatch <= 0:
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                    else:
+                        helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
+                        if mount_dir:
+                            helper_args += ["--mount-dir", mount_dir]
+                        if effective_model:
+                            helper_args += ["--model", effective_model]
+                        for cid in preferred_convs:
+                            helper_args += ["--preferred-conv", cid]
+                        for cid in excluded_convs:
+                            helper_args += ["--exclude-conv", cid]
+                        if force_new_conv:
+                            helper_args.append("--fresh")
+                        if (allow_folder_menu or force_new_conv) and fresh_fallback != "reuse":
+                            helper_args.append("--allow-folder-menu")
+                        if allow_open_panel:
+                            helper_args.append("--allow-open-panel")
+
+                        dispatch_helper_attempted = True
+                        recovery_checked_on_last_attempt = False
+                        code, resp = run_helper_json(
+                            helper_args,
+                            timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
+                        )
+                        if code == 0 and resp.get("ok"):
+                            if resp.get("model_tier"):
+                                state["model_tier"] = str(resp.get("model_tier"))
+                                state["model_readable"] = bool(resp.get("model_readable", True))
+                                if resp.get("model_changed"):
+                                    eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
+                            cid = resp.get("conv_id") or ""
+                            actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
+                            if cid:
+                                convs = pool.setdefault("conversations", {})
+                                prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
+                                convs[cid] = {
+                                    "mount_dir": actual_mount_now,
+                                    "status": "busy",
+                                    "busy_pid": my_pid,
+                                    "task_id": task_id,
+                                    "turns": prev_turns + 1,
+                                    "last_used_ts": time.time(),
+                                    "last_done": False,
+                                    "last_outcome": "running",
+                                }
+                                if conv_title:
+                                    convs[cid]["conv_title"] = conv_title
+                                if app_tag:
+                                    convs[cid]["app_tag"] = app_tag
+                                save_pool(pool)
+                                leased_conv_id = cid
+                                if active_slot_ticket is not None:
+                                    active_slot_ticket.leave()
+                                    active_slot_ticket = None
+                                if conv_title:
+                                    rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
+                            else:
+                                code = 13
+                                resp = {"ok": False, "code": 13, "error": "派发未拿到 conv_id", "missing_conv_id": True}
+                        elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                            bad_cid = resp.get("conv_id") or ""
+                            if bad_cid:
+                                local_excluded_convs.add(bad_cid)
+                                entry = pool.get("conversations", {}).get(bad_cid)
+                                if isinstance(entry, dict):
+                                    entry["last_done"] = False
+                                    entry["last_outcome"] = "failed"
+                                    save_pool(pool)
+                        elif code == 13 and resp.get("invalid_convs"):
+                            invalid_list = [str(c) for c in (resp.get("invalid_convs") or []) if c]
+                            if invalid_list:
+                                dirty_pool = False
+                                for bad_cid in invalid_list:
+                                    local_excluded_convs.add(bad_cid)
+                                    entry = pool.get("conversations", {}).get(bad_cid)
+                                    if isinstance(entry, dict):
+                                        entry["last_done"] = False
+                                        entry["last_outcome"] = "mount_mismatch"
+                                        dirty_pool = True
+                                if dirty_pool:
+                                    save_pool(pool)
+                                eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
+                        has_known_busy_after_dispatch = _mount_has_busy_or_reserved_slots(pool, target_mount_for_wait)
+
+                if code == 0 and resp.get("ok"):
+                    break
+                is_missing_conv_id = bool(resp.get("missing_conv_id")) or ("派发未拿到 conv_id" in str(resp.get("error") or ""))
+                is_dispatch_ambiguous = (
+                    bool(resp.get("timeout"))
+                    or is_missing_conv_id
+                    or is_maybe_sent(resp)
+                    or (dispatch_helper_attempted and time.time() >= dispatch_deadline_ts)
+                )
+                if is_dispatch_ambiguous and (not gemini_was_running or bool(get_gemini_app_pids())):
+                    trig = (
+                        "missing_conv_id" if is_missing_conv_id
+                        else ("maybe_sent" if is_maybe_sent(resp) else "dispatch_timeout")
+                    )
+                    if _try_recover_dispatched_task(trig):
+                        break
+                if time.time() >= dispatch_deadline_ts:
+                    code = 13
+                    if not resp.get("error"):
+                        resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                    break
+                if force_new_conv and (code == 12 or is_missing_conv_id) and fresh_retry_count < MAX_FRESH_RETRIES:
+                    if get_gemini_app_pids():
+                        gemini_was_running = True
+                    fresh_retry_count += 1
+                    backoff_sec = min(get_fresh_retry_backoff_sec(), max(0.0, dispatch_deadline_ts - time.time()))
+                    eprint(
+                        f"[gemini-app-run] 新开对话失败（退出码 {code}：{resp.get('error') or '未知错误'}），"
+                        f"{backoff_sec:.1f}s 后重试（第 {fresh_retry_count}/{MAX_FRESH_RETRIES} 次）..."
+                    )
+                    wait_until = time.monotonic() + backoff_sec
+                    app_closed_during_wait = False
+                    while time.monotonic() < wait_until:
+                        if gemini_was_running and not get_gemini_app_pids():
+                            app_closed_during_wait = True
+                            break
+                        time.sleep(min(0.5, max(0.0, wait_until - time.monotonic())))
+                    if app_closed_during_wait or (gemini_was_running and not get_gemini_app_pids()):
+                        code = 13
+                        resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
+                        break
+                    continue
+                can_fresh_fallback = (
+                    requested_fresh
+                    and force_new_conv
+                    and fresh_fallback != "reuse"
+                    and not is_maybe_sent(resp)
+                    and not resp.get("timeout")
+                    and not resp.get("screen_locked")
+                    and resp.get("folder_mode") != "unconnected"
+                    and code not in (10, 11)
+                    and (not gemini_was_running or bool(get_gemini_app_pids()))
+                )
+                if can_fresh_fallback:
+                    force_new_conv = False
+                    fresh_fallback = "reuse"
+                    state["fresh_fallback"] = "reuse"
+                    save_state(state_file, state)
+                    eprint(
+                        f"[gemini-app-run] 警告：--fresh 新开对话重试后仍失败（退出码 {code}："
+                        f"{resp.get('error') or '未知错误'}），fresh_fallback=reuse 自动退回复用空闲槽..."
+                    )
+                    dispatch_deadline_ts = time.time() + dispatch_timeout_sec
+                    continue
+                if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                    redispatch_count += 1
+                    force_new_conv = True
+                    eprint(
+                        f"[gemini-app-run] 警告：任务 {task_id} 派发发送失败（退出码 14），"
+                        f"改开新对话重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
+                    )
+                    continue
+                is_no_idle_slot = (
+                    code == 13
+                    and not force_new_conv
+                    and not effective_allow_folder_menu
+                    and not resp.get("timeout")
+                    and resp.get("folder_mode") != "unconnected"
+                    and (
+                        bool(resp.get("pool_all_busy"))
+                        or (
+                            resp.get("dispatch_mode") == "reuse_failed"
+                            and (not resp.get("invalid_convs") or has_known_busy_after_dispatch)
+                        )
+                    )
+                )
+                if is_no_idle_slot:
+                    if get_gemini_app_pids():
+                        gemini_was_running = True
+                    if wait_slot_min > 0:
+                        ok_wait, w_code, w_resp = _wait_in_slot_queue_until_turn(need_probe_delay=True)
+                        if not ok_wait:
+                            code, resp = w_code, w_resp
+                            break
+                        dispatch_deadline_ts = time.time() + dispatch_timeout_sec
+                        continue
+                    # wait_slot_min == 0：旧行为立刻失败（仅当显式设了 GEMINI_APP_MAX_POOL_BUSY_RETRIES 且 pool_all_busy 时保留有限重试兼容）
+                    if resp.get("pool_all_busy") and explicit_pool_busy_retries_env and time.time() < dispatch_deadline_ts:
+                        pool_busy_retries += 1
+                        if pool_busy_retries > max_pool_busy_retries:
+                            resp = {
+                                "ok": False,
+                                "code": 13,
+                                "pool_all_busy": True,
+                                "error": (
+                                    f"派发中止：连续 {pool_busy_retries} 次扫描未找到可用空闲复用槽位（pool_all_busy），"
+                                    f"已停止重试避免持续切换侧边栏。可等待当前任务完成后重试，或执行 "
+                                    f"`gemini-app-run prepare-pool --dir {mount_dir or project_dir}` 补充槽位。"
+                                ),
+                            }
+                            break
+                        wait_sec = min(pool_busy_wait_sec, max(0.0, dispatch_deadline_ts - time.time()))
+                        eprint(
+                            f"[gemini-app-run] 复用槽位全忙（第 {pool_busy_retries}/{max_pool_busy_retries} 次），"
+                            f"{wait_sec:.1f}s 后重试..."
+                        )
+                        wait_until = time.monotonic() + wait_sec
+                        app_closed_during_wait = False
+                        while time.monotonic() < wait_until:
+                            if gemini_was_running and not get_gemini_app_pids():
+                                app_closed_during_wait = True
+                                break
+                            time.sleep(min(0.5, max(0.0, wait_until - time.monotonic())))
+                        if app_closed_during_wait or (gemini_was_running and not get_gemini_app_pids()):
+                            resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
+                            break
+                        continue
+                    break
+                break
+        finally:
+            if active_slot_ticket is not None:
+                active_slot_ticket.leave()
+                active_slot_ticket = None
+        if slot_waited and slot_wait_started_ts is not None:
+            state["slot_waited"] = True
+            state["slot_wait_seconds"] = round(max(0.0, time.time() - slot_wait_started_ts), 2)
+        if fresh_fallback:
+            state["fresh_fallback"] = fresh_fallback
 
     if code == 0 and resp.get("ok") and not (leased_conv_id or resp.get("conv_id")):
         code = 13
-        resp = {"ok": False, "error": "派发未拿到 conv_id"}
+        resp = {"ok": False, "code": 13, "error": "派发未拿到 conv_id", "missing_conv_id": True}
+        _try_recover_dispatched_task("missing_conv_id")
     if code != 0 or not resp.get("ok"):
+        if dispatch_helper_attempted and (
+            resp.get("timeout")
+            or resp.get("missing_conv_id")
+            or "派发未拿到 conv_id" in str(resp.get("error") or "")
+            or is_maybe_sent(resp)
+        ):
+            _try_recover_dispatched_task("final_check")
+    if code != 0 or not resp.get("ok"):
+        suspect_cid = leased_conv_id or str(resp.get("conv_id") or "")
+        if suspect_cid and dispatch_helper_attempted and (
+            resp.get("timeout")
+            or is_maybe_sent(resp)
+            or resp.get("missing_conv_id")
+            or "派发未拿到 conv_id" in str(resp.get("error") or "")
+        ):
+            state["stop_verified"] = stop_active_conversation(suspect_cid)
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
+        cleanup_conv_backup_db_files(suspect_cid or leased_conv_id or str(resp.get("conv_id") or ""), user_alias=active_user_alias)
         err_msg = resp.get("error") or f"派发任务失败（退出码 {code}）"
+        final_exit_code = code if code != 0 else 14
+        if dispatch_helper_attempted and (
+            resp.get("timeout")
+            or resp.get("missing_conv_id")
+            or "派发未拿到 conv_id" in err_msg
+            or is_maybe_sent(resp)
+            or "派发阶段超时" in err_msg
+        ):
+            mark_task_abandoned(task_dir, result_path, task_id, err_msg, final_exit_code)
+            state["abandoned"] = True
+            state["abandoned_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            eprint(f"[gemini-app-run] 已标记任务目录 {task_dir} 为 abandoned 并写入 result.md 末行 ABANDONED（防迟到写入）。")
         diag = extract_ax_lock_diagnostics(resp)
         state["status"] = "failed"
         state["app_state"] = "failed"
         state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
         state["error"] = err_msg
-        state["exit_code"] = code if code != 0 else 14
+        state["exit_code"] = final_exit_code
         state["redispatch_count"] = redispatch_count
         state["elapsed_sec"] = round(time.time() - started_ts, 2)
         if diag:
@@ -3467,6 +4266,7 @@ def cmd_run(args) -> int:
             time.sleep(sleep_for)
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
+        cleanup_conv_backup_db_files(leased_conv_id or active_conv_id, user_alias=active_user_alias)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3495,6 +4295,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--fresh", action="store_true", help="强制新开 Gemini 对话，不复用会话池中的旧对话（默认关闭，沿用会话池复用）")
+    p.add_argument("--wait-slot", type=float, default=None, help="无空闲可复用会话且不允许建槽时最长排队等待分钟数（默认 30；环境变量 GEMINI_APP_RUN_WAIT_SLOT_MIN 可覆盖；0=旧行为立刻失败）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")

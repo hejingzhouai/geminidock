@@ -105,6 +105,12 @@ TOOLS = [
                     "description": "是否强制新开 Gemini 对话而不复用会话池中的旧对话，默认 false",
                     "default": False,
                 },
+                "wait_slot_minutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "无空闲可复用会话且不允许建槽时最长排队等待分钟数（默认 30；0 表示不等待立刻失败）",
+                    "default": 30,
+                },
                 "background": {
                     "type": "boolean",
                     "description": "是否异步后台派发（仅短检不阻塞），默认 false",
@@ -252,6 +258,23 @@ def _resolve_wait_seconds(args: dict) -> float:
     return float(raw)
 
 
+def _resolve_wait_slot_minutes(args: dict) -> int | None:
+    raw = args.get("wait_slot_minutes")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("wait_slot_minutes 必须为非负整数")
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError("wait_slot_minutes 必须为非负整数")
+        val = int(raw)
+    else:
+        val = int(raw)
+    if val < 0:
+        raise ValueError("wait_slot_minutes 必须为非负整数")
+    return val
+
+
 def _require_str_arg(args: dict, key: str) -> str:
     val = args.get(key)
     if not isinstance(val, str) or not val.strip():
@@ -282,6 +305,7 @@ def _run_dispatch(
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
     fresh: bool = False,
+    wait_slot_minutes: int | None = None,
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -303,6 +327,8 @@ def _run_dispatch(
         cmd.extend(["--model", model.strip()])
     if fresh:
         cmd.append("--fresh")
+    if wait_slot_minutes is not None:
+        cmd.extend(["--wait-slot", str(wait_slot_minutes)])
 
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
@@ -391,6 +417,8 @@ def _run_dispatch(
     }
     if task_meta.get("model_tier"):
         payload["model_tier"] = str(task_meta["model_tier"])
+    if task_meta.get("fresh_fallback"):
+        payload["fresh_fallback"] = str(task_meta["fresh_fallback"])
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
 
@@ -451,6 +479,8 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         }
         if meta.get("model_tier"):
             payload["model_tier"] = str(meta["model_tier"])
+        if meta.get("fresh_fallback"):
+            payload["fresh_fallback"] = str(meta["fresh_fallback"])
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [str(CLI_BIN), "status"]
@@ -505,6 +535,7 @@ def handle_request(req: dict) -> dict | None:
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
                     fresh=bool(args.get("fresh", False)),
+                    wait_slot_minutes=_resolve_wait_slot_minutes(args),
                 )
             elif name == "followup":
                 res = _run_dispatch(

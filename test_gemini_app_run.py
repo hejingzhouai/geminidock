@@ -1217,9 +1217,9 @@ function run(argv) {
         pool_file = self.state_dir / "conv_pool.json"
         env_base = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_RESERVE_SEC": "0"})
 
-        # 1) 空池不带授权 -> 失败退 13
+        # 1) 空池不带授权（--wait-slot 0 立即返回）-> 失败退 13
         p_denied = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5", "--wait-slot", "0"],
             env=env_base, capture_output=True, text=True,
         )
         self.assertEqual(p_denied.returncode, 13, (p_denied.stdout, p_denied.stderr))
@@ -2412,7 +2412,7 @@ function run(argv) {
                 "last_done": False,
                 "last_outcome": "running",
             }
-        for i in range(6):
+        for i in range(8):
             convs[f"sidebar.conversation.c_b_idle_{i:02d}"] = {
                 "mount_dir": mount_b,
                 "status": "idle",
@@ -2438,11 +2438,11 @@ function run(argv) {
         a_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
         a_busy = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
         b_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
-        self.assertEqual(len(a_idle), 3, a_idle)
-        self.assertEqual(sorted(a_idle), ["sidebar.conversation.c_a_idle_07", "sidebar.conversation.c_a_idle_08", "sidebar.conversation.c_a_idle_09"])
+        self.assertEqual(len(a_idle), 6, a_idle)
+        self.assertEqual(sorted(a_idle), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(4, 10)])
         self.assertEqual(sorted(a_busy), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
-        self.assertEqual(len(b_idle), 3, b_idle)
-        self.assertEqual(sorted(b_idle), ["sidebar.conversation.c_b_idle_03", "sidebar.conversation.c_b_idle_04", "sidebar.conversation.c_b_idle_05"])
+        self.assertEqual(len(b_idle), 6, b_idle)
+        self.assertEqual(sorted(b_idle), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(2, 8)])
 
     def test_dispatch_calls_rename_conv_and_reuse_renames_again(self):
         """派发拿到 conv_id 后调 rename-conv 改名，复用对话时同样改成新名字，且标题不超过 28 字。"""
@@ -3207,10 +3207,11 @@ function run(argv) {
             mod.record_app_restart_event = lambda *a, **kw: True
 
             restarted, info = mod.maybe_auto_restart_gemini_app_locked(pool)
-            self.assertTrue(restarted)
-            self.assertEqual(info["resumed_count"], 2)
-            self.assertEqual(info["total_busy"], 2)
-            self.assertEqual(sorted(c[0] for c in resumed_calls), ["conv-b1", "conv-b2"])
+            self.assertFalse(restarted)
+            self.assertTrue(info.get("busy_abort"))
+            self.assertEqual(info.get("skipped"), "busy_convs")
+            self.assertEqual(info.get("busy_count"), 2)
+            self.assertEqual(resumed_calls, [])
         finally:
             if old_env is None:
                 os.environ.pop("GEMINI_APP_RUN_ENABLE_AUTO_RESTART", None)
@@ -3764,7 +3765,7 @@ function run(argv) {
             },
         )
         p = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "2", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "2", "--poll", "0.2", "--wait-slot", "0"],
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))

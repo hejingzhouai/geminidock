@@ -58,10 +58,10 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 
 ## 核心特性
 
-- **真后台、零弹窗复用池** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` 通过菜单栏「下一个模型」零弹窗后台切模型。
-- **并发非阻塞 MCP 服务** — 零第三方依赖的 stdio MCP（`mcp_server.py`）支持 `background=true`、防 3 分钟客户端硬超时的 `wait_seconds`（超时不杀进程平滑返回 `running`）、`timeout_min` 显式分钟别名与 `status(task_id=...)` 按 ID 回收；工作线程并发响应，长任务等待期间同一连接的 `status` 与 `ping` 立即返回。
-- **四重防串话与多账号隔离** — `dispatch.lock` 原子租用并绑定存活 PID；实时检查侧边栏忙碌/确认态与正文 `stop_button`；完整规范路径消歧并自动标脏失效槽位；自动读取 `account_config` 当前激活账号别名（`user1` / `user2` / `user3`），严格隔离不同账号已连接目录。
-- **草稿保护、防重发与长任务自愈** — 20h 主动预防重启前只读检测输入框草稿（有草稿直接跳过），慢速故障重启前以 `0600` 权限落盘备份；发送未确认时带 `MAYBE_SENT` 标记禁止二次点击或换会话重派；`pool_all_busy` 内置退避上限，用户手动关闭 `Gemini.app` 立即中止不再强拉起。
+- **真后台、零弹窗复用池与 FCFS 排队** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`，每目录空闲槽默认上限 `MAX_IDLE_CONVS_PER_MOUNT=6`，可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖以适配多 Agent 并发）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；无空闲槽且不允许建槽时按先来先服务（FCFS）排队等待（`--wait-slot` / MCP `wait_slot_minutes` 默认 `30` 分钟，每 60 秒向 stderr 输出排队位次与已等待时长心跳）；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` 通过菜单栏「下一个模型」零弹窗后台切模型。
+- **并发非阻塞 MCP 服务** — 零第三方依赖的 stdio MCP（`mcp_server.py`）支持 `background=true`、防 3 分钟客户端硬超时的 `wait_seconds`（超时不杀进程平滑返回 `running`）、`timeout_min` 显式分钟别名、`wait_slot_minutes` 槽位排队时长与 `status(task_id=...)` 按 ID 回收；工作线程并发响应，长任务等待期间同一连接的 `status` 与 `ping` 立即返回。
+- **四重防串话、串行建槽与多账号隔离** — `dispatch.lock` 原子租用并绑定存活 PID；`--fresh` 新开对话全过程在单一 `dispatch.lock`（`fresh-dispatch`）下全程串行，遇退出码 `12` 或未拿到 `conv_id` 时自动退避 `5~10` 秒重试 1 次（可用 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖），重试仍失败则自动退回复用空闲槽（或进入 FCFS 排队）并记录 `fresh_fallback=reuse`；实时检查侧边栏忙碌/确认态与正文 `stop_button`；完整规范路径消歧并自动标脏失效槽位；自动读取 `account_config` 当前激活账号别名（`user1` / `user2` / `user3`），严格隔离不同账号已连接目录。
+- **草稿保护、防重发与防迟到写入** — 20h 主动预防重启前只读检测输入框草稿（有草稿直接跳过），慢速故障重启前以 `0600` 权限落盘备份；发送未确认时带 `MAYBE_SENT` 标记禁止二次点击或换会话重派；派发超时或未拿到 `conv_id` 时先按 `task_id` 回查侧边栏/正文（`find-task-conv`）恢复，确认未启动才停掉可疑会话、标记 `.abandoned` 并在 `result.md` 末行写入 `ABANDONED` 防止重派后迟到写入；用户手动关闭 `Gemini.app` 立即中止不再强拉起。
 - **零依赖开箱兼容** — 兼容 macOS 系统自带 `/usr/bin/python3`（3.9+）与 Homebrew Python 3.10–3.15，跳过遗留 Intel Python；本机 `swiftc` 原子编译彻底规避 Gatekeeper 拦截；同时适配简中 / 英文界面，附带 `setup-agent.sh` 与 `doctor.sh`。
 - **可选算力与联网扩展** — 内置 Google 官方 `google-colab-cli`（**无头 GPU 模式**，一次授权存入钥匙串后纯后台跑 T4/L4/A100/H100/TPU）与 `googlecolab/colab-mcp`（浏览器 Notebook 模式）双轨桥接（`setup-colab.sh`）；另提供 17 工具 Schema 清洗版 `desktop-commander` 本地回环网关（`setup-mcp.sh`）。
 
@@ -137,21 +137,24 @@ bash scripts/doctor.sh
 
 ### 通过 MCP 口头指挥
 
-重启宿主后直接描述任务即可（例如：*「让 Gemini App 用 Neon 模型去 `/Users/me/projects/my-app` 给 `src/parser.py` 补齐单元测试并跑通，做完给我总结」*）。
+重启宿主后直接描述任务即可（例如：*「让 Gemini App 用 Neon 模型去 `~/projects/my-app` 给 `src/parser.py` 补齐单元测试并跑通，做完给我总结」*）。
 
 | MCP 工具 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `fresh`（布尔，默认 `false`）, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；`fresh=true` 时强制新开对话不复用池中旧槽（避免串上下文）；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
+| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `fresh`（布尔，默认 `false`）, `wait_slot_minutes`（整数，默认 `30`，最小 `0`）, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；无空闲槽时按 FCFS 排队等待 `wait_slot_minutes`（透传给 `--wait-slot`）；`fresh=true` 时全程串行新开对话，重试后仍失败自动退回复用（记录 `fresh_fallback=reuse`）；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
 | `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型与异步返回（不支持 `fresh`） |
 | `status` | `all`（默认 `false`）, `task_id`（任务 ID 或 PID） | 查全局状态或按 `task_id` 直接取结构化进度与最新 `result.md`；长任务等待期间同连接不阻塞 |
 
 ### 通过 CLI 直接调用
 
 ```bash
-# 派发新任务并等待结果（退出码 0 时 stdout 末行为 result.md 绝对路径）
+# 派发新任务并等待结果（退出码 0 时 stdout 末行为 result.md 绝对路径；无空闲槽默认 FCFS 排队 30 分钟）
 geminidock --dir ~/projects/my-app --brief examples/brief-template.md --model Neon --timeout 20
 
-# 强制新开独立对话（不复用会话池旧槽，避免多任务串上下文；默认关闭）
+# 自定义槽位排队时长（分钟，可用 GEMINI_APP_RUN_WAIT_SLOT_MIN 覆盖；0 表示无空闲槽立刻退出码 13 失败）
+geminidock --dir ~/projects/my-app --brief examples/brief-template.md --wait-slot 15 --timeout 20
+
+# 强制新开独立对话（全程串行 + 自动重试 1 次，仍失败自动退回复用空闲槽；默认关闭）
 geminidock --dir ~/projects/my-app --brief examples/brief-template.md --fresh --timeout 20
 
 # 在同一对话里追问
@@ -211,7 +214,7 @@ geminidock/
 │   └── colab-gpu/SKILL.md      # Colab GPU 算力卸载规范与合规红线
 ├── docs/                       # 安装手册、宿主接入、Colab 指南、联网网关、技术参考与 SVG 图标
 ├── examples/                   # 任务书模板与各宿主 MCP 配置样例
-└── test_*.py                   # 104 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
+└── test_*.py                   # 136 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
 ```
 
 ---
@@ -222,7 +225,7 @@ geminidock/
 # 1. 编译原生 Swift 助手（零警告）
 swiftc -O -framework Cocoa -framework ApplicationServices ax_helper.swift -o gemini-ax-helper
 
-# 2. 在系统自带 Python 3.9+ 运行全量 104 项单元测试
+# 2. 在系统自带 Python 3.9+ 运行全量 136 项单元测试
 /usr/bin/python3 -m unittest test_colab_mcp_bridge.py test_mcp_server.py test_gemini_app_run.py
 
 # 3. 检查 Shell 语法与安装脚本 dry-run
@@ -240,7 +243,7 @@ bash install.sh && bash scripts/doctor.sh
 - **合盖或休眠中断长任务**：在 Gemini.app **设置 → 任务** 开启「让此 Mac 保持唤醒状态以运行任务」；长批处理可在接电散热良好时另开终端跑 `caffeinate -dimsu`。
 - **多账号登录需要切号吗**：不需要，自动读取 `account_config` 当前激活账号并严格隔离目录；也可用 `GEMINI_APP_RUN_USER_ALIAS=user2` 显式指定。
 - **如何指定模型**：CLI 传 `--model Neon`、设置 `GEMINI_APP_DEFAULT_MODEL=Neon` 或在 MCP 中传 `model` 参数，后台零弹窗切换；不可用时自动恢复原模型并列出可选模型。
-- **如何每次强制新开对话（不复用旧槽）**：默认复用会话池以保持零弹窗（`fresh=false`）；若希望每个任务完全隔离上下文，CLI 加 `--fresh` 或 MCP 传 `fresh: true`，将跳过旧槽直接新建对话。
+- **如何每次强制新开对话（不复用旧槽）**：默认复用会话池以保持零弹窗（`fresh=false`）；若希望每个任务完全隔离上下文，CLI 加 `--fresh` 或 MCP 传 `fresh: true`，在单一 `dispatch.lock`（`fresh-dispatch`）下全程串行新建对话；若遇退出码 `12` 或未拿到 `conv_id` 会自动退避 `5~10` 秒重试 1 次（`GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 可覆盖），仍失败则自动退回复用空闲槽（或进入 FCFS 排队）并记录 `fresh_fallback=reuse`。
 - **如何彻底卸载**：运行 `bash uninstall.sh`（加 `--all` 同时清理各宿主中的 `gemini-app` / `colab-mcp` 配置与 Skill）。
 
 | 现象 / 退出码 | 根因 | 处理方式 |
@@ -248,8 +251,9 @@ bash install.sh && bash scripts/doctor.sh
 | **非 Apple Silicon / macOS < 15** | 官方 `/Applications/Gemini.app` 仅支持 M 系列芯片与 macOS 15+ | Intel / Windows 无法跑核心模块；Windows 可看 [GemLatch](https://github.com/DicSeek/gemlatch)，Colab 扩展可单独使用 |
 | **退出码 `10`** | 宿主或 `gemini-ax-helper` 缺少辅助功能授权，或升级后签名失效 | 跑 `bash scripts/doctor.sh` 确认宿主名，在「辅助功能」里先 **`-` 删除再 `+` 重加** |
 | **Gatekeeper 拦截弹窗** | 预编译副本带 `com.apple.quarantine` 隔离标记 | 装 `xcode-select --install` 后重跑 `bash install.sh` 本机编译消除 |
-| **退出码 `13`** | 目录未连接、槽位全忙达到重试上限、或手动关闭了 Gemini.app | 在 Gemini 设置添加父目录并跑 `geminidock prepare-pool --dir <父目录> --count 2` |
+| **退出码 `13`** | 目录未连接、FCFS 排队超时（「等待 N 分钟无空闲槽」，默认 `--wait-slot 30`，`0` 立刻失败）、或手动关闭了 Gemini.app | 在 Gemini 设置添加父目录并预建空闲槽（每目录默认上限 `6`，`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 可调），或调大 `--wait-slot` / `wait_slot_minutes` |
 | **退出码 `14`（含 `MAYBE_SENT`）** | 已点发送但 UI 未及时清空，为防重复派发未再重试 | 先检查对应对话是否已收到任务，再决定追问或重派 |
+| **派发超时 / 缺 `conv_id`（`ABANDONED`）** | 派发阶段超时或未拿到 `conv_id`，经 `find-task-conv` 按 `task_id` 回查确认未启动 | 已尝试停掉可疑会话并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` 防迟到写入；可安全重派新任务 |
 | **退出码 `16` / `17` / `124`** | 对话提前停顿无 `DONE` / 等人工确认超时 / 总超时 | 读已生成的 `result.md`，用 `geminidock status --all` 拿 `conv_id` 追问续跑 |
 
 ---

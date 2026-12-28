@@ -21,11 +21,11 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
 4. **交接约定**（`gemini-app-run` 开场词会自动补充，任务书里也可重申）：把结果写进任务目录的 `result.md`，全部完成后最后一行写 `DONE`。
 
 ## 怎么派活、读结果与追问
-1. **派一件新活并等待结果**（默认超时 15 分钟，退出码 0 时 stdout 最后一行就是 `result.md` 绝对路径；可用 `--model` 指定模型；默认复用会话池旧槽，传 `--fresh` 可强制新开独立对话避免串上下文）：
+1. **派一件新活并等待结果**（默认超时 15 分钟，退出码 0 时 stdout 最后一行就是 `result.md` 绝对路径；可用 `--model` 指定模型；默认复用会话池旧槽，无空闲槽时默认按 FCFS 排队等待 `--wait-slot 30` 分钟并每 60 秒打印心跳；传 `--fresh` 可强制新开独立对话，全程串行并在失败重试 1 次后自动退回复用空闲槽 `fresh_fallback=reuse`）：
    ```bash
-   gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --timeout 20 [--model Neon] [--fresh]
+   gemini-app-run --dir /path/to/project --brief /tmp/gemini-brief.md --timeout 20 [--model Neon] [--fresh] [--wait-slot 30]
    ```
-   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout_min, model, fresh, background, wait_seconds)`（`fresh` 默认 `false`，设为 `true` 时强制新开对话不复用旧槽）；长任务若返回 `status: "running"` 与 `task_id`，**切勿重派**，稍后调用 `status(task_id=...)` 回收结果即可。
+   拿到输出的 `result.md` 路径后直接读取内容验收。若使用 `gemini-app` MCP，直接调 `dispatch(dir, brief_text, timeout_min, model, fresh, wait_slot_minutes, background, wait_seconds)`（`fresh` 默认 `false`，`wait_slot_minutes` 默认 `30`、`0` 表示不等待立刻失败）；长任务若返回 `status: "running"` 与 `task_id`，**切勿重派**，稍后调用 `status(task_id=...)` 回收结果即可。
 
 2. **在同一对话里继续追问**（补改、接着修测试、要求补充说明）：
    从 `gemini-app-run status --all` 或状态文件里拿到该任务的 `conv_id`，把追问写进新文件再调：
@@ -43,5 +43,5 @@ description: 把独立的代码编写、重构、调研或排查任务派给本�
 ## 常见退出码处理
 - `0`：成功完成，读 stdout 返回的 `result.md`。
 - `10`：缺少 macOS 辅助功能权限，提示用户到「系统设置 → 隐私与安全性 → 辅助功能」勾选终端和 `gemini-ax-helper`。
-- `13`：目录未关联到 Gemini App 或暂无可用会话槽位，先跑 `gemini-app-run prepare-pool --dir <已连父目录> --count 2` 或引导用户在 App 里关联父目录。
+- `13`：目录未关联到 Gemini App、等槽超时（「等待 N 分钟无空闲槽」）或派发超时且按 `task_id` 回查确认未启动（同时标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` 防迟到写入）。先跑 `gemini-app-run prepare-pool --dir <已连父目录> --count 6` 或引导用户在 App 里关联父目录。
 - `16` / `17` / `124`：对话未写完 `DONE` / 等人工确认超时 / 总超时，可先读已生成的 `result.md` 看做到哪，再用 `--conv-id` 追问续跑。

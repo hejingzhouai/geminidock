@@ -58,10 +58,10 @@
 
 ## Why GeminiDock
 
-- **Zero-Popup Background Pool & Model Switching** — Native Swift helper (`ax_helper.swift`) dispatches into pre-warmed conversations without `AXRaise`, `activate`, or `ConnectedFolderNSMenu` popups; supports `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` via `AXMenuBar` ("Next Model") silently in the background.
-- **Concurrent Non-Blocking stdio MCP** — Zero-dependency `mcp_server.py` supports `background=true`, `wait_seconds` (hands off as `running` before 3-minute client RPC timeouts without killing the task), `timeout_min`, and `status(task_id=...)`; worker-threaded dispatch keeps `status` and `ping` responsive on the same stdio connection.
-- **Anti-Cross-Talk Guardrails & Multi-Account Isolation** — Atomic `dispatch.lock` lease with live PID ownership, real-time busy/`stop_button` checks, canonical mount-path disambiguation with automatic dirty-slot disqualification, and active-account resolution via `account_config` (`user1`/`user2`/`user3`).
-- **Draft Safety, No Duplicate Sends & Graceful Stop** — Skips 20h proactive restarts when an unsent composer draft exists (backs up `0600` before forced slow-app restarts), tags unconfirmed submits with `MAYBE_SENT` to prevent duplicate dispatches, bounds `pool_all_busy` retries with backoff, and stops immediately if you manually quit `Gemini.app`.
+- **Zero-Popup Background Pool, FCFS Slot Queue & Model Switching** — Native Swift helper (`ax_helper.swift`) dispatches into pre-warmed conversations without `AXRaise`, `activate`, or `ConnectedFolderNSMenu` popups (default per-mount idle cap `MAX_IDLE_CONVS_PER_MOUNT=6`, override via `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` for multi-agent concurrency). When no idle slot is free and new-slot creation is disallowed, tasks queue FCFS instead of failing immediately with exit `13` (`--wait-slot` / MCP `wait_slot_minutes`, default `30` min, `0` restores immediate failure; emits a 60s stderr heartbeat with queue position and elapsed wait time). Also supports silent background `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` switching via `AXMenuBar` ("Next Model").
+- **Concurrent Non-Blocking stdio MCP** — Zero-dependency `mcp_server.py` supports `background=true`, `wait_seconds` (hands off as `running` before 3-minute client RPC timeouts without killing the task), `timeout_min`, `wait_slot_minutes` (default `30`, min `0`, forwarded to `--wait-slot`), and `status(task_id=...)`; worker-threaded dispatch keeps `status` and `ping` responsive on the same stdio connection.
+- **Anti-Cross-Talk Guardrails, Serial Fresh Dispatch & Multi-Account Isolation** — Atomic `dispatch.lock` lease with live PID ownership; `--fresh` runs the full create-conversation lifecycle (new chat → folder select → Task Mode → capture `conv_id` → pool insert) serially under a single `dispatch.lock` (`fresh-dispatch`), retries once with a `5–10s` backoff (`GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC`) on exit `12` or missing `conv_id`, and automatically falls back to reusing an idle slot (or entering the FCFS wait queue) with `fresh_fallback=reuse` if still failing; plus real-time busy/`stop_button` checks, canonical mount-path disambiguation, and active-account resolution via `account_config` (`user1`/`user2`/`user3`).
+- **Draft Safety, No Duplicate Sends & Late-Write Protection** — Skips 20h proactive restarts when an unsent composer draft exists (backs up `0600` before forced slow-app restarts), tags unconfirmed submits with `MAYBE_SENT`, and on dispatch timeout or missing `conv_id`, runs `find-task-conv` by `task_id` to recover `conv_id` if already started — only failing after confirming it never launched, stopping any suspect conversation, marking `.abandoned`, and writing `ABANDONED` as the final line of `result.md` to prevent late writes after re-dispatch. Stops immediately if you manually quit `Gemini.app`.
 - **Zero-Dependency macOS Compatibility** — Runs on stock `/usr/bin/python3` (3.9+) or Homebrew Python while skipping stale Intel interpreters, compiles `gemini-ax-helper` locally with `swiftc` to avoid Gatekeeper prompts, supports English & Simplified Chinese Gemini UIs, and ships `setup-agent.sh` + `doctor.sh`.
 - **Optional Headless Colab GPU & Local Gateway Extensions** — One-click `setup-colab.sh` installs official `google-colab-cli` (headless GPU/TPU mode — zero browser tabs after a one-time Keychain login) alongside `googlecolab/colab-mcp` (browser notebook mode) behind a unified concurrent MCP bridge (`colab_mcp_bridge.py`); `setup-mcp.sh` deploys a schema-sanitized 17-tool `desktop-commander` loopback gateway.
 
@@ -92,16 +92,18 @@ bash scripts/doctor.sh
 
 Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP tools (`dispatch`, `followup`, `status`).
 
-### Fresh Conversation Mode (`--fresh` / MCP `fresh`)
+### Fresh Conversation Mode (`--fresh`) & FCFS Slot Queue (`--wait-slot`)
 
-By default (`fresh=false`), GeminiDock reuses idle conversations from the pre-warmed pool for zero-popup dispatch. When you want strict context isolation (a brand-new Gemini conversation per task without reusing any existing pool slot), pass `--fresh` on the CLI or `fresh: true` in MCP `dispatch` (not applicable to `followup`, which always continues `conv_id`):
+By default (`fresh=false`), GeminiDock reuses idle conversations from the pre-warmed pool (up to `6` idle slots per mount by default via `MAX_IDLE_CONVS_PER_MOUNT` / `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT`) for zero-popup dispatch. If all slots are busy and new-slot creation is disallowed, tasks wait FCFS for up to `30` minutes by default (`--wait-slot <min>` / `GEMINI_APP_RUN_WAIT_SLOT_MIN` / MCP `wait_slot_minutes`, minimum `0` for immediate exit `13`), printing a stderr heartbeat every 60s.
+
+When you want strict context isolation (a brand-new Gemini conversation per task), pass `--fresh` on the CLI or `fresh: true` in MCP `dispatch` (not applicable to `followup`, which always continues `conv_id`). Fresh dispatch runs serially under `dispatch.lock` (`fresh-dispatch`), retries once after a `5–10s` backoff (`GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC`) on exit `12` or missing `conv_id`, and automatically falls back to idle-slot reuse (or the FCFS queue) with `fresh_fallback=reuse` if the retry still fails:
 
 ```bash
-geminidock --dir ~/projects/my-app --brief examples/brief-template.md --fresh --timeout 20
+geminidock --dir ~/projects/my-app --brief examples/brief-template.md --fresh --wait-slot 30 --timeout 20
 ```
 
 ```json
-{"dir": "~/projects/my-app", "brief_text": "...", "fresh": true}
+{"dir": "~/projects/my-app", "brief_text": "...", "fresh": true, "wait_slot_minutes": 30}
 ```
 
 ### Optional: Google Colab Headless GPU Extension (`google-colab-cli` + `colab-mcp`)
@@ -132,7 +134,7 @@ geminidock/
 ├── skills/                 # gemini-app & colab-gpu Agent Skills
 ├── docs/                   # Setup, host agents, Colab GPU, network gateway & CLI/MCP reference
 ├── examples/               # Brief template & host MCP config examples
-└── test_*.py               # 104 zero-dependency unit tests (stock Python 3.9+ verified)
+└── test_*.py               # 136 zero-dependency unit tests (stock Python 3.9+ verified)
 ```
 
 ---
