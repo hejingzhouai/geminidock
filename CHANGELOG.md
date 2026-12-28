@@ -14,11 +14,10 @@
   - 如需恢复旧的「仅复用、不新建」行为，可传 CLI 参数 `--no-new-conv` 或设环境变量 `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`。
   - FCFS 排队（`--wait-slot` / MCP `wait_slot_minutes`，默认 `30` 分钟，`0` 立即失败）现在仅在「关闭了自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）」或「新建对话重试后仍失败（触发 `fresh_fallback=reuse`）」时触发。
   - 当前代码未设每目录总会话/并发硬上限；`MAX_IDLE_CONVS_PER_MOUNT=2` 仅限制任务结束后保留在复用池中的空闲槽数量（可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖）。
-- **`backup/` 清理统一收口到会话删除路径（`delete_conv_safely`）**：
-  - 只要会话还留在 `conv_pool.json` 或侧边栏中可能被复用，任务结束（`done`/`failed`/`timeout`）后不再立即删除其 `backup/`，避免复用会话的备份状态被提前破坏。
-  - 超额空闲会话自动清理（每目录保留 2 个空闲槽）、`gc-convs` 清理，或被放弃会话（换对话重派 / `fresh` 退回复用 / 首派退出码 `14`，先从池摘除并标 `abandoned`）走删对话流程时，在侧边栏删除成功（且 `conv-status` 确认非生成中、非需要注意、无存活任务占用）的那一刻同步整删 `backup/`（绝不碰 `workspace/`、不跟软链）。
-  - 若目标会话仍忙碌/需要注意、低优先级锁忙、窗口暂不可用或删除失败而延后入 `pending_conv_deletes.json`，`backup/` 也一并延后，直到后续 `status`/`pool-status`/派发入口补删对话成功时才删。
-  - `gc-backups` 与旧待清单 `pending_backup_cleanups.json` 补删现在仅清理「对应会话既不在 `conv_pool.json` 里、也不在侧边栏里（`conv_found=false`）」且无存活任务占用的孤儿 `backup/`。
+- **任务结束与 `gc-backups` 自动清理池内空闲对话 `backup/`（含严格路径校验与在跑/预留保护）**：
+  - 任务结束（`done`/`failed`/`timeout`）后不论会话是否回池，立即调用 `cleanup_conv_backup` 整删该会话的 `backup/`（保留对话本身、`workspace/` 与 `conv_pool.json` 登记，防止复用池空闲槽的 `backup/` 无限膨胀）；若会话仍在跑（`live_task` / `in_progress`）、需要注意或处于有效保留期（`_is_entry_actively_reserved`），则跳过并记入 `pending_backup_cleanups.json`。
+  - `gc-backups` 与 `pending_backup_cleanups.json` 补清现对池内空闲（未在跑、未被预留）会话也清理 `backup/`（不删对话本身、不动池登记），仅跳过正在跑、已预留、需要注意及非池侧栏个人会话；超额空闲 / `gc-convs` / 被放弃会话走 `delete_conv_safely` 删侧栏成功后仍同步整删 `backup/`。
+  - 所有 `backup/` 删除路径统一经过 `_is_valid_conv_backup_dir` 严格校验：只允许删除 `.../users/<user>/<conv_id>/backup` 这一层且不跟随软链，路径不符直接跳过并打印警告日志，禁止删到对话目录或更上层。
 - **全自动轻量清理（`run_auto_lightweight_gc`，日常无需手动执行 `gc-convs` / `gc-backups`）**：
   - 自动挂钩于每次任务结束（正常完成 / 超时 / 派发失败 / 信号中断）、`status`、`pool-status`、派发入口（`cmd_run`），随用随清当场执行，每次触发最多处理 `10` 条（可用 `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` 覆盖）。
   - 自动处理 5 类对象：① 侧边栏已不存在（`conv_found=false` 且 `gemini_running=true`）的幽灵池记录清除 + 孤儿 `backup/` 清理；② 超额空闲对话（每目录 >2）删对话+备份；③ 被放弃的会话删对话+备份；④ 能查到来源的旧任务孤儿对话删对话+备份；⑤ 不在池且不在侧栏（`conv_found=false`）的孤儿 `backup/`。
