@@ -304,6 +304,8 @@ AUTO_GC_MAX_ITEMS_PER_TRIGGER = 10
 AUTO_GC_GONE_CACHE_MAX_IDS = 2000
 # 依据: 侧栏仍存在的个人/非池会话 backup/ 检查冷却 10 分钟，避免每次触发重复扫描个人会话
 AUTO_GC_BACKUP_SKIP_TTL_SEC = 600.0
+# 依据: status/pool-status 池内会话幽灵巡检的存活缓存 60 秒，避免连续查状态重复扫已确认存活的槽位
+AUTO_GC_POOL_ALIVE_TTL_SEC = 60.0
 # 依据: 超过 7 天仍未完成的待删记录自动过期清理，防止队列无限增长
 PENDING_CONV_DELETE_MAX_AGE_SEC = 7 * 86400
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
@@ -3239,18 +3241,28 @@ def get_auto_gc_backup_skip_ttl_sec() -> float:
     return AUTO_GC_BACKUP_SKIP_TTL_SEC
 
 
+def get_auto_gc_pool_alive_ttl_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_AUTO_GC_POOL_ALIVE_TTL_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return AUTO_GC_POOL_ALIVE_TTL_SEC
+
+
 def _auto_gc_state_file() -> Path:
     return STATE_DIR / "auto_gc_state.json"
 
 
-def _load_auto_gc_state() -> tuple[list[str], dict[str, float]]:
+def _load_auto_gc_state() -> tuple[list[str], dict[str, float], dict[str, float]]:
     p = _auto_gc_state_file()
     if not p.is_file():
-        return [], {}
+        return [], {}, {}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return [], {}
+            return [], {}, {}
         raw_gone = data.get("gone_cids")
         gone: list[str] = []
         if isinstance(raw_gone, list):
@@ -3258,24 +3270,35 @@ def _load_auto_gc_state() -> tuple[list[str], dict[str, float]]:
                 cid = _normalize_backup_conv_id(str(x or ""))
                 if cid:
                     gone.append(cid)
-        raw_skip = data.get("backup_skip_until")
-        skip_map: dict[str, float] = {}
         now = time.time()
-        if isinstance(raw_skip, dict):
-            for k, v in raw_skip.items():
-                cid = _normalize_backup_conv_id(str(k or ""))
-                try:
-                    ts = float(v)
-                except (ValueError, TypeError):
-                    continue
-                if cid and ts > now:
-                    skip_map[cid] = ts
-        return gone[-AUTO_GC_GONE_CACHE_MAX_IDS:], skip_map
+
+        def _load_ts_map(raw_map) -> dict[str, float]:
+            out: dict[str, float] = {}
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    cid = _normalize_backup_conv_id(str(k or ""))
+                    try:
+                        ts = float(v)
+                    except (ValueError, TypeError):
+                        continue
+                    if cid and ts > now:
+                        out[cid] = ts
+            return out
+
+        return (
+            gone[-AUTO_GC_GONE_CACHE_MAX_IDS:],
+            _load_ts_map(data.get("backup_skip_until")),
+            _load_ts_map(data.get("pool_alive_until")),
+        )
     except Exception:
-        return [], {}
+        return [], {}, {}
 
 
-def _save_auto_gc_state(gone: list[str], skip_map: dict[str, float]) -> None:
+def _save_auto_gc_state(
+    gone: list[str],
+    skip_map: dict[str, float],
+    pool_alive_map: dict[str, float] | None = None,
+) -> None:
     ensure_state_dirs()
     now = time.time()
     dedup_gone: list[str] = []
@@ -3290,8 +3313,12 @@ def _save_auto_gc_state(gone: list[str], skip_map: dict[str, float]) -> None:
         k: v for k, v in sorted(skip_map.items(), key=lambda kv: kv[1])[-AUTO_GC_GONE_CACHE_MAX_IDS:]
         if v > now
     }
+    pruned_alive = {
+        k: v for k, v in sorted((pool_alive_map or {}).items(), key=lambda kv: kv[1])[-AUTO_GC_GONE_CACHE_MAX_IDS:]
+        if v > now
+    }
     p = _auto_gc_state_file()
-    if not dedup_gone and not pruned_skip:
+    if not dedup_gone and not pruned_skip and not pruned_alive:
         try:
             p.unlink()
         except OSError:
@@ -3300,7 +3327,15 @@ def _save_auto_gc_state(gone: list[str], skip_map: dict[str, float]) -> None:
     try:
         tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
         tmp.write_text(
-            json.dumps({"gone_cids": dedup_gone, "backup_skip_until": pruned_skip}, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(
+                {
+                    "gone_cids": dedup_gone,
+                    "backup_skip_until": pruned_skip,
+                    "pool_alive_until": pruned_alive,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n",
             encoding="utf-8",
         )
         os.replace(tmp, p)
@@ -3417,10 +3452,63 @@ def run_auto_lightweight_gc(
         if _normalize_backup_conv_id(k)
     }
 
-    gone_list, backup_skip_until = _load_auto_gc_state()
+    gone_list, backup_skip_until, pool_alive_until = _load_auto_gc_state()
     gone_set = set(gone_list)
     state_dirty = False
     handled_short: set[str] = set()
+
+    # ── 阶段 A0（status / pool-status 池内幽灵巡检：侧栏已不存在的 idle 槽直接从 conv_pool.json 清除）──
+    if trigger in ("status", "pool_status") and pool_convs:
+        alive_ttl = get_auto_gc_pool_alive_ttl_sec()
+        ghost_audit_budget = max(budget, 10)
+        ghost_checked = 0
+        for key, entry in list(pool_convs.items()):
+            if ghost_checked >= ghost_audit_budget:
+                break
+            if not isinstance(entry, dict):
+                continue
+            sc = _normalize_backup_conv_id(key)
+            if not sc or sc in live_occupied or sc in protected_short:
+                continue
+            bpid = int(entry.get("busy_pid") or 0)
+            if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
+                continue
+            if pool_alive_until.get(sc, 0.0) > now:
+                continue
+            full_cid = _full_conv_id(sc)
+            ok, cs_data = try_check_conv_status_nonblocking(full_cid)
+            ghost_checked += 1
+            if not ok or not isinstance(cs_data, dict) or cs_data.get("lock_busy") or cs_data.get("timeout"):
+                break
+            if cs_data.get("gemini_running") is False:
+                break
+            msg = str(cs_data.get("message") or "")
+            if "未能读取" in msg or cs_data.get("screen_locked") or cs_data.get("window_unavailable_reason"):
+                break
+            if cs_data.get("conv_found") is True:
+                if alive_ttl > 0:
+                    pool_alive_until[sc] = now + alive_ttl
+                    state_dirty = True
+                continue
+            if cs_data.get("gemini_running") is True and cs_data.get("conv_found") is False:
+                _remove_conv_from_pool_locked(full_cid)
+                pool_convs.pop(key, None)
+                pool_short_set.discard(sc)
+                remove_pending_conv_deletes([full_cid, sc])
+                if is_backup_cleanup_enabled():
+                    for bdir in _find_conv_backup_dirs(full_cid, user_alias=user_alias):
+                        ok_rm, sz = _remove_backup_dir_no_follow(bdir)
+                        stats["backup_bytes"] += sz
+                        if ok_rm:
+                            stats["backup_deleted"] += 1
+                    remove_pending_backup_cleanups([full_cid, sc])
+                if sc not in gone_set:
+                    gone_set.add(sc)
+                    gone_list.append(sc)
+                    state_dirty = True
+                pool_alive_until.pop(sc, None)
+                handled_short.add(sc)
+                eprint(f"[gemini-app-run] {trigger} 自动清除侧边栏已不存在的幽灵池记录 {full_cid}。")
 
     # ── 阶段 A（①②③ 侧栏对话 + backup/ 联动清理）────────────────────────
     if is_auto_delete_convs_enabled() and remaining > 0:
@@ -3690,7 +3778,7 @@ def run_auto_lightweight_gc(
                     )
 
     if state_dirty:
-        _save_auto_gc_state(gone_list, backup_skip_until)
+        _save_auto_gc_state(gone_list, backup_skip_until, pool_alive_until)
     return stats
 
 

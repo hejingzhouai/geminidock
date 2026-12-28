@@ -756,6 +756,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC",
             "GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS",
             "GEMINI_APP_RUN_AUTO_GC_SKIP_TTL_SEC",
+            "GEMINI_APP_RUN_AUTO_GC_POOL_ALIVE_TTL_SEC",
             "FAKE_LIST_CONVS_JSON",
             "FAKE_DELETE_CONV_FAIL_IDS",
             "FAKE_DELETE_CONV_NOT_FOUND_IDS",
@@ -5583,7 +5584,7 @@ function run(argv) {
             extra={
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({
                     c_orphan: "not_found",
-                    c_in_pool: "not_found",
+                    c_in_pool: "idle",
                     c_in_sidebar: "idle",
                 }),
                 "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
@@ -7456,6 +7457,56 @@ function run(argv) {
         self.assertEqual(set(deleted), set(cids[:7]), f"expected 7 oldest excess idle deleted, got {deleted}")
         pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
         self.assertEqual(set(pool_after.keys()), set(cids[7:]), f"expected newest 2 kept, got {pool_after}")
+
+    def test_status_and_pool_status_detect_and_prune_ghost_pool_entries(self):
+        """status / pool-status 触发时检测池内侧栏已不存在的幽灵 idle 槽（含带 reserved_until），直接从池与 backup/ 清除且保留真空闲槽。"""
+        tasks_base = self.root / "gemini_tasks_gd6_ghost_status"
+        mount = os.path.realpath(str(self.parent_a))
+        ghosts = [
+            "sidebar.conversation.c_290a97aca36379e0",
+            "sidebar.conversation.c_3fc23e6f71ad2610",
+            "sidebar.conversation.c_4633af52e8b3b781",
+        ]
+        real_keep = "sidebar.conversation.c_gd6_real_keep1"
+        b_ghosts = {g: self._create_fake_conv_backup(tasks_base, g)[0] for g in ghosts}
+        b_real, _ = self._create_fake_conv_backup(tasks_base, real_keep)
+
+        now = time.time()
+        convs = {
+            g: {
+                "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                "turns": 1, "last_used_ts": now - 100.0, "last_done": True, "last_outcome": "done",
+                "reserved_until": now + 7100.0,
+            }
+            for g in ghosts
+        }
+        convs[real_keep] = {
+            "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+            "turns": 1, "last_used_ts": now - 10.0, "last_done": True, "last_outcome": "done",
+            "reserved_until": 0.0,
+        }
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
+
+        status_map = {g: "not_found" for g in ghosts}
+        status_map[real_keep] = "idle"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
+            },
+        )
+        p = subprocess.run([str(CLI_BIN), "pool-status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        for g in ghosts:
+            self.assertNotIn(g, p.stdout, f"pool-status 输出不应再列出幽灵槽 {g}")
+            self.assertFalse(b_ghosts[g].exists(), f"幽灵槽孤儿 backup/ 应同步删除: {g}")
+        self.assertIn(real_keep, p.stdout)
+        self.assertTrue(b_real.is_dir())
+        pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
+        self.assertEqual(set(pool_after.keys()), {real_keep})
 
 
 if __name__ == "__main__":
