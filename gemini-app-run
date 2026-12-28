@@ -5054,13 +5054,13 @@ def cmd_run(args) -> int:
     )
     allow_folder_menu = resolve_allow_folder_menu(args)
 
-    # 先只读解析最深已连接父目录（不碰 Gemini UI、不抢前台）
+    # 先只读解析最深已连接父目录（不碰 Gemini UI、不抢前台）；给只读 resolve-mount 至少 2s 窗口避免高负载下误判 unconnected
     queued_ts = time.time()
     dispatch_timeout_sec = get_dispatch_timeout_sec()
     dispatch_deadline_ts = queued_ts + dispatch_timeout_sec
     res_code, res_mount = run_helper_json(
         ["resolve-mount", "--dir", str(project_dir)],
-        timeout_sec=min(get_helper_call_timeout_sec(), dispatch_timeout_sec),
+        timeout_sec=max(2.0, min(get_helper_call_timeout_sec(), dispatch_timeout_sec)),
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
@@ -5195,6 +5195,8 @@ def cmd_run(args) -> int:
             eprint(f"派发失败（退出码 13）：{err_msg}")
             return 13
 
+    # 前置只读 resolve-mount / 拷贝 brief / auto-connect 完成后再开始计派发阶段超时窗口
+    dispatch_deadline_ts = time.time() + dispatch_timeout_sec
     leased_conv_id: str | None = None
     active_slot_ticket: _SlotWaitTicket | None = None
     my_pid = os.getpid()

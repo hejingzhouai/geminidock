@@ -5001,8 +5001,8 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "FAKE_DISPATCH_DELAY": "1.2",
-                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.4",
-                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.4",
+                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.8",
+                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.5",
                 "FAKE_FIND_TASK_CONV_ID": rec_cid,
                 "FAKE_FIND_TASK_CONV_WRITE_DONE": "1",
                 "FAKE_FIND_TASK_CONV_PROJECT_DIR": str(self.child_a),
@@ -5058,8 +5058,8 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "FAKE_DISPATCH_DELAY": "1.2",
-                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.4",
-                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.4",
+                "GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC": "0.8",
+                "GEMINI_APP_RUN_HELPER_TIMEOUT_SEC": "0.5",
             },
         )
         p = subprocess.run(
