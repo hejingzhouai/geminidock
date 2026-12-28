@@ -7609,5 +7609,75 @@ function run(argv) {
         self.assertFalse(backups[c_real_done_orphan].exists())
 
 
+    def test_remove_backup_dir_rejects_invalid_paths_and_logs(self):
+        """删除前严格校验 .../users/<user>/<conv_id>/backup：路径不符直接跳过并打日志，绝不误删对话目录或上层。"""
+        import contextlib
+        import io
+
+        mod = self._load_cli_module(self.state_dir)
+        base = self.root / "gemini_tasks_path_guard"
+        valid_bdir, valid_wdir = self._create_fake_conv_backup(base, "sidebar.conversation.c_valid01", payload=b"v" * 64)
+        conv_dir = valid_bdir.parent
+        user_dir = conv_dir.parent
+        users_dir = user_dir.parent
+
+        wrong_under_users = users_dir / "backup"
+        wrong_under_users.mkdir(parents=True, exist_ok=True)
+        (wrong_under_users / "f.bin").write_bytes(b"1")
+
+        wrong_under_user = user_dir / "backup"
+        wrong_under_user.mkdir(parents=True, exist_ok=True)
+        (wrong_under_user / "f.bin").write_bytes(b"2")
+
+        wrong_root_backup = base / "other" / "user1" / "c_valid01" / "backup"
+        wrong_root_backup.mkdir(parents=True, exist_ok=True)
+        (wrong_root_backup / "f.bin").write_bytes(b"3")
+
+        wrong_conv_name = users_dir / "user1" / "bad conv!" / "backup"
+        wrong_conv_name.mkdir(parents=True, exist_ok=True)
+        (wrong_conv_name / "f.bin").write_bytes(b"4")
+
+        too_deep_backup = conv_dir / "sub" / "backup"
+        too_deep_backup.mkdir(parents=True, exist_ok=True)
+        (too_deep_backup / "f.bin").write_bytes(b"5")
+
+        symlink_target = self.root / "symlink_backup_target"
+        symlink_target.mkdir(parents=True, exist_ok=True)
+        (symlink_target / "precious.txt").write_text("keep", encoding="utf-8")
+        symlink_conv_dir = users_dir / "user1" / "c_symlink01"
+        symlink_conv_dir.mkdir(parents=True, exist_ok=True)
+        symlink_bdir = symlink_conv_dir / "backup"
+        os.symlink(symlink_target, symlink_bdir)
+
+        invalid_paths = [
+            conv_dir,
+            user_dir,
+            wrong_under_users,
+            wrong_under_user,
+            wrong_root_backup,
+            wrong_conv_name,
+            too_deep_backup,
+            symlink_bdir,
+        ]
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            for bad_path in invalid_paths:
+                ok_rm, sz = mod._remove_backup_dir_no_follow(bad_path)
+                self.assertFalse(ok_rm, f"非法路径不应被删除: {bad_path}")
+                self.assertEqual(sz, 0)
+        log_text = stderr_buf.getvalue()
+        self.assertIn("跳过非法 backup/ 路径", log_text)
+        for p in (conv_dir, user_dir, wrong_under_users, wrong_under_user, wrong_root_backup, wrong_conv_name, too_deep_backup):
+            self.assertTrue(p.is_dir(), f"非法路径目录必须保持完整: {p}")
+        self.assertTrue((symlink_target / "precious.txt").is_file(), "软链目标绝不能被删除")
+
+        ok_valid, sz_valid = mod._remove_backup_dir_no_follow(valid_bdir)
+        self.assertTrue(ok_valid)
+        self.assertGreater(sz_valid, 0)
+        self.assertFalse(valid_bdir.exists())
+        self.assertTrue(conv_dir.is_dir(), "对话目录本身绝不能被删")
+        self.assertTrue((valid_wdir / "keep.txt").is_file(), "workspace/ 必须保持完整")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

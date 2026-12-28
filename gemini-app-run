@@ -2277,9 +2277,32 @@ def _find_conv_backup_dirs(conv_id: str, user_alias: str = "") -> list[Path]:
     return backup_dirs
 
 
+def _is_valid_conv_backup_dir(bdir: Path) -> bool:
+    """严格校验路径必须为 .../users/<user>/<conv_id>/backup 这一层，禁止删到对话目录或更上层，且各级均非软链。"""
+    if not isinstance(bdir, Path):
+        return False
+    if ".." in bdir.parts:
+        return False
+    if bdir.name != "backup" or bdir.is_symlink() or not bdir.is_dir():
+        return False
+    conv_dir = bdir.parent
+    user_dir = conv_dir.parent
+    users_dir = user_dir.parent
+    if users_dir.name != "users":
+        return False
+    if not user_dir.name or user_dir.name in (".", ".."):
+        return False
+    norm_cid = _normalize_backup_conv_id(conv_dir.name)
+    if not norm_cid or norm_cid != conv_dir.name:
+        return False
+    if conv_dir.is_symlink() or user_dir.is_symlink() or users_dir.is_symlink():
+        return False
+    return True
+
+
 def _calc_backup_dir_bytes(bdir: Path) -> int:
     """不跟随软链统计 backup/ 子树字节数。"""
-    if bdir.name != "backup" or bdir.is_symlink() or not bdir.is_dir():
+    if not _is_valid_conv_backup_dir(bdir):
         return 0
     total = 0
     try:
@@ -2303,8 +2326,9 @@ def _calc_backup_dir_bytes(bdir: Path) -> int:
 
 
 def _remove_backup_dir_no_follow(bdir: Path) -> tuple[bool, int]:
-    """安全整删 backup/ 子树：严禁跟随任何软链，仅删除名为 backup 的目录子树，绝不碰 workspace/ 与父目录。"""
-    if bdir.name != "backup" or bdir.is_symlink() or not bdir.is_dir():
+    """安全整删 backup/ 子树：严禁跟随任何软链，仅删除符合 .../users/<user>/<conv_id>/backup 这一层的目录子树，绝不碰 workspace/ 与父目录。"""
+    if not _is_valid_conv_backup_dir(bdir):
+        eprint(f"[gemini-app-run] 警告：跳过非法 backup/ 路径（须为 .../users/<user>/<conv_id>/backup）：{bdir}")
         return False, 0
     removed_bytes = 0
     all_ok = True
