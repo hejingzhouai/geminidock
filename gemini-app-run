@@ -278,6 +278,16 @@ MIN_LOCK_BUSY_ALERT_SEC = 0.2
 MAX_IDLE_CONVS_PER_MOUNT = 2
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
+# 依据: 用户至少 120s 无键鼠输入才自动弹出右键菜单删对话，避免打断当前操作
+DEFAULT_CONV_DELETE_HID_IDLE_SEC = 120.0
+# 依据: ioreg -c IOHIDSystem 正常耗时 <50ms，3s 超时足以兜底且不拖慢收尾
+HID_IDLE_CMD_TIMEOUT_SEC = 3.0
+# 依据: 自动删对话属低优先级后台收尾，最多等锁 5s，拿不到即入队延迟处理
+DELETE_CONV_LOCK_WAIT_SEC = 5.0
+# 依据: 对齐 drain_pending_backup_cleanups 单次上限 10 条，避免单次命令耗时过长
+CONV_DELETE_MAX_DRAIN_ITEMS = 10
+# 依据: 超过 7 天仍未完成的待删记录自动过期清理，防止队列无限增长
+PENDING_CONV_DELETE_MAX_AGE_SEC = 7 * 86400
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
 HELPER_METRICS_MAX_LINES = 200
 # 依据: 超过 200 条时截断保留最新 100 条，避免每次写入都重写文件
@@ -1866,12 +1876,15 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     return False, err
 
 
-def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
-    """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）；活跃 busy 与保留期内对话不动。"""
+def _prune_idle_pool_entries_with_removed(
+    pool: dict,
+    max_idle_per_mount: int | None = None,
+) -> list[tuple[str, str]]:
+    """每个挂载目录最多保留 K 个空闲对话，原地裁剪 conv_pool.json 并返回被裁掉的 [(conv_id, mount_key), ...]；活跃 busy 与保留期内对话不动。"""
     limit = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
     convs = pool.get("conversations")
     if not isinstance(convs, dict) or len(convs) <= limit:
-        return 0
+        return []
     now = time.time()
     by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
     for cid, entry in list(convs.items()):
@@ -1896,24 +1909,35 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
             int(entry.get("turns") or 0),
             cid,
         ))
-    pruned = 0
-    for entries in by_mount.values():
+    removed: list[tuple[str, str]] = []
+    for mount_key, entries in by_mount.items():
         if len(entries) <= limit:
             continue
         entries.sort()
         for _health_rank, _neg_ts, _turns, cid in entries[limit:]:
             if cid in convs:
                 del convs[cid]
-                pruned += 1
-    return pruned
+                removed.append((cid, mount_key))
+    return removed
 
 
-def save_pool(pool: dict):
+def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
+    """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除；活跃 busy 与保留期内对话不动。"""
+    return len(_prune_idle_pool_entries_with_removed(pool, max_idle_per_mount=max_idle_per_mount))
+
+
+def save_pool(pool: dict, *, enqueue_pruned: bool = True):
     ensure_state_dirs()
-    prune_idle_pool_entries(pool)
+    pruned = _prune_idle_pool_entries_with_removed(pool)
     tmp = POOL_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(POOL_FILE)
+    if enqueue_pruned and pruned and is_auto_delete_convs_enabled():
+        for cid, mdir in pruned:
+            try:
+                enqueue_pending_conv_delete(cid, mount_dir=mdir, reason="pool_pruned")
+            except Exception:
+                pass
 
 
 def reap_dead_pool_leases(pool: dict) -> bool:
@@ -2626,6 +2650,470 @@ def cleanup_conv_backup_db_files(conv_id: str, user_alias: str = "") -> tuple[in
     return cleanup_conv_backup(conv_id, user_alias=user_alias)
 
 
+_HID_IDLE_TIME_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
+_CONV_DELETE_FALSY_ENV = {"0", "false", "no", "off"}
+
+
+def is_auto_delete_convs_enabled() -> bool:
+    """检查是否允许任务终态与待删队列自动删除超额空闲对话（默认开启）。"""
+    raw = os.environ.get("GEMINI_APP_RUN_AUTO_DELETE_CONVS", "1").strip().lower()
+    return raw not in _CONV_DELETE_FALSY_ENV
+
+
+def get_conv_delete_idle_threshold_sec() -> float:
+    """读取自动删对话所需的最小 HID 空闲秒数阈值（默认 120.0s，下限 0.0s）。"""
+    raw = os.environ.get("GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC", "").strip()
+    if not raw:
+        return DEFAULT_CONV_DELETE_HID_IDLE_SEC
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_CONV_DELETE_HID_IDLE_SEC
+    return max(0.0, val)
+
+
+def get_hid_idle_seconds() -> float | None:
+    """获取 macOS 当前用户 HID 空闲秒数；支持 GEMINI_APP_RUN_HID_IDLE_SEC 覆盖，失败返回 None 视为非空闲。"""
+    override = os.environ.get("GEMINI_APP_RUN_HID_IDLE_SEC")
+    if override is not None and override.strip() != "":
+        try:
+            return max(0.0, float(override.strip()))
+        except ValueError:
+            return None
+    try:
+        proc = subprocess.run(
+            ["ioreg", "-c", "IOHIDSystem"],
+            capture_output=True,
+            text=True,
+            timeout=HID_IDLE_CMD_TIMEOUT_SEC,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    m = _HID_IDLE_TIME_RE.search(proc.stdout)
+    if not m:
+        return None
+    try:
+        return int(m.group(1)) / 1e9
+    except (ValueError, OverflowError):
+        return None
+
+
+def is_user_idle_for_conv_delete() -> tuple[bool, float | None]:
+    """判断用户是否空闲足够久以允许自动弹右键菜单删对话。"""
+    idle_sec = get_hid_idle_seconds()
+    threshold = get_conv_delete_idle_threshold_sec()
+    return (idle_sec is not None and idle_sec >= threshold, idle_sec)
+
+
+def _pending_conv_deletes_file() -> Path:
+    return STATE_DIR / "pending_conv_deletes.json"
+
+
+def _pending_conv_deletes_lock() -> Path:
+    return STATE_DIR / "pending_conv_deletes.lock"
+
+
+def _load_pending_conv_deletes_unlocked() -> dict:
+    p = _pending_conv_deletes_file()
+    if not p.is_file():
+        return {"pending": {}}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("pending"), dict):
+            return data
+    except Exception:
+        pass
+    return {"pending": {}}
+
+
+def _save_pending_conv_deletes_unlocked(data: dict) -> None:
+    ensure_state_dirs()
+    p = _pending_conv_deletes_file()
+    pending = data.get("pending") if isinstance(data, dict) else None
+    if not pending:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        return
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def load_pending_conv_deletes() -> dict:
+    return _load_pending_conv_deletes_unlocked()
+
+
+def enqueue_pending_conv_delete(
+    conv_id: str,
+    mount_dir: str = "",
+    user_alias: str = "",
+    reason: str = "",
+) -> None:
+    """将超额空闲对话写入待删队列（pending_conv_deletes.json），待用户空闲后补删。"""
+    cid = _normalize_backup_conv_id(conv_id)
+    if not cid:
+        return
+    ensure_state_dirs()
+    full_cid = _full_conv_id(cid)
+    mount_key = os.path.realpath(mount_dir) if mount_dir else ""
+    try:
+        with open(_pending_conv_deletes_lock(), "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = _load_pending_conv_deletes_unlocked()
+                pending = data.setdefault("pending", {})
+                now = time.time()
+                prev = pending.get(full_cid) if isinstance(pending.get(full_cid), dict) else {}
+                pending[full_cid] = {
+                    "conv_id": full_cid,
+                    "mount_dir": mount_key or str(prev.get("mount_dir") or ""),
+                    "user_alias": (user_alias or str(prev.get("user_alias") or "")).strip(),
+                    "reason": reason or str(prev.get("reason") or "deferred"),
+                    "enqueued_at": float(prev.get("enqueued_at") or now),
+                    "last_checked_at": now,
+                    "attempts": int(prev.get("attempts") or 0) + 1,
+                }
+                _save_pending_conv_deletes_unlocked(data)
+            finally:
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def remove_pending_conv_deletes(conv_ids: list[str] | set[str] | tuple[str, ...]) -> None:
+    norm_full = {_full_conv_id(c) for c in conv_ids if _normalize_backup_conv_id(c)}
+    if not norm_full or not _pending_conv_deletes_file().is_file():
+        return
+    ensure_state_dirs()
+    try:
+        with open(_pending_conv_deletes_lock(), "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = _load_pending_conv_deletes_unlocked()
+                pending = data.setdefault("pending", {})
+                changed = False
+                for k in list(pending.keys()):
+                    if k in norm_full or _full_conv_id(k) in norm_full:
+                        del pending[k]
+                        changed = True
+                if changed:
+                    _save_pending_conv_deletes_unlocked(data)
+            finally:
+                try:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _find_pool_entry(pool: dict, conv_id: str) -> tuple[str | None, dict | None]:
+    cid = _normalize_backup_conv_id(conv_id)
+    if not cid:
+        return None, None
+    convs = pool.get("conversations")
+    if not isinstance(convs, dict):
+        return None, None
+    full_cid = _full_conv_id(cid)
+    for key in (full_cid, cid):
+        entry = convs.get(key)
+        if isinstance(entry, dict):
+            return key, entry
+    for key, entry in convs.items():
+        if isinstance(entry, dict) and _normalize_backup_conv_id(key) == cid:
+            return key, entry
+    return None, None
+
+
+def _remove_conv_from_pool_locked(conv_id: str) -> bool:
+    """在公平锁下从 conv_pool.json 移除指定 conv（不触发二次裁剪入队）。"""
+    cid = _normalize_backup_conv_id(conv_id)
+    if not cid:
+        return False
+    removed = False
+    ensure_state_dirs()
+    try:
+        with fair_lock("pool-remove-conv", LOCK_PRIORITY_HIGH, wait_sec=DELETE_CONV_LOCK_WAIT_SEC) as acquired:
+            if not acquired:
+                return False
+            pool = load_pool()
+            convs = pool.get("conversations")
+            if isinstance(convs, dict):
+                for key in list(convs.keys()):
+                    if _normalize_backup_conv_id(key) == cid:
+                        del convs[key]
+                        removed = True
+                if removed:
+                    save_pool(pool, enqueue_pruned=False)
+    except OSError:
+        pass
+    return removed
+
+
+def delete_conv_safely(
+    conv_id: str,
+    *,
+    user_alias: str = "",
+    mount_dir: str = "",
+    exclude_pid: int = 0,
+    require_user_idle: bool = True,
+    enqueue_if_deferred: bool = True,
+    reason: str = "excess_idle",
+) -> dict:
+    """安全删除单个侧栏对话：活任务/预留保护 -> HID 空闲保护 -> conv-status 校验 -> 先清 backup/ -> 低优先级锁删侧栏 -> 同步清池与队列。"""
+    cid = _normalize_backup_conv_id(conv_id)
+    if not cid:
+        return {"ok": False, "status": "skipped", "reason": "invalid_conv_id", "conv_id": str(conv_id or "")}
+    full_cid = _full_conv_id(cid)
+    mount_key = os.path.realpath(mount_dir) if mount_dir else ""
+
+    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
+    if cid in live_occupied:
+        remove_pending_conv_deletes([full_cid, cid])
+        return {"ok": False, "status": "skipped", "reason": "live_task", "conv_id": full_cid}
+
+    pool = load_pool()
+    _, entry = _find_pool_entry(pool, full_cid)
+    if entry is not None:
+        if not mount_key and entry.get("mount_dir"):
+            mount_key = os.path.realpath(str(entry.get("mount_dir") or ""))
+        if entry.get("status") == "busy":
+            busy_pid = int(entry.get("busy_pid") or 0)
+            if busy_pid > 0 and busy_pid != exclude_pid and pid_alive(busy_pid):
+                remove_pending_conv_deletes([full_cid, cid])
+                return {"ok": False, "status": "skipped", "reason": "live_task", "conv_id": full_cid}
+        try:
+            if float(entry.get("reserved_until") or 0.0) > time.time():
+                remove_pending_conv_deletes([full_cid, cid])
+                return {"ok": False, "status": "skipped", "reason": "reserved", "conv_id": full_cid}
+        except (ValueError, TypeError):
+            pass
+
+    if require_user_idle:
+        idle_ok, idle_sec = is_user_idle_for_conv_delete()
+        if not idle_ok:
+            if enqueue_if_deferred:
+                enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=user_alias, reason="user_active")
+            return {"ok": False, "status": "deferred", "reason": "user_active", "conv_id": full_cid, "idle_sec": idle_sec}
+
+    cs_ok, cs_data = try_check_conv_status_nonblocking(full_cid)
+    if cs_ok and isinstance(cs_data, dict) and cs_data.get("conv_found") is False:
+        backup_removed, _ = cleanup_conv_backup(
+            full_cid, user_alias=user_alias, last_outcome="conv_gc", exclude_pid=exclude_pid
+        )
+        _remove_conv_from_pool_locked(full_cid)
+        remove_pending_conv_deletes([full_cid, cid])
+        return {"ok": True, "status": "already_gone", "reason": "conv_not_found", "conv_id": full_cid, "backup_removed": backup_removed}
+
+    safe_to_clean, safe_reason = _is_conv_status_safe_to_clean(cs_ok, cs_data)
+    if not safe_to_clean:
+        if enqueue_if_deferred:
+            enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=user_alias, reason=safe_reason)
+        return {"ok": False, "status": "deferred" if enqueue_if_deferred else "skipped", "reason": safe_reason, "conv_id": full_cid}
+
+    backup_removed, _ = cleanup_conv_backup(
+        full_cid, user_alias=user_alias, last_outcome="conv_gc", exclude_pid=exclude_pid
+    )
+
+    with fair_lock("delete-conv", LOCK_PRIORITY_LOW, wait_sec=DELETE_CONV_LOCK_WAIT_SEC) as acquired:
+        if not acquired:
+            if enqueue_if_deferred:
+                enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=user_alias, reason="lock_busy")
+            return {
+                "ok": False,
+                "status": "deferred" if enqueue_if_deferred else "failed",
+                "reason": "lock_busy",
+                "conv_id": full_cid,
+                "backup_removed": backup_removed,
+            }
+        code, data = run_helper_json(["delete-conv", "--conv-id", full_cid])
+
+    if not isinstance(data, dict):
+        data = {}
+    if code == 0 and data.get("ok") and data.get("deleted"):
+        _remove_conv_from_pool_locked(full_cid)
+        remove_pending_conv_deletes([full_cid, cid])
+        return {"ok": True, "status": "deleted", "reason": reason, "conv_id": full_cid, "backup_removed": backup_removed}
+    if data.get("conv_found") is False:
+        _remove_conv_from_pool_locked(full_cid)
+        remove_pending_conv_deletes([full_cid, cid])
+        return {"ok": True, "status": "already_gone", "reason": "conv_not_found", "conv_id": full_cid, "backup_removed": backup_removed}
+
+    fail_reason = str(data.get("error") or f"helper_exit_{code}")
+    if enqueue_if_deferred:
+        enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=user_alias, reason=fail_reason)
+    return {
+        "ok": False,
+        "status": "deferred" if enqueue_if_deferred else "failed",
+        "reason": fail_reason,
+        "conv_id": full_cid,
+        "backup_removed": backup_removed,
+        "helper_code": code,
+    }
+
+
+def cleanup_excess_idle_convs_for_mount(
+    mount_dir: str,
+    *,
+    user_alias: str = "",
+    exclude_pid: int = 0,
+    max_idle_per_mount: int | None = None,
+) -> tuple[int, int]:
+    """任务终态收尾：清理指定 mount_dir 下超额空闲对话（含刚被 save_pool 裁剪入队的条目）。返回 (deleted, deferred)。"""
+    if not is_auto_delete_convs_enabled():
+        return 0, 0
+    mount_key = os.path.realpath(mount_dir) if mount_dir else ""
+    if not mount_key:
+        return 0, 0
+
+    cap = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
+    now = time.time()
+    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
+
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    pool = load_pool()
+    convs = pool.get("conversations") if isinstance(pool, dict) else None
+    if isinstance(convs, dict):
+        idle_items: list[tuple[int, float, int, str]] = []
+        for key, entry in convs.items():
+            if not isinstance(entry, dict):
+                continue
+            entry_mount = entry.get("mount_dir") or ""
+            if (os.path.realpath(entry_mount) if entry_mount else "") != mount_key:
+                continue
+            short_cid = _normalize_backup_conv_id(key)
+            if not short_cid or short_cid in live_occupied:
+                continue
+            bpid = int(entry.get("busy_pid") or 0)
+            if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
+                continue
+            try:
+                if float(entry.get("reserved_until") or 0.0) > now:
+                    continue
+            except (ValueError, TypeError):
+                pass
+            healthy = (entry.get("last_done") is not False) and (str(entry.get("last_outcome") or "") in ("", "done"))
+            idle_items.append((0 if healthy else 1, -float(entry.get("last_used_ts") or 0.0), int(entry.get("turns") or 0), key))
+        if len(idle_items) > cap:
+            idle_items.sort()
+            for _h, _ts, _t, key in idle_items[cap:]:
+                short_cid = _normalize_backup_conv_id(key)
+                if short_cid and short_cid not in seen:
+                    seen.add(short_cid)
+                    candidates.append((_full_conv_id(short_cid), user_alias))
+
+    pending_map = (load_pending_conv_deletes().get("pending") or {}) if _pending_conv_deletes_file().is_file() else {}
+    for key, item in sorted(pending_map.items(), key=lambda kv: float((kv[1] or {}).get("enqueued_at") or 0.0)):
+        if not isinstance(item, dict):
+            continue
+        item_mount = str(item.get("mount_dir") or "")
+        if (os.path.realpath(item_mount) if item_mount else "") != mount_key:
+            continue
+        short_cid = _normalize_backup_conv_id(str(item.get("conv_id") or key))
+        if not short_cid or short_cid in seen or short_cid in live_occupied:
+            continue
+        seen.add(short_cid)
+        candidates.append((_full_conv_id(short_cid), str(item.get("user_alias") or user_alias)))
+
+    if not candidates:
+        return 0, 0
+
+    idle_ok, _ = is_user_idle_for_conv_delete()
+    if not idle_ok:
+        for full_cid, alias in candidates:
+            enqueue_pending_conv_delete(full_cid, mount_dir=mount_key, user_alias=alias, reason="user_active")
+        return 0, len(candidates)
+
+    deleted_count = 0
+    deferred_count = 0
+    for idx, (full_cid, alias) in enumerate(candidates):
+        res = delete_conv_safely(
+            full_cid,
+            user_alias=alias,
+            mount_dir=mount_key,
+            exclude_pid=exclude_pid,
+            require_user_idle=True,
+            enqueue_if_deferred=True,
+            reason="excess_idle",
+        )
+        if res.get("ok"):
+            deleted_count += 1
+        elif res.get("status") == "deferred":
+            deferred_count += 1
+            if res.get("reason") == "user_active":
+                for rem_cid, rem_alias in candidates[idx + 1:]:
+                    enqueue_pending_conv_delete(rem_cid, mount_dir=mount_key, user_alias=rem_alias, reason="user_active")
+                    deferred_count += 1
+                break
+    return deleted_count, deferred_count
+
+
+def drain_pending_conv_deletes(max_items: int = CONV_DELETE_MAX_DRAIN_ITEMS, exclude_pid: int = 0) -> tuple[int, int]:
+    """顺手排空待删对话队列（挂钩于 cmd_status / cmd_pool_status / cmd_run 入口）。未开启/无队列/非空闲时零锁秒返。"""
+    if not is_auto_delete_convs_enabled():
+        return 0, 0
+    if not _pending_conv_deletes_file().is_file():
+        return 0, 0
+    idle_ok, _ = is_user_idle_for_conv_delete()
+    if not idle_ok:
+        return 0, 0
+
+    pending_map = load_pending_conv_deletes().get("pending") or {}
+    if not pending_map:
+        return 0, 0
+
+    now = time.time()
+    expired: list[str] = []
+    active_items: list[tuple[str, dict]] = []
+    for key, item in pending_map.items():
+        if not isinstance(item, dict):
+            expired.append(key)
+            continue
+        enqueued_at = float(item.get("enqueued_at") or 0.0)
+        if enqueued_at > 0 and (now - enqueued_at) > PENDING_CONV_DELETE_MAX_AGE_SEC:
+            expired.append(key)
+            continue
+        active_items.append((key, item))
+
+    if expired:
+        remove_pending_conv_deletes(expired)
+    if not active_items:
+        return 0, 0
+
+    active_items.sort(key=lambda kv: float(kv[1].get("enqueued_at") or 0.0))
+    deleted_count = 0
+    deferred_count = 0
+    for key, item in active_items[: max(1, int(max_items))]:
+        res = delete_conv_safely(
+            str(item.get("conv_id") or key),
+            user_alias=str(item.get("user_alias") or ""),
+            mount_dir=str(item.get("mount_dir") or ""),
+            exclude_pid=exclude_pid,
+            require_user_idle=True,
+            enqueue_if_deferred=True,
+            reason="pending_drain",
+        )
+        if res.get("ok"):
+            deleted_count += 1
+        elif res.get("status") == "deferred":
+            deferred_count += 1
+            if res.get("reason") == "user_active":
+                break
+    return deleted_count, deferred_count
+
+
 def release_pool_lease(
     conv_id: str | None,
     owner_pid: int,
@@ -3249,6 +3737,7 @@ def cmd_setup_roots(args) -> int:
 def cmd_pool_status(_args) -> int:
     ensure_state_dirs()
     drain_pending_backup_cleanups(max_items=10)
+    drain_pending_conv_deletes(max_items=CONV_DELETE_MAX_DRAIN_ITEMS)
     with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
         pool = load_pool()
         if reap_dead_pool_leases(pool):
@@ -3504,6 +3993,7 @@ def cmd_gc_backups(args) -> int:
 def cmd_status(args) -> int:
     ensure_state_dirs()
     drain_pending_backup_cleanups(max_items=10)
+    drain_pending_conv_deletes(max_items=CONV_DELETE_MAX_DRAIN_ITEMS)
     files = sorted(TASKS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     running = []
     recent = []
@@ -3573,6 +4063,7 @@ def cmd_status(args) -> int:
 def cmd_run(args) -> int:
     ensure_state_dirs()
     drain_pending_backup_cleanups(max_items=5, exclude_pid=os.getpid())
+    drain_pending_conv_deletes(max_items=5, exclude_pid=os.getpid())
 
     project_dir = Path(args.dir).expanduser().resolve()
     if not project_dir.exists() or not project_dir.is_dir():
@@ -3776,6 +4267,11 @@ def cmd_run(args) -> int:
             last_outcome="cancelled",
             exclude_pid=my_pid,
         )
+        cleanup_excess_idle_convs_for_mount(
+            str(state.get("mount_dir") or mount_dir or project_dir),
+            user_alias=active_user_alias,
+            exclude_pid=my_pid,
+        )
         state["status"] = "cancelled"
         state["error"] = f"收到信号 {signum} 中断"
         state["exit_code"] = 130
@@ -3823,6 +4319,11 @@ def cmd_run(args) -> int:
             full_cid,
             user_alias=active_user_alias,
             last_outcome="abandoned",
+            exclude_pid=my_pid,
+        )
+        cleanup_excess_idle_convs_for_mount(
+            str(state.get("mount_dir") or mount_dir or project_dir),
+            user_alias=active_user_alias,
             exclude_pid=my_pid,
         )
         return full_cid
@@ -4511,6 +5012,11 @@ def cmd_run(args) -> int:
             last_outcome="abandoned" if is_abandoned_fail else "failed",
             exclude_pid=my_pid,
         )
+        cleanup_excess_idle_convs_for_mount(
+            str(resp.get("mount_dir") or state.get("mount_dir") or mount_dir or project_dir),
+            user_alias=active_user_alias,
+            exclude_pid=my_pid,
+        )
         diag = extract_ax_lock_diagnostics(resp)
         state["status"] = "failed"
         state["app_state"] = "failed"
@@ -5104,6 +5610,11 @@ def cmd_run(args) -> int:
             leased_conv_id or active_conv_id or target_conv_id or "",
             user_alias=active_user_alias,
             last_outcome=lease_last_outcome or str(state.get("status") or ""),
+            exclude_pid=my_pid,
+        )
+        cleanup_excess_idle_convs_for_mount(
+            str(actual_mount or mount_dir or project_dir),
+            user_alias=active_user_alias,
             exclude_pid=my_pid,
         )
 
