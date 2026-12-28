@@ -2057,7 +2057,15 @@ def filter_preferred_convs_live(
 # 铁律「会话完成后立即清备份」：终态且经 conv-status 确认不在进行中、不在「需要注意」时整删 backup/ 子树，不跟软链，不动 workspace/ 与会话本身。
 BACKUP_DB_CLEANUP_SUFFIXES = (".db", ".db-wal", ".db-shm")
 BACKUP_DB_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-TERMINAL_TASK_STATUSES = {"done", "failed", "abandoned", "cancelled", "exited", "partial"}
+TERMINAL_TASK_STATUSES = {
+    "done",
+    "failed",
+    "abandoned",
+    "cancelled",
+    "exited",
+    "partial",
+    "timeout",
+}
 
 
 def get_gemini_tasks_base_dir() -> Path:
@@ -2245,9 +2253,39 @@ def _remove_backup_dir_no_follow(bdir: Path) -> tuple[bool, int]:
     return (all_ok and not bdir.exists()), removed_bytes
 
 
+def _extract_abandoned_conv_ids(st: dict) -> set[str]:
+    """从任务状态字典提取并归一化 abandoned_conv_ids 为短会话 ID 集合。"""
+    abandoned_raw = st.get("abandoned_conv_ids")
+    if not isinstance(abandoned_raw, (list, set, tuple)):
+        return set()
+    abandoned: set[str] = set()
+    for item in abandoned_raw:
+        if item is None:
+            continue
+        norm = _normalize_backup_conv_id(str(item))
+        if norm:
+            abandoned.add(norm)
+    return abandoned
+
+
 def collect_live_occupied_conv_ids(exclude_pid: int = 0) -> set[str]:
-    """收集当前仍被存活 gemini-app-run 进程占用的会话短 ID（含 TASKS_DIR 与 conv_pool.json）。"""
+    """收集当前仍被存活 gemini-app-run 进程占用的会话短 ID（含 TASKS_DIR 与 conv_pool.json）。
+
+    规则：
+    1. 跳过状态属于 TERMINAL_TASK_STATUSES 或进程已退出的任务记录；
+    2. 存活进程若已在任务状态 JSON 的 abandoned_conv_ids 中声明放弃某旧会话：
+       - 若其 conv_id 尚未切换走且命中 abandoned_conv_ids，不计入 occupied；
+       - 若 conv_pool.json 中仍残留同一进程（或同一 task_id）对该旧会话的 busy 标记，
+         且该进程未重新将其作为活跃 conv_id，亦不计入 occupied；
+    3. 若另一个存活进程（未放弃该会话）在 TASKS_DIR 或 conv_pool.json 中占用同一会话，
+       仍必须计入 occupied，保证 gc-backups 安全跳过并标记为 live_task。
+    """
     occupied: set[str] = set()
+    abandoned_by_pid: dict[int, set[str]] = {}
+    active_by_pid: dict[int, set[str]] = {}
+    abandoned_by_task_id: dict[str, set[str]] = {}
+    active_by_task_id: dict[str, set[str]] = {}
+
     if TASKS_DIR.is_dir():
         try:
             for f in TASKS_DIR.glob("*.json"):
@@ -2260,28 +2298,64 @@ def collect_live_occupied_conv_ids(exclude_pid: int = 0) -> set[str]:
                 status = str(st.get("status") or "").strip().lower()
                 if status in TERMINAL_TASK_STATUSES:
                     continue
-                pid = int(st.get("pid") or 0)
+                try:
+                    pid = int(st.get("pid") or 0)
+                except (TypeError, ValueError):
+                    continue
                 if pid <= 0 or (exclude_pid and pid == exclude_pid):
                     continue
-                if pid_alive(pid):
-                    cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
-                    if cid:
-                        occupied.add(cid)
+                if not pid_alive(pid):
+                    continue
+
+                task_id = str(st.get("task_id") or "").strip()
+                abandoned_set = _extract_abandoned_conv_ids(st)
+                if abandoned_set:
+                    abandoned_by_pid.setdefault(pid, set()).update(abandoned_set)
+                    if task_id:
+                        abandoned_by_task_id.setdefault(task_id, set()).update(abandoned_set)
+
+                cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
+                if cid and cid not in abandoned_set:
+                    occupied.add(cid)
+                    active_by_pid.setdefault(pid, set()).add(cid)
+                    if task_id:
+                        active_by_task_id.setdefault(task_id, set()).add(cid)
         except OSError:
             pass
+
     pool = load_pool()
     for raw_cid, entry in (pool.get("conversations") or {}).items():
         if not isinstance(entry, dict):
             continue
         if entry.get("status") != "busy":
             continue
-        bpid = int(entry.get("busy_pid") or 0)
+        try:
+            bpid = int(entry.get("busy_pid") or 0)
+        except (TypeError, ValueError):
+            continue
         if bpid <= 0 or (exclude_pid and bpid == exclude_pid):
             continue
-        if pid_alive(bpid):
-            cid = _normalize_backup_conv_id(str(raw_cid or ""))
-            if cid:
-                occupied.add(cid)
+        if not pid_alive(bpid):
+            continue
+
+        cid = _normalize_backup_conv_id(str(raw_cid or ""))
+        if not cid:
+            continue
+
+        # 同一存活进程已放弃该会话且未重新激活，忽略 conv_pool.json 中残留的旧 busy 标记
+        if cid not in active_by_pid.get(bpid, ()):
+            if cid in abandoned_by_pid.get(bpid, ()):
+                continue
+            entry_task_id = str(entry.get("task_id") or "").strip()
+            if (
+                entry_task_id
+                and cid in abandoned_by_task_id.get(entry_task_id, ())
+                and cid not in active_by_task_id.get(entry_task_id, ())
+            ):
+                continue
+
+        occupied.add(cid)
+
     return occupied
 
 
