@@ -4,9 +4,25 @@
 
 ## [Unreleased]
 
+### 变更
+- **无空闲槽时默认直接新建对话（`allow_folder_menu` 默认 `True`，新增 `--no-new-conv`）**：
+  - 有可复用空闲槽时仍优先零弹窗复用；池中无可用空闲槽时，现默认直接走新建对话流程（沿用 `fresh-dispatch` 单锁串行与退出码 `12` 自动退避重试 `1` 次）。
+  - 如需恢复旧的「仅复用、不新建」行为，可传 CLI 参数 `--no-new-conv` 或设环境变量 `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`。
+  - FCFS 排队（`--wait-slot` / MCP `wait_slot_minutes`，默认 `30` 分钟，`0` 立即失败）现在仅在「关闭了自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）」或「新建对话重试后仍失败（触发 `fresh_fallback=reuse`）」时触发。
+  - 当前代码未设每目录总会话/并发硬上限；`MAX_IDLE_CONVS_PER_MOUNT=2` 仅限制任务结束后保留在复用池中的空闲槽数量（可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖）。
+- **`backup/` 清理统一收口到会话删除路径（`delete_conv_safely`）**：
+  - 只要会话还留在 `conv_pool.json` 或侧边栏中可能被复用，任务结束（`done`/`failed`/`timeout`）后不再立即删除其 `backup/`，避免复用会话的备份状态被提前破坏。
+  - 超额空闲会话自动清理（每目录保留 2 个空闲槽）、`gc-convs` 清理，或被放弃会话（换对话重派 / `fresh` 退回复用 / 首派退出码 `14`，先从池摘除并标 `abandoned`）走删对话流程时，在侧边栏删除成功（且 `conv-status` 确认非生成中、非需要注意、无存活任务占用）的那一刻同步整删 `backup/`（绝不碰 `workspace/`、不跟软链）。
+  - 若因用户在操作电脑（`HIDIdleTime < 120s`）或删除失败而延后入 `pending_conv_deletes.json`，`backup/` 也一并延后，直到后续 `status`/`pool-status`/派发入口补删对话成功时才删。
+  - `gc-backups` 与旧待清单 `pending_backup_cleanups.json` 补删现在仅清理「对应会话既不在 `conv_pool.json` 里、也不在侧边栏里（`conv_found=false`）」且无存活任务占用的孤儿 `backup/`。
+- **全自动轻量清理（`run_auto_lightweight_gc`，日常无需手动执行 `gc-convs` / `gc-backups`）**：
+  - 自动挂钩于每次任务结束（正常完成 / 超时 / 派发失败 / 信号中断）、`status`、`pool-status`、派发入口（`cmd_run`），每次触发最多处理 `10` 条（可用 `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` 覆盖）。
+  - 自动清理 4 类对象：① 超额空闲对话（每目录 >2）删对话+备份；② 被放弃的会话删对话+备份；③ 能查到来源的旧任务孤儿对话删对话+备份；④ 不在池且不在侧栏（`conv_found=false`）的孤儿 `backup/`。
+  - 用户活跃（`HIDIdleTime < 120s`）时 ①②③ 零弹窗写入 `pending_conv_deletes.json`，空闲后自动补删；来源不明的对话绝不自动删；`gc-convs` / `gc-backups` 保留为手动兜底。
+
 ### 新增
 - **无空闲槽 FCFS 排队等待（`--wait-slot` / MCP `wait_slot_minutes`）**：
-  - 无空闲可复用会话且不允许建槽时，不再立刻退出码 `13`，改为基于按目录隔离的票据队列（`slot_queue/`）按先来先服务（FCFS）排队等待槽位释放。
+  - 在关闭自动新建或新建对话重试仍失败（触发 `fresh_fallback=reuse`）且无空闲可复用槽位时，不再立刻退出码 `13`，改为基于按目录隔离的票据队列（`slot_queue/`）按先来先服务（FCFS）排队等待槽位释放。
   - CLI 新增 `--wait-slot <分钟>` 参数（默认 `30`；环境变量 `GEMINI_APP_RUN_WAIT_SLOT_MIN` 可覆盖；`0` 表示旧行为立刻失败）；等待期间每 60 秒向 stderr 输出一行心跳（当前第几位、已等待多久），超时仍按退出码 `13` 失败并写明「等待 N 分钟无空闲槽」。
   - `mcp_server.py` 的 `dispatch` 工具 Schema 新增可选非负整数参数 `wait_slot_minutes`（默认 `30`）并透传 `--wait-slot`。
 - **`--fresh` 失败自动退回复用空闲槽（`fresh_fallback=reuse`）**：
@@ -27,7 +43,7 @@
   - 连续 `dispatch` 超时统计忽略人为/环境变量改小超时的测试调用（`custom_timeout`），任一成功派发即清零且限定 30 分钟时效窗口（`GEMINI_APP_RUN_DISPATCH_TIMEOUT_WINDOW_SEC` 可覆盖）；存在活跃 `busy` 会话时禁止自动重启 App，改为本单退出码 `13` 供调用方重派。
   - `ax_helper.swift` 新增 `--fresh` / `--force-new` 标志跳过未登记旧会话扫描，杜绝 `--fresh` 误走 `reuse`；重试失败退回复用时优先选择 0 轮空槽并记录日志。
   - `create_task_dir` 改为加全局 `task_id.lock` 并跨全部任务记录（`tasks/` + `task_ids/`）查重，彻底杜绝两目录同秒并发 `task_id` 撞号。
-  - 任务结束（`done` / `failed` / `abandoned` / `cancelled`）后自动清理该会话 `~/.gemini/tasks/users/<alias>/<conv>/backup/` 下的 `*.db` / `*.db-wal` / `*.db-shm`（不跟随软链、保留其他文件，可通过 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB=0` 关闭），防止大数据库 APFS 克隆备份在库写入后占爆磁盘。
+  - （注：后续已由上方 `[Unreleased]` 的 `delete_conv_safely` 统一收口替代。）早期修复曾在任务结束后自动清理 `~/.gemini/tasks/users/<alias>/<conv>/backup/` 下的 `*.db` / `*.db-wal` / `*.db-shm`（不跟随软链、保留其他文件，可通过 `GEMINI_APP_RUN_CLEANUP_BACKUP_DB=0` 关闭），防止大数据库 APFS 克隆备份在库写入后占爆磁盘。
   - `status` 对已自动延时的运行中任务显示延时次数与当前上限分钟数。
 
 ## [1.4.0] - 2026-12-16

@@ -40,28 +40,38 @@
 
 ---
 
-## 四、独立新对话隔离（`--fresh` / MCP `fresh`）
+## 四、独立新对话与缺槽自动新建（`--fresh` / `--no-new-conv` / MCP `fresh`）
 
-- **默认行为（`fresh=false`）**：派发任务默认从会话复用池（`conv_pool.json`）挑选空闲旧对话以实现零弹窗派发。
+- **默认行为（`fresh=false` + `allow_folder_menu=True`）**：有可复用空闲槽时仍优先从会话复用池（`conv_pool.json`）零弹窗复用；池中无可用空闲槽时，现默认直接走新建对话流程（沿用 `fresh-dispatch` 单锁串行与退出码 `12` 自动退避重试 `1` 次）。
+- **恢复「仅复用、不新建」**：如需关闭无空闲槽自动新建，可传 CLI 参数 `--no-new-conv` 或设环境变量 `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`。
 - **按需强制新开对话**：当多个独立任务不想共享同一对话历史、避免串上下文时，可显式开启 `fresh`（从首次派发起直接新建 Gemini 对话，不挑旧槽）：
   - **CLI 用法**：
     ```bash
     gemini-app-run --dir ~/projects/my-app --brief /tmp/gemini-brief.md --fresh --timeout 20
     ```
   - **MCP 用法**：调用 `dispatch(dir=..., brief_text=..., fresh=true)`（`fresh` 为可选布尔参数，默认 `false`，保持向后兼容）。
-- **全程串行 + 自动重试**：`--fresh` 新开对话全过程（新建对话→选文件夹→切任务模式→拿 `conv_id`→入池）在单一 `dispatch.lock`（`fresh-dispatch`）下全程原子串行；遇到退出码 `12` 或「派发未拿到 `conv_id`」时，自动退避 `5~10` 秒重试 `1` 次（可用环境变量 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖）。
-- **重试仍失败自动退回复用**：若 `--fresh` 重试后仍失败，会自动改走复用空闲槽（无空闲槽时进入下方 FCFS 排队等待），任务状态记录 `fresh_fallback=reuse` 并在 stderr 明确提示，不再整单失败。
+- **全程串行 + 自动重试**：`--fresh` 及无空闲槽自动新建全过程（新建对话→选文件夹→切任务模式→拿 `conv_id`→入池）在单一 `dispatch.lock`（`fresh-dispatch`）下全程原子串行；遇到退出码 `12` 或「派发未拿到 `conv_id`」时，自动退避 `5~10` 秒重试 `1` 次（可用环境变量 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖）。
+- **重试仍失败自动退回复用**：若新建重试后仍失败，会自动改走复用空闲槽（无空闲槽时进入下方 FCFS 排队等待），任务状态记录 `fresh_fallback=reuse` 并在 stderr 明确提示，不再整单失败。
 
 ---
 
-## 五、高并发排队、槽位上限与防迟到写入
+## 五、高并发排队、槽位上限、`backup/` 清理与防迟到写入
 
 - **无空闲槽 FCFS 排队等待（`--wait-slot` / MCP `wait_slot_minutes`）**：
-  - 无空闲可复用会话且不允许建槽时，不再立刻以退出码 `13` 失败，改为按先来先服务（FCFS）排队等待槽位释放。
-  - CLI 新增 `--wait-slot <分钟>`（默认 `30`；环境变量 `GEMINI_APP_RUN_WAIT_SLOT_MIN` 可覆盖；`0` 表示旧行为立刻失败）；等待期间每 60 秒向 stderr 打印一行心跳（含当前第几位、已等待时长）；超时仍以退出码 `13` 失败并写明「等待 N 分钟无空闲槽」。
-  - MCP `dispatch` 新增可选整数参数 `wait_slot_minutes`（默认 `30`，最小 `0`）并透传给 `--wait-slot`。
-- **每目录空闲槽默认上限 `2`**：
-  - `MAX_IDLE_CONVS_PER_MOUNT` 默认上限为 `2`（多 Agent 高并发场景下可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量覆盖调大）。
+  - 仅在「关闭了自动新建（`--no-new-conv` / `GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0`）」或「新建对话重试后仍失败（触发 `fresh_fallback=reuse`）」时，才会按先来先服务（FCFS）排队等待槽位释放。
+  - CLI `--wait-slot <分钟>` 默认 `30`（环境变量 `GEMINI_APP_RUN_WAIT_SLOT_MIN` 可覆盖；`0` 表示立刻退出码 `13` 失败）；等待期间每 60 秒向 stderr 打印一行心跳（含当前第几位、已等待时长）；超时以退出码 `13` 失败并写明「等待 N 分钟无空闲槽」。
+  - MCP `dispatch` 可选整数参数 `wait_slot_minutes`（默认 `30`，最小 `0`）并透传给 `--wait-slot`。
+- **无总会话硬上限，`MAX_IDLE_CONVS_PER_MOUNT=2` 仅限保留的空闲槽**：
+  - 当前代码未设每目录总会话/并发硬上限；`MAX_IDLE_CONVS_PER_MOUNT=2`（可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖）仅限制任务结束后保留在复用池中的空闲槽数量。
+- **`backup/` 只在会话确定不再用时清理（统一收口 `delete_conv_safely`）**：
+  - 只要会话还留在 `conv_pool.json` 或侧边栏中可能被复用，任务结束（`done`/`failed`/`timeout`）后不再立即删除其 `backup/`，避免提前破坏备份状态。
+  - 当超额空闲会话被自动清理（每目录保留 2 个空闲槽）、`gc-convs` 清理，或被放弃会话（换对话重派 / `fresh` 退回复用 / 首派退出码 `14`，先从池摘除并标 `abandoned`）走删对话流程时，在侧边栏删除成功（且 `conv-status` 确认非生成中、非需要注意、无存活任务占用）的那一刻同步整删 `backup/`（绝不碰 `workspace/`、不跟软链）。
+  - 若因用户在操作电脑（`HIDIdleTime < 120s`）或删除失败而延后入 `pending_conv_deletes.json`，`backup/` 也一并延后，直到后续 `status`/`pool-status`/派发入口补删对话成功时才删。
+  - `gc-backups` 与旧待清单 `pending_backup_cleanups.json` 补删仅清理「对应会话既不在 `conv_pool.json` 里、也不在侧边栏里（`conv_found=false`）」且无存活任务占用的孤儿 `backup/`。
+- **全自动轻量清理（日常无需手动跑 `gc-convs` / `gc-backups`）**：
+  - 自动触发点：每次任务结束（正常完成 / 超时 / 派发失败 / 信号中断）、`status`、`pool-status`、派发入口（`cmd_run`），每次触发最多处理 `10` 条（可用 `GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS` 覆盖）。
+  - 自动覆盖 4 类：① 超额空闲对话（每目录 >2）删对话+备份；② 被放弃的会话删对话+备份；③ 能查到来源的旧任务孤儿对话删对话+备份；④ 已不在池且不在侧栏的孤儿 `backup/` 删掉。
+  - 用户活跃（`HIDIdleTime < 120s`）时 ①②③ 零弹窗写入 `pending_conv_deletes.json`，空闲后自动补删；来源不明的对话绝不自动删；`gc-convs` / `gc-backups` 保留为手动兜底。
 - **防迟到写入（回查恢复与 `ABANDONED` 标记）**：
   - 派发超时或未拿到 `conv_id` 时不会直接报失败，而是先按 `task_id` 回查侧边栏/会话正文（`find-task-conv`）确认是否已启动；命中则回填 `conv_id` 转入正常等待 `result.md`。
   - 确认未启动才报失败，并尝试停掉可疑会话、在任务目录写入 `.abandoned` 标记且在 `result.md` 末行追加 `ABANDONED`，防止调用方重派后出现迟到写入。
