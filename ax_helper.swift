@@ -4,6 +4,12 @@ import Darwin
 import Foundation
 import IOKit.pwr_mgt
 
+@_silgen_name("_AXUIElementCreateWithRemoteToken")
+func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>?
+
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 // MARK: - Exit codes
 // 0: success
 // 10: missing Accessibility permission
@@ -604,6 +610,67 @@ func ensureGeminiRunning() -> NSRunningApplication? {
     return getGeminiApp()
 }
 
+private var cachedCrossSpaceMainWindow: AXUIElement? = nil
+private var cachedCrossSpacePID: pid_t = 0
+private var crossSpaceLookupAttempted: Bool = false
+
+/// 当目标窗口位于其他 macOS Space（例如用户处于全屏 Paseo / macOS VM）导致 kAXWindowsAttribute 返回空时，
+/// 借鉴 alt-tab-macos 通过私有接口 _AXUIElementCreateWithRemoteToken 按 CGWindowID 精确查找窗口 AXUIElement，
+/// 全程不切 Space、不激活 Gemini、不抢焦点。
+func findMainWindowViaRemoteToken(_ axApp: AXUIElement) -> AXUIElement? {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(axApp, &pid) == .success, pid > 0 else { return nil }
+    if crossSpaceLookupAttempted && cachedCrossSpacePID == pid {
+        if let cached = cachedCrossSpaceMainWindow,
+           axString(cached, kAXSubroleAttribute) == "AXStandardWindow" {
+            return cached
+        }
+        return nil
+    }
+    cachedCrossSpacePID = pid
+    crossSpaceLookupAttempted = true
+    cachedCrossSpaceMainWindow = nil
+
+    let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+    var targetWids: Set<CGWindowID> = []
+    for w in list where (w[kCGWindowOwnerPID as String] as? Int32) == pid {
+        let layer = w[kCGWindowLayer as String] as? Int ?? -1
+        let bounds = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        let h = bounds["Height"] as? Double ?? 0
+        if layer == 0 && h >= Double(kMainWindowMinHeight),
+           let wid = w[kCGWindowNumber as String] as? UInt32 {
+            targetWids.insert(wid)
+        }
+    }
+    guard !targetWids.isEmpty else { return nil }
+
+    var buf = Data(count: 20)
+    var pidLE = pid
+    buf.replaceSubrange(0..<4, with: Data(bytes: &pidLE, count: 4))
+    var magic: Int32 = 0x636f636f
+    buf.replaceSubrange(8..<12, with: Data(bytes: &magic, count: 4))
+
+    var fallbackMatch: AXUIElement? = nil
+    for elemId: UInt64 in 0..<5000 {
+        var eid = elemId
+        buf.replaceSubrange(12..<20, with: Data(bytes: &eid, count: 8))
+        guard let unm = _AXUIElementCreateWithRemoteToken(buf as CFData) else { continue }
+        let el = unm.takeRetainedValue()
+        var wid: CGWindowID = 0
+        guard _AXUIElementGetWindow(el, &wid) == .success, targetWids.contains(wid) else { continue }
+        if axString(el, kAXSubroleAttribute) != "AXStandardWindow" { continue }
+        if axString(el, "AXIdentifier") == "open-panel" { continue }
+        let title = axString(el, kAXTitleAttribute)
+        if title == "Gemini" || title.hasPrefix("Gemini -") || title.hasPrefix("Gemini –") {
+            cachedCrossSpaceMainWindow = el
+            return el
+        }
+        if fallbackMatch == nil { fallbackMatch = el }
+    }
+    cachedCrossSpaceMainWindow = fallbackMatch
+    return fallbackMatch
+}
+
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
     let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
     let candidates = windows.filter { w in
@@ -616,7 +683,10 @@ func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
     if let main = candidates.first(where: { let t = axString($0, kAXTitleAttribute); return t == "Gemini" || t.hasPrefix("Gemini -") || t.hasPrefix("Gemini –") }) {
         return main
     }
-    return candidates.first
+    if let first = candidates.first {
+        return first
+    }
+    return findMainWindowViaRemoteToken(axApp)
 }
 
 func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
@@ -5795,7 +5865,11 @@ if cmd == "delete-conv" {
     func finishDelete(_ res: JSONResult) -> Never {
         var out = res
         let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled || postVerifyScrolled)
-        let r = restoreDesktopAfterFolderMenu(snapshot: deleteSnap, app: app, axApp: axApp)
+        let currentFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let needRestore = (deleteSnap.prevNonGeminiApp != nil && currentFrontPID != deleteSnap.prevNonGeminiApp?.processIdentifier)
+        let r: (restored: Bool, steps: [String], elapsedSec: Double) = needRestore
+            ? restoreDesktopAfterFolderMenu(snapshot: deleteSnap, app: app, axApp: axApp)
+            : (true, [], 0.0)
         out.sidebar_scrolled = search.scrolled || postVerifyScrolled
         out.sidebar_scroll_before = search.scrollBefore
         out.sidebar_scroll_after = scrollAfter
@@ -5956,7 +6030,18 @@ if cmd == "delete-conv" {
         return nil
     }
 
+    func triggerShowMenuAsync(_ target: AXUIElement) -> DispatchSemaphore {
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            AXUIElementSetMessagingTimeout(target, 3.0)
+            _ = AXUIElementPerformAction(target, kAXShowMenuAction as CFString)
+            sem.signal()
+        }
+        return sem
+    }
+
     var openedMenu: AXUIElement? = nil
+    var showMenuSem: DispatchSemaphore? = nil
     if let moreBtn = findSidebarMoreButtonForDelete(btnNow) {
         _ = axPress(moreBtn)
         _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
@@ -5965,17 +6050,25 @@ if cmd == "delete-conv" {
         }
     }
     if openedMenu == nil {
-        _ = AXUIElementPerformAction(btnNow, kAXShowMenuAction as CFString)
+        let sem = triggerShowMenuAsync(btnNow)
+        showMenuSem = sem
         _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
             openedMenu = findOpenDeleteContextMenu()
             return openedMenu != nil
         }
+        if openedMenu == nil {
+            _ = sem.wait(timeout: .now() + 0.5)
+        }
     }
     if openedMenu == nil, let parent = axParent(btnNow) {
-        _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
+        let sem = triggerShowMenuAsync(parent)
+        showMenuSem = sem
         _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
             openedMenu = findOpenDeleteContextMenu()
             return openedMenu != nil
+        }
+        if openedMenu == nil {
+            _ = sem.wait(timeout: .now() + 0.5)
         }
     }
 
@@ -6002,7 +6095,10 @@ if cmd == "delete-conv" {
     }
 
     let pressDeleteErr = axPress(deleteItem)
-    if pressDeleteErr != .success {
+    if let sem = showMenuSem {
+        _ = sem.wait(timeout: .now() + 0.5)
+    }
+    if pressDeleteErr != .success && pressDeleteErr != .cannotComplete && pressDeleteErr != .notImplemented {
         _ = axCancel(menu)
         finishDelete(JSONResult(
             ok: false,
@@ -6118,6 +6214,7 @@ if cmd == "delete-conv" {
         AXError.success.rawValue,
         AXError.cannotComplete.rawValue,
         AXError.invalidUIElement.rawValue,
+        AXError.notImplemented.rawValue,
     ]
     if !acceptableConfirmErrors.contains(confirmErr.rawValue) {
         dismissDeleteDialogIfPresent()
