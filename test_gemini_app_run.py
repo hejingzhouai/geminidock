@@ -3285,7 +3285,14 @@ function run(argv) {
                                capture_output=True, text=True, timeout=5)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout).get("tool_allowed"), "matched", desc)
-        for bad in ("Allow always", "不允许", "拒绝"):
+        for persistent in ("Allow always", "Always allow", "始终允许", "允许本对话"):
+            p = subprocess.run([str(helper_bin), "self-test-allow-button", "--desc", persistent],
+                               capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out.get("tool_allowed"), "matched", persistent)
+            self.assertEqual(out.get("approved_priority"), 200, persistent)
+        for bad in ("不允许", "拒绝", "取消", "Deny", "Cancel"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--desc", bad],
                                capture_output=True, text=True, timeout=5)
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -4584,6 +4591,145 @@ function run(argv) {
         self.assertTrue(b_busy.is_dir(), "进行中会话 backup/ 必须保留")
         self.assertTrue(b_attn.is_dir(), "需要注意会话 backup/ 必须保留")
         self.assertTrue(b_live.is_dir(), "存活 gemini-app-run 任务占用会话 backup/ 必须保留")
+
+    def test_ax_helper_auto_approve_real_captured_cards_and_button_priority(self):
+        """使用 3 个真实失败会话捕获的确认卡原文测试任意确认卡放行、长期允许优先、以及普通聊天隔离。"""
+        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+
+        def run_card(payload: dict) -> dict:
+            p = subprocess.run(
+                [str(helper_bin), "self-test-auto-approve-card", "--payload", json.dumps(payload, ensure_ascii=False)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+
+        auto_conv = [
+            "读 .gemini-task/20261228-095016/brief.md 照做（工作目录 /Users/xuxiangsun/Desktop/survey），分批写同目录 result.md，全部做完最后一行写 DONE。"
+        ]
+
+        # 真实样例 1: c_ff6f705e9a6341cf（运行网络命令卡片）
+        r1 = run_card({
+            "card_title": "运行命令",
+            "card_texts": [
+                "我需要运行一个需要网络访问权限的命令。这可能包括访问互联网以下载或共享数据。",
+                "调用 Wind CLI 检索A股实时盘口买一卖一挂单量工具及参数定义",
+                'cd /Users/xuxiangsun/.gemini/config/skills/wind-mcp-skill && WIND_SKILL_AUTO_UPDATE=0 node scripts/cli.mjs search "A股实时盘口 买一量 卖一量 挂单量" --top-k 5',
+            ],
+            "buttons": [
+                {"id": "tab_stop_拒绝", "desc": "拒绝", "enabled": True},
+                {"id": "tab_stop_允许", "desc": "允许", "enabled": True},
+            ],
+            "conv_texts": auto_conv,
+        })
+        self.assertEqual(r1["message"], "approved")
+        self.assertEqual(r1["approved_button"], "允许")
+        self.assertEqual(r1["approved_card_title"], "运行命令")
+        self.assertIn("Wind CLI", r1["approved_card_body"])
+
+        # 真实样例 2: c_dec89b54dafce7c3（授予目录访问权限卡片）
+        r2 = run_card({
+            "card_title": "要授予对“wind-mcp-skill”的访问权限吗？",
+            "card_texts": ["要允许 Gemini 为完成任务而查看和控制“wind-mcp-skill”吗？了解详情"],
+            "buttons": [
+                {"id": "tab_stop_取消", "desc": "取消", "enabled": True},
+                {"id": "tab_stop_允许", "desc": "允许", "enabled": True},
+            ],
+            "conv_texts": auto_conv,
+        })
+        self.assertEqual(r2["message"], "approved")
+        self.assertEqual(r2["approved_button"], "允许")
+        self.assertIn("wind-mcp-skill", r2["approved_card_title"])
+
+        # 真实样例 3: c_9716bf6a263a30dc + 长期允许优先级（始终允许 > 允许）
+        r3 = run_card({
+            "card_title": "运行命令",
+            "card_texts": [
+                "查询 Wind CLI 中可用于拉取 A 股年报审计意见类别的工具与参数定义。",
+                "长正文测试" + ("A" * 400),
+            ],
+            "buttons": [
+                {"id": "tab_stop_拒绝", "desc": "拒绝", "enabled": True},
+                {"id": "tab_stop_允许", "desc": "允许", "enabled": True},
+                {"id": "tab_stop_始终允许", "desc": "始终允许", "enabled": True},
+            ],
+            "conv_texts": auto_conv,
+        })
+        self.assertEqual(r3["message"], "approved")
+        self.assertEqual(r3["approved_button"], "始终允许")
+        self.assertEqual(r3["approved_priority"], 200)
+        self.assertLessEqual(len(r3["approved_card_body"]), 300)
+
+        # 其他优先级组合：Always allow / 允许本对话 > Allow / 批准 > 继续 / 确认 / Run / Yes
+        for btns, expect_btn in (
+            ([{"desc": "Cancel"}, {"desc": "Allow"}, {"desc": "Always allow"}], "Always allow"),
+            ([{"desc": "拒绝"}, {"desc": "允许"}, {"desc": "允许本对话"}], "允许本对话"),
+            ([{"desc": "取消"}, {"desc": "继续"}], "继续"),
+            ([{"desc": "取消"}, {"desc": "确认"}], "确认"),
+            ([{"desc": "Deny"}, {"desc": "Run"}], "Run"),
+            ([{"desc": "No"}, {"desc": "Yes"}], "Yes"),
+            ([{"desc": "拒绝"}, {"desc": "批准"}], "批准"),
+        ):
+            rr = run_card({
+                "card_title": "任意未知确认卡",
+                "card_texts": ["请确认是否继续操作"],
+                "buttons": btns,
+                "conv_texts": auto_conv,
+            })
+            self.assertEqual(rr.get("approved_button"), expect_btn, (btns, rr))
+
+        # 铁律隔离：普通聊天（无 gemini-app-run 特征）绝不自动批准
+        r_normal = run_card({
+            "card_title": "运行命令",
+            "card_texts": ["rm -rf /tmp/demo"],
+            "buttons": [
+                {"id": "tab_stop_拒绝", "desc": "拒绝", "enabled": True},
+                {"id": "tab_stop_允许", "desc": "允许", "enabled": True},
+            ],
+            "conv_texts": ["帮我整理一下今天的旅行行程"],
+        })
+        self.assertFalse(r_normal["automated_session"])
+        self.assertIsNone(r_normal.get("tool_allowed"))
+        self.assertIsNone(r_normal.get("approved_button"))
+
+    def test_auto_approve_appends_to_auto_approve_log_with_300_char_limit(self):
+        """每次自动放行把会话 id、卡片标题、正文前 300 字与按下按钮追加到状态目录 auto-approve.log。"""
+        cid = "sidebar.conversation.c_log_approve01"
+        long_body = "调用 Wind CLI 检索盘口数据 " + ("X" * 450)
+        extra_payload = {
+            "approved_card_title": "运行命令",
+            "approved_card_body": long_body,
+            "approved_button": "始终允许",
+        }
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_SKIP_INITIAL_RESULT": "1",
+                "FAKE_CONV_ID": cid,
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["tool_confirmation", "busy_and_done"]),
+                "FAKE_CONV_STATUS_EXTRA_JSON": json.dumps(extra_payload, ensure_ascii=False),
+                "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+                "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+                "GEMINI_APP_RUN_NEEDS_ATTENTION_SEC": "0.5",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.2", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        log_path = self.state_dir / "auto-approve.log"
+        self.assertTrue(log_path.is_file(), "应在状态目录生成 auto-approve.log")
+        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(lines), 1, lines)
+        line = lines[0]
+        self.assertIn(f"conv_id={cid}", line)
+        self.assertIn("button=始终允许", line)
+        self.assertIn("title=运行命令", line)
+        body_part = line.split("body=", 1)[1]
+        self.assertLessEqual(len(body_part), 300)
+        self.assertTrue(body_part.startswith("调用 Wind CLI 检索盘口数据"))
 
 
 if __name__ == "__main__":

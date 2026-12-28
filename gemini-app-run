@@ -2784,6 +2784,31 @@ def _flock_with_wait(lf, wait_sec: float) -> bool:
             time.sleep(0.2)  # 依据: 派发一次持锁几十秒,0.2 秒探一次足够抢到释放空档又不占 CPU
 
 
+AUTO_APPROVE_BODY_MAX_CHARS = 300
+
+
+def _auto_approve_log_file() -> Path:
+    return STATE_DIR / "auto-approve.log"
+
+
+def record_auto_approve_log(conv_id: str, card_title: str, card_body: str, button: str) -> None:
+    """每次自动放行确认卡后，把会话 id、卡片标题与正文前 300 字、按下的按钮追加到状态目录 auto-approve.log。"""
+    ensure_state_dirs()
+    ts = datetime.datetime.now().isoformat(timespec="seconds")
+    clean_title = " ".join(str(card_title or "").split())
+    clean_body = " ".join(str(card_body or clean_title).split())[:AUTO_APPROVE_BODY_MAX_CHARS]
+    clean_btn = " ".join(str(button or "").split())
+    line = (
+        f"[{ts}] conv_id={conv_id} | button={clean_btn or 'unknown'} "
+        f"| title={clean_title or '确认卡'} | body={clean_body}\n"
+    )
+    try:
+        with open(_auto_approve_log_file(), "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
 def try_check_conv_status_nonblocking(conv_id: str, *, allow_tool: bool = False) -> tuple[bool, dict]:
     """高优排队获取 dispatch.lock 后轻量查询本件会话是否仍在进行中（仅读侧边栏/正文 stop_button）。"""
     ensure_state_dirs()
@@ -2794,7 +2819,15 @@ def try_check_conv_status_nonblocking(conv_id: str, *, allow_tool: bool = False)
         if allow_tool:
             argv.append("--allow-tool-confirmation")
         code, data = run_helper_json(argv)
-    return (code == 0 and bool(data.get("ok"))), data
+    ok = code == 0 and bool(data.get("ok"))
+    if ok and allow_tool and (data.get("tool_allowed") or data.get("approved_button")):
+        record_auto_approve_log(
+            conv_id=conv_id,
+            card_title=str(data.get("approved_card_title") or data.get("tool_allowed") or ""),
+            card_body=str(data.get("approved_card_body") or data.get("approved_card_title") or data.get("tool_allowed") or ""),
+            button=str(data.get("approved_button") or "允许"),
+        )
+    return ok, data
 
 
 def recover_task_conv_by_task_id(task_id: str, mount_dir: str = "", timeout_sec: float = 20.0) -> tuple[bool, str, dict]:

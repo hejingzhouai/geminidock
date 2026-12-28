@@ -100,6 +100,11 @@ struct JSONResult: Codable {
     var press_fallback_selected: Bool?
     var stopped: Bool?
     var tool_allowed: String?
+    var approved_card_title: String?
+    var approved_card_body: String?
+    var approved_button: String?
+    var approved_priority: Int?
+    var automated_session: Bool?
     var renamed: Bool?
     var conv_title: String?
     var model_tier: String?
@@ -1422,11 +1427,7 @@ func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allC
     let joined = texts.joined(separator: "\n")
 
     // 严禁借用用户自己的普通聊天：仅允许复用带有 gemini-app-run 特征的自动化任务会话
-    let isAutomatedTaskConv = joined.contains(".gemini-task/") ||
-        joined.contains("项目工作目录是 ") ||
-        joined.contains("[gapp-pool]") ||
-        joined.contains("绝对路径 ")
-    if !isAutomatedTaskConv {
+    if !isAutomatedTaskConversationTexts(texts) {
         return false
     }
 
@@ -2703,12 +2704,68 @@ if cmd == "self-test-allow-button" {
             i += 1
         }
     }
-    let matched = isAllowConfirmationButton(id: btnId, title: btnTitle, desc: btnDesc)
+    let prio = confirmationButtonPriority(id: btnId, title: btnTitle, desc: btnDesc)
+    let matched = prio > 0
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
         message: matched ? "matched" : "not_matched",
-        tool_allowed: matched ? "matched" : nil
+        tool_allowed: matched ? "matched" : nil,
+        approved_priority: prio
+    ))
+}
+
+if cmd == "self-test-auto-approve-card" {
+    var payloadStr = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--payload", i + 1 < args.count {
+            payloadStr = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    guard let data = payloadStr.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "self-test-auto-approve-card 需要合法的 --payload JSON"))
+    }
+    let cardTitle = (obj["card_title"] as? String) ?? ""
+    let cardTexts = (obj["card_texts"] as? [String]) ?? []
+    let convTexts = (obj["conv_texts"] as? [String]) ?? []
+    let rawBtns = (obj["buttons"] as? [[String: Any]]) ?? []
+    let buttons = rawBtns.map { b in
+        ConfirmationButtonSpec(
+            id: (b["id"] as? String) ?? "",
+            title: (b["title"] as? String) ?? "",
+            desc: (b["desc"] as? String) ?? "",
+            enabled: (b["enabled"] as? Bool) ?? true
+        )
+    }
+    let isAuto = isAutomatedTaskConversationTexts(convTexts)
+    if let decision = selectBestConfirmationButton(
+        cardTitle: cardTitle,
+        cardTexts: cardTexts,
+        buttons: buttons,
+        convTexts: convTexts
+    ) {
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "approved",
+            tool_allowed: decision.toolAllowed,
+            approved_card_title: decision.cardTitle,
+            approved_card_body: decision.cardBody,
+            approved_button: decision.buttonLabel,
+            approved_priority: decision.priority,
+            automated_session: isAuto
+        ))
+    }
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: isAuto ? "no_matching_button" : "not_automated_session",
+        automated_session: isAuto
     ))
 }
 
@@ -3586,7 +3643,16 @@ if cmd == "dispatch" {
     ))
 }
 
-// 匹配工具运行确认的完整标题，避免把「允许」通用按钮当作工具授权。
+// 严格限定仅 gemini-app-run 特征会话才可复用或自动放行确认卡，绝不触碰用户普通聊天。
+func isAutomatedTaskConversationTexts(_ texts: [String]) -> Bool {
+    let joined = texts.joined(separator: "\n")
+    return joined.contains(".gemini-task/") ||
+        joined.contains("项目工作目录是 ") ||
+        joined.contains("[gapp-pool]") ||
+        joined.contains("绝对路径 ")
+}
+
+// 匹配工具运行确认的完整标题，用于优先提取工具名作为 tool_allowed 展示。
 func toolConfirmationName(_ text: String) -> String? {
     let patterns = [
         #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
@@ -3602,67 +3668,334 @@ func toolConfirmationName(_ text: String) -> String? {
     return nil
 }
 
-func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
+struct ConfirmationButtonSpec {
+    let id: String
+    let title: String
+    let desc: String
+    let enabled: Bool
+}
+
+struct AutoApproveDecision {
+    let toolAllowed: String
+    let cardTitle: String
+    let cardBody: String
+    let buttonLabel: String
+    let priority: Int
+    let buttonIndex: Int
+}
+
+func stripConfirmationShortcutSuffix(_ text: String) -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for prefix in ["允许", "Allow"] {
-        if trimmed == prefix { return true }
-        if trimmed.hasPrefix(prefix) {
-            let rest = trimmed.dropFirst(prefix.count)
-            if rest.hasPrefix("，") || rest.hasPrefix(",") {
-                return true
-            }
-        }
+    let seps: [Character] = ["，", ",", "(", "（"]
+    if let idx = trimmed.firstIndex(where: { seps.contains($0) }) {
+        return String(trimmed[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return trimmed
+}
+
+func isNegativeConfirmationLabel(_ text: String) -> Bool {
+    let base = stripConfirmationShortcutSuffix(text).lowercased()
+    if base.isEmpty { return false }
+    let exactNegatives: Set<String> = [
+        "拒绝", "不允许", "不批准", "不运行", "不继续", "不同意", "取消", "否", "跳过", "关闭",
+        "deny", "reject", "cancel", "disallow", "decline", "dismiss", "no", "never", "skip", "close", "block", "stop", "abort",
+    ]
+    if exactNegatives.contains(base) { return true }
+    let prefixNegatives = [
+        "拒绝", "不允许", "不批准", "不同意", "取消", "don't ", "do not ", "deny ", "reject ", "cancel ", "disallow ",
+    ]
+    for p in prefixNegatives {
+        if base.hasPrefix(p) { return true }
     }
     return false
 }
 
-func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
-    if id == "tab_stop_允许" || id == "tab_stop_Allow" {
-        return true
+// 按钮优先级：始终允许/Always allow/允许本对话 等「长期允许」类 (200) > 允许/Allow/批准/Approve (120) > 继续/Continue/确认/Confirm/运行/Run/是/Yes (100)
+func confirmationButtonPriority(id: String, title: String, desc: String) -> Int {
+    var candidates: [String] = []
+    for raw in [title, desc] {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { candidates.append(t) }
     }
-    return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
+    let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if idTrim.hasPrefix("tab_stop_") {
+        let stripped = String(idTrim.dropFirst("tab_stop_".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stripped.isEmpty { candidates.append(stripped) }
+    }
+    if candidates.isEmpty { return 0 }
+    for c in candidates {
+        if isNegativeConfirmationLabel(c) { return 0 }
+    }
+
+    let persistentZh = [
+        "始终允许", "总是允许", "永久允许", "一律允许",
+        "允许本对话", "在此对话中允许", "本对话中始终允许", "此对话中始终允许",
+        "本次对话始终允许", "在此会话中始终允许", "会话期间始终允许",
+        "始终批准", "总是批准", "始终信任", "全部允许", "允许全部", "始终授予", "总是授予",
+    ]
+    let persistentEn = [
+        "always allow", "allow always",
+        "allow for this conversation", "allow in this conversation",
+        "allow for this chat", "allow in this chat",
+        "allow for this session", "allow in this session",
+        "always approve", "allow all", "always trust", "always run", "always grant",
+    ]
+
+    let allowDirectZh: Set<String> = ["允许", "允许一次", "允许本次", "仅此次允许", "本次允许", "批准", "同意", "授予", "授权", "接受"]
+    let allowDirectEn: Set<String> = ["allow", "allow once", "approve", "grant", "accept"]
+
+    let confirmActionZh: Set<String> = ["继续", "确认", "确定", "运行", "执行", "是"]
+    let confirmActionEn: Set<String> = ["continue", "confirm", "run", "yes", "ok", "proceed"]
+
+    var best = 0
+    for c in candidates {
+        let base = stripConfirmationShortcutSuffix(c)
+        let lower = base.lowercased()
+        let fullLower = c.lowercased()
+
+        if persistentZh.contains(where: { base.contains($0) || c.contains($0) }) ||
+           persistentEn.contains(where: { lower.contains($0) || fullLower.contains($0) }) {
+            best = max(best, 200)
+            continue
+        }
+        if allowDirectZh.contains(base) || allowDirectEn.contains(lower) {
+            best = max(best, 120)
+            continue
+        }
+        if confirmActionZh.contains(base) || confirmActionEn.contains(lower) {
+            best = max(best, 100)
+            continue
+        }
+    }
+    return best
 }
 
-func allowToolConfirmation(_ window: AXUIElement) -> String? {
-    // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按。
-    let promptDepth = 18
-    let isPrompt: (AXUIElement) -> Bool = { el in
-        let role = axString(el, kAXRoleAttribute)
-        if role != "AXStaticText" && role != "AXHeading" { return false }
-        return [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
-            toolConfirmationName(axString(el, $0)) != nil
+func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
+    return confirmationButtonPriority(id: "", title: text, desc: "") > 0
+}
+
+func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
+    return confirmationButtonPriority(id: id, title: title, desc: desc) > 0
+}
+
+func formatAutoApproveCardBody(title: String, bodyTexts: [String], maxChars: Int = 300) -> String {
+    var seen = Set<String>()
+    var parts: [String] = []
+    let allRaw = [title] + bodyTexts
+    for raw in allRaw {
+        let cleaned = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { continue }
+        if seen.insert(cleaned).inserted {
+            parts.append(cleaned)
         }
     }
-    var titles: [AXUIElement] = []
-    axFindAll(window, maxDepth: promptDepth, pred: isPrompt, out: &titles)
-    guard titles.count == 1, let title = titles.first,
-          let name = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
-              toolConfirmationName(axString(title, $0))
-          }).first else { return nil }
-    var container = axParent(title)
-    // 依据: 标题、内容与操作区通常同卡或隔一层布局组；再向外可能碰到无关确认。
-    let cardParentLimit = 3
-    for _ in 0..<cardParentLimit {
-        guard let card = container, !CFEqual(card, window) else { return nil }
-        let role = axString(card, kAXRoleAttribute)
-        if role != "AXGroup" && role != "AXSheet" { return nil }
-        var buttons: [AXUIElement] = []
-        axFindAll(card, maxDepth: cardParentLimit, pred: { el in
-            guard axString(el, kAXRoleAttribute) == "AXButton",
-                  axBool(el, kAXEnabledAttribute) == true else { return false }
-            return isAllowConfirmationButton(
-                id: axString(el, kAXIdentifierAttribute),
-                title: axString(el, kAXTitleAttribute),
-                desc: axString(el, kAXDescriptionAttribute)
-            )
-        }, out: &buttons)
-        guard buttons.count <= 1 else { return nil }
-        if let button = buttons.first {
-            return axPress(button) == .success ? name : nil
+    let joined = parts.joined(separator: " | ")
+    if joined.count <= maxChars { return joined }
+    return String(joined.prefix(maxChars))
+}
+
+func selectBestConfirmationButton(
+    cardTitle: String,
+    cardTexts: [String],
+    buttons: [ConfirmationButtonSpec],
+    convTexts: [String]
+) -> AutoApproveDecision? {
+    // 铁律：仅在 gemini-app-run 特征的自动化任务会话内自动放行，绝不碰用户普通聊天
+    guard isAutomatedTaskConversationTexts(convTexts) else { return nil }
+
+    var bestIdx = -1
+    var bestPrio = 0
+    for (idx, btn) in buttons.enumerated() {
+        guard btn.enabled else { continue }
+        let prio = confirmationButtonPriority(id: btn.id, title: btn.title, desc: btn.desc)
+        if prio > bestPrio {
+            bestPrio = prio
+            bestIdx = idx
         }
-        container = axParent(card)
     }
-    return nil
+    guard bestIdx >= 0 else { return nil }
+    let chosen = buttons[bestIdx]
+    let btnLabel: String = {
+        let d = chosen.desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !d.isEmpty { return d }
+        let t = chosen.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        if chosen.id.hasPrefix("tab_stop_") {
+            return String(chosen.id.dropFirst("tab_stop_".count))
+        }
+        return chosen.id
+    }()
+    let resolvedTitle: String = {
+        let t = cardTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        if let firstTxt = cardTexts.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            return firstTxt.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "确认卡"
+    }()
+    let toolName = toolConfirmationName(resolvedTitle) ?? resolvedTitle
+    let bodyPreview = formatAutoApproveCardBody(title: resolvedTitle, bodyTexts: cardTexts, maxChars: 300)
+    return AutoApproveDecision(
+        toolAllowed: toolName,
+        cardTitle: resolvedTitle,
+        cardBody: bodyPreview,
+        buttonLabel: btnLabel,
+        priority: bestPrio,
+        buttonIndex: bestIdx
+    )
+}
+
+func isIgnoredChromeButton(_ el: AXUIElement) -> Bool {
+    let id = axString(el, kAXIdentifierAttribute)
+    let sub = axString(el, kAXSubroleAttribute)
+    if sub == "AXCloseButton" || sub == "AXFullScreenButton" || sub == "AXMinimizeButton" {
+        return true
+    }
+    let ignoredPrefixes = [
+        "sidebar.", "sidebar_", "chat-input-", "cua_artifact_", "thumb-",
+    ]
+    if ignoredPrefixes.contains(where: { id.hasPrefix($0) }) {
+        return true
+    }
+    let ignoredExact: Set<String> = [
+        "mic_button", "tab_stop_model_selector", "collapse_button", "codeModeSwitcherButton",
+        "more_button", "omnichatOverviewButton", "copy-button", "newNotebookButton", "stop_button",
+    ]
+    return ignoredExact.contains(id)
+}
+
+func collectCardTexts(_ card: AXUIElement, maxDepth: Int = 5, depth: Int = 0, out: inout [String]) {
+    if depth > maxDepth { return }
+    let role = axString(card, kAXRoleAttribute)
+    if role == "AXOutline" { return }
+    if role == "AXHeading" || role == "AXStaticText" {
+        let t = axString(card, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let d = axString(card, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = axString(card, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        for s in [t, d, v] where !s.isEmpty { out.append(s) }
+    } else if depth == 0 {
+        let d = axString(card, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !d.isEmpty { out.append(d) }
+    }
+    for c in axChildren(card) {
+        collectCardTexts(c, maxDepth: maxDepth, depth: depth + 1, out: &out)
+    }
+}
+
+func allowToolConfirmation(_ window: AXUIElement) -> AutoApproveDecision? {
+    // 1) 仅限 gemini-app-run 特征的自动化任务会话，绝不触碰用户普通聊天
+    var convTexts: [String] = []
+    collectNonSidebarTexts(window, maxDepth: 20, out: &convTexts)
+    guard isAutomatedTaskConversationTexts(convTexts) else { return nil }
+
+    // 2) 在会话正文容器内扫描任意确认卡（不再限制标题必须匹配「要运行“X”吗？」）
+    let contentRoot = findContentContainer(window) ?? window
+    let scanDepth = (contentRoot === window) ? 20 : 18
+    var candidateButtons: [AXUIElement] = []
+    axFindAll(contentRoot, maxDepth: scanDepth, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton",
+              axBool(el, kAXEnabledAttribute) == true,
+              !isIgnoredChromeButton(el) else { return false }
+        return confirmationButtonPriority(
+            id: axString(el, kAXIdentifierAttribute),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute)
+        ) > 0
+    }, out: &candidateButtons)
+    guard !candidateButtons.isEmpty else { return nil }
+
+    // 3) 为每个候选放行按钮向上寻找紧邻的确认卡容器（AXGroup / AXSheet）
+    var cards: [AXUIElement] = []
+    for btn in candidateButtons {
+        var cur = axParent(btn)
+        for _ in 0..<3 {
+            guard let grp = cur, !CFEqual(grp, window), !CFEqual(grp, contentRoot) else { break }
+            let role = axString(grp, kAXRoleAttribute)
+            if role != "AXGroup" && role != "AXSheet" {
+                cur = axParent(grp)
+                continue
+            }
+            var allBtnsInGrp: [AXUIElement] = []
+            axFindAll(grp, maxDepth: 4, pred: { el in
+                axString(el, kAXRoleAttribute) == "AXButton" && !isIgnoredChromeButton(el)
+            }, out: &allBtnsInGrp)
+            let hasNegBtn = allBtnsInGrp.contains { el in
+                isNegativeConfirmationLabel(axString(el, kAXTitleAttribute)) ||
+                isNegativeConfirmationLabel(axString(el, kAXDescriptionAttribute)) ||
+                isNegativeConfirmationLabel(axString(el, kAXIdentifierAttribute).replacingOccurrences(of: "tab_stop_", with: ""))
+            }
+            var textsInGrp: [String] = []
+            collectCardTexts(grp, maxDepth: 4, out: &textsInGrp)
+            let isCard = (role == "AXSheet") ||
+                         (hasNegBtn && allBtnsInGrp.count <= 8) ||
+                         (!textsInGrp.isEmpty && allBtnsInGrp.count <= 6)
+            if isCard {
+                if !cards.contains(where: { CFEqual($0, grp) }) {
+                    cards.append(grp)
+                }
+                break
+            }
+            cur = axParent(grp)
+        }
+    }
+    guard let activeCard = cards.last else { return nil }
+
+    // 4) 提取卡片标题、正文与全部可用按钮，按优先级选中最优放行按钮并点击
+    var cardBtns: [AXUIElement] = []
+    axFindAll(activeCard, maxDepth: 4, pred: { el in
+        axString(el, kAXRoleAttribute) == "AXButton" && !isIgnoredChromeButton(el)
+    }, out: &cardBtns)
+    let btnSpecs = cardBtns.map { el in
+        ConfirmationButtonSpec(
+            id: axString(el, kAXIdentifierAttribute),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute),
+            enabled: axBool(el, kAXEnabledAttribute) ?? false
+        )
+    }
+
+    var headingEl: AXUIElement? = nil
+    headingEl = axFind(activeCard, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXHeading" })
+    let cardTitle: String = {
+        if let h = headingEl {
+            for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
+                let s = axString(h, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        for attr in [kAXDescriptionAttribute, kAXTitleAttribute] {
+            let s = axString(activeCard, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { return s }
+        }
+        return ""
+    }()
+
+    var cardTexts: [String] = []
+    if let parentGrp = axParent(activeCard),
+       !CFEqual(parentGrp, window),
+       !CFEqual(parentGrp, contentRoot),
+       axString(parentGrp, kAXRoleAttribute) == "AXGroup" {
+        let pDesc = axString(parentGrp, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pDesc.isEmpty && pDesc != cardTitle && pDesc.count <= 400 {
+            cardTexts.append(pDesc)
+        }
+    }
+    collectCardTexts(activeCard, maxDepth: 4, out: &cardTexts)
+
+    guard let decision = selectBestConfirmationButton(
+        cardTitle: cardTitle,
+        cardTexts: cardTexts,
+        buttons: btnSpecs,
+        convTexts: convTexts
+    ) else { return nil }
+
+    let targetBtn = cardBtns[decision.buttonIndex]
+    return axPress(targetBtn) == .success ? decision : nil
 }
 
 
@@ -3772,7 +4105,7 @@ if cmd == "conv-status" {
     let sidebarBusy = isSidebarItemBusy(item.desc)
     let sel = isElementOrRowSelected(item.element)
     let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
-    var toolAllowed: String?
+    var approvalDecision: AutoApproveDecision?
     if needsAttention && allowTool {
         if !isSelected { axPress(item.element) }
         let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
@@ -3782,7 +4115,7 @@ if cmd == "conv-status" {
             return state.btnSelected || state.btnValueSelected || state.parentRowSelected
         }
         if selected, let window = getMainWindow(axApp) {
-            toolAllowed = allowToolConfirmation(window)
+            approvalDecision = allowToolConfirmation(window)
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
@@ -3810,7 +4143,11 @@ if cmd == "conv-status" {
         sidebar_scrolled: search.scrolled,
         sidebar_scroll_before: search.scrollBefore,
         sidebar_scroll_after: scrollAfter,
-        tool_allowed: toolAllowed,
+        tool_allowed: approvalDecision?.toolAllowed,
+        approved_card_title: approvalDecision?.cardTitle,
+        approved_card_body: approvalDecision?.cardBody,
+        approved_button: approvalDecision?.buttonLabel,
+        approved_priority: approvalDecision?.priority,
         step_timings_ms: [
             "ensure_sidebar_ms": ensureSidebarMs,
             "find_conv_ms": findConvMs,
