@@ -60,8 +60,8 @@
   - 无空闲可复用会话且不允许建槽时，不再立刻以退出码 `13` 失败，改为按先来先服务（FCFS）排队等待槽位释放。
   - CLI 新增 `--wait-slot <分钟>`（默认 `30`；环境变量 `GEMINI_APP_RUN_WAIT_SLOT_MIN` 可覆盖；`0` 表示旧行为立刻失败）；等待期间每 60 秒向 stderr 打印一行心跳（含当前第几位、已等待时长）；超时仍以退出码 `13` 失败并写明「等待 N 分钟无空闲槽」。
   - MCP `dispatch` 新增可选整数参数 `wait_slot_minutes`（默认 `30`，最小 `0`）并透传给 `--wait-slot`。
-- **每目录空闲槽默认上限 `3 → 6`**：
-  - `MAX_IDLE_CONVS_PER_MOUNT` 默认上限已由 `3` 提升至 `6`（`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量仍可覆盖），以适配多 Agent 并发派活场景。
+- **每目录空闲槽默认上限 `2`**：
+  - `MAX_IDLE_CONVS_PER_MOUNT` 默认上限为 `2`（多 Agent 高并发场景下可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 环境变量覆盖调大）。
 - **防迟到写入（回查恢复与 `ABANDONED` 标记）**：
   - 派发超时或未拿到 `conv_id` 时不会直接报失败，而是先按 `task_id` 回查侧边栏/会话正文（`find-task-conv`）确认是否已启动；命中则回填 `conv_id` 转入正常等待 `result.md`。
   - 确认未启动才报失败，并尝试停掉可疑会话、在任务目录写入 `.abandoned` 标记且在 `result.md` 末行追加 `ABANDONED`，防止调用方重派后出现迟到写入。

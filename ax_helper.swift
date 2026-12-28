@@ -18,6 +18,7 @@ let kGeminiAppPath = "/Applications/Gemini.app" // 依据: 本机安装路径; �
 let kDefaultPlistRelPath = "Library/Preferences/com.google.GeminiMacOS.plist" // 依据: Gemini.app UserDefaults 域 com.google.GeminiMacOS; 实测: 按账号别名存 <user_alias>_connected_folders_bookmarks
 let kDefaultAccountConfigRelPath = "Library/Application Support/com.google.GeminiMacOS/account_config" // 依据: Gemini.app argo.auth.AccountManagerConfig protobuf; 实测: field 4 为 active_user_alias（如 user1/user2/user3）
 let kConnectedFoldersPlistKeySuffix = "_connected_folders_bookmarks" // 依据: 实测多账号 plist 确认按账号别名分键存储 (<user_alias>_connected_folders_bookmarks)
+let kConnectedFoldersLastUsedKeySuffix = "_connected_folders_last_used" // 依据: 与 connected_folders_bookmarks 配对的最近使用时间戳映射 (<user_alias>_connected_folders_last_used)
 let kRecommendedRoots: [String] = { // 依据: 默认推荐父目录，可用 GEMINI_APP_RUN_PARENT_ROOTS 覆盖
     if let raw = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PARENT_ROOTS"], !raw.isEmpty {
         let parts = raw.split { $0 == ":" || $0 == "," }.map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -60,6 +61,16 @@ let kRenameMenuScanDepth = 16 // 依据: 扫描主窗口与侧栏内 AXMenu 的�
 let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度上限，与 withBackgroundFolderMenu 一致
 let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找行容器与更多按钮的最大层数
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
+let kDeleteDialogAppearTimeoutSec: Double = 3.0 // 依据: 点击删除菜单项后等待确认 AXSheet/AXDialog 出现上限 3s
+let kDeleteVerifyTimeoutSec: Double = 4.0 // 依据: 点击确认删除按钮后轮询等待弹窗消失与侧边栏会话移除上限 4s
+let kDeleteVerifyPollIntervalMs: UInt32 = 150 // 依据: 删后校验轮询间隔 150ms
+
+struct SidebarConvSummary: Codable {
+    var conv_id: String
+    var title: String
+    var in_progress: Bool
+    var needs_attention: Bool
+}
 
 struct JSONResult: Codable {
     var ok: Bool
@@ -100,6 +111,11 @@ struct JSONResult: Codable {
     var press_fallback_selected: Bool?
     var stopped: Bool?
     var tool_allowed: String?
+    var approved_card_title: String?
+    var approved_card_body: String?
+    var approved_button: String?
+    var approved_priority: Int?
+    var automated_session: Bool?
     var renamed: Bool?
     var conv_title: String?
     var model_tier: String?
@@ -119,6 +135,9 @@ struct JSONResult: Codable {
     var grace_remaining_sec: Int?
     var screen_saver_running: Bool?
     var window_unavailable_reason: String?
+    var deleted: Bool? = nil
+    var still_present: Bool? = nil
+    var conversations: [SidebarConvSummary]? = nil
 }
 
 func emitAndExit(_ res: JSONResult) -> Never {
@@ -327,6 +346,127 @@ func readAuthorizedConnectedFolders(activeUserAlias: String? = resolveActiveUser
         }
     }
     return paths.sorted()
+}
+
+func resolveBookmarkKeys(in dict: NSDictionary?, activeUserAlias: String?) -> (bmKey: String, luKey: String) {
+    if let alias = activeUserAlias, !alias.isEmpty {
+        return (alias + kConnectedFoldersPlistKeySuffix, alias + kConnectedFoldersLastUsedKeySuffix)
+    }
+    if let dict = dict {
+        let keys = (dict.allKeys as? [String] ?? []).sorted()
+        for key in keys {
+            if key.count > kConnectedFoldersPlistKeySuffix.count && key.hasSuffix(kConnectedFoldersPlistKeySuffix) {
+                let prefix = String(key.dropLast(kConnectedFoldersPlistKeySuffix.count))
+                return (key, prefix + kConnectedFoldersLastUsedKeySuffix)
+            }
+        }
+    }
+    return ("connected_folders_bookmarks", "connected_folders_last_used")
+}
+
+func bookmarkContainsPath(_ bms: [String: Data], canonicalTarget: String) -> Bool {
+    for (_, data) in bms {
+        if let vals = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data),
+           let rawPath = vals.path, !rawPath.isEmpty,
+           canonicalPath(rawPath) == canonicalTarget {
+            return true
+        }
+        var isStale = false
+        if let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withoutUI, .withoutMounting],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ), !isStale, canonicalPath(url.path) == canonicalTarget {
+            return true
+        }
+    }
+    return false
+}
+
+func addAuthorizedConnectedFolder(absDir: String, activeUserAlias: String?) -> (ok: Bool, alreadyPresent: Bool, error: String?) {
+    guard isAllowedMountRoot(absDir) else {
+        return (false, false, "目录 \(absDir) 为系统根或用户主目录，禁止作为 Gemini 挂载根")
+    }
+    let url = URL(fileURLWithPath: absDir, isDirectory: true)
+    let bmData: Data
+    do {
+        bmData = try url.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+    } catch {
+        do {
+            bmData = try url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+        } catch {
+            return (false, false, "生成目录书签失败：\(error.localizedDescription)")
+        }
+    }
+
+    let nowTs = Date().timeIntervalSince1970
+    let customPlist = ProcessInfo.processInfo.environment["GEMINI_APP_RUN_PLIST"]
+    if let customPath = customPlist, !customPath.isEmpty {
+        let existing = NSDictionary(contentsOfFile: customPath)
+        let mutable = (existing?.mutableCopy() as? NSMutableDictionary) ?? NSMutableDictionary()
+        let (bmKey, luKey) = resolveBookmarkKeys(in: existing, activeUserAlias: activeUserAlias)
+        var bms = (mutable[bmKey] as? [String: Data]) ?? [:]
+        var lus = (mutable[luKey] as? [String: Double]) ?? [:]
+        if bookmarkContainsPath(bms, canonicalTarget: absDir) {
+            return (true, true, nil)
+        }
+        let uuid = UUID().uuidString
+        bms[uuid] = bmData
+        lus[uuid] = nowTs
+        mutable[bmKey] = bms
+        mutable[luKey] = lus
+        do {
+            let serialized = try PropertyListSerialization.data(
+                fromPropertyList: mutable,
+                format: .binary,
+                options: 0
+            )
+            try serialized.write(to: URL(fileURLWithPath: customPath), options: .atomic)
+            return (true, false, nil)
+        } catch {
+            return (false, false, "写入测试 plist 失败：\(error.localizedDescription)")
+        }
+    }
+
+    let domain = kGeminiBundleID as CFString
+    let diskDict = NSDictionary(contentsOfFile: plistPath())
+    let (bmKey, luKey) = resolveBookmarkKeys(in: diskDict, activeUserAlias: activeUserAlias)
+    var bms = (CFPreferencesCopyAppValue(bmKey as CFString, domain) as? [String: Data])
+        ?? (diskDict?[bmKey] as? [String: Data])
+        ?? [:]
+    var lus = (CFPreferencesCopyAppValue(luKey as CFString, domain) as? [String: Double])
+        ?? (diskDict?[luKey] as? [String: Double])
+        ?? [:]
+    if bookmarkContainsPath(bms, canonicalTarget: absDir) {
+        return (true, true, nil)
+    }
+    let uuid = UUID().uuidString
+    bms[uuid] = bmData
+    lus[uuid] = nowTs
+    CFPreferencesSetAppValue(bmKey as CFString, bms as CFDictionary, domain)
+    CFPreferencesSetAppValue(luKey as CFString, lus as CFDictionary, domain)
+    let synced = CFPreferencesAppSynchronize(domain)
+    if !synced {
+        return (false, false, "CFPreferencesAppSynchronize 同步 com.google.GeminiMacOS 失败")
+    }
+    // 等待 cfprefsd 将变更落盘至 ~/Library/Preferences/com.google.GeminiMacOS.plist（最长 2s）
+    let deadline = Date().addingTimeInterval(2.0)
+    while Date() < deadline {
+        if readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias).contains(absDir) {
+            return (true, false, nil)
+        }
+        usleep(50_000)
+    }
+    return (true, false, nil)
 }
 
 func findBestConnectedRoot(targetCanonical: String, roots: [String]) -> String? {
@@ -1422,11 +1562,7 @@ func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allC
     let joined = texts.joined(separator: "\n")
 
     // 严禁借用用户自己的普通聊天：仅允许复用带有 gemini-app-run 特征的自动化任务会话
-    let isAutomatedTaskConv = joined.contains(".gemini-task/") ||
-        joined.contains("项目工作目录是 ") ||
-        joined.contains("[gapp-pool]") ||
-        joined.contains("绝对路径 ")
-    if !isAutomatedTaskConv {
+    if !isAutomatedTaskConversationTexts(texts) {
         return false
     }
 
@@ -2564,7 +2700,7 @@ guard let cmd = args.first else {
     emitAndExit(JSONResult(
         ok: false,
         code: 2,
-        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv|delete-conv|list-convs> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
     ))
 }
 
@@ -2703,12 +2839,68 @@ if cmd == "self-test-allow-button" {
             i += 1
         }
     }
-    let matched = isAllowConfirmationButton(id: btnId, title: btnTitle, desc: btnDesc)
+    let prio = confirmationButtonPriority(id: btnId, title: btnTitle, desc: btnDesc)
+    let matched = prio > 0
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
         message: matched ? "matched" : "not_matched",
-        tool_allowed: matched ? "matched" : nil
+        tool_allowed: matched ? "matched" : nil,
+        approved_priority: prio
+    ))
+}
+
+if cmd == "self-test-auto-approve-card" {
+    var payloadStr = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--payload", i + 1 < args.count {
+            payloadStr = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    guard let data = payloadStr.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "self-test-auto-approve-card 需要合法的 --payload JSON"))
+    }
+    let cardTitle = (obj["card_title"] as? String) ?? ""
+    let cardTexts = (obj["card_texts"] as? [String]) ?? []
+    let convTexts = (obj["conv_texts"] as? [String]) ?? []
+    let rawBtns = (obj["buttons"] as? [[String: Any]]) ?? []
+    let buttons = rawBtns.map { b in
+        ConfirmationButtonSpec(
+            id: (b["id"] as? String) ?? "",
+            title: (b["title"] as? String) ?? "",
+            desc: (b["desc"] as? String) ?? "",
+            enabled: (b["enabled"] as? Bool) ?? true
+        )
+    }
+    let isAuto = isAutomatedTaskConversationTexts(convTexts)
+    if let decision = selectBestConfirmationButton(
+        cardTitle: cardTitle,
+        cardTexts: cardTexts,
+        buttons: buttons,
+        convTexts: convTexts
+    ) {
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "approved",
+            tool_allowed: decision.toolAllowed,
+            approved_card_title: decision.cardTitle,
+            approved_card_body: decision.cardBody,
+            approved_button: decision.buttonLabel,
+            approved_priority: decision.priority,
+            automated_session: isAuto
+        ))
+    }
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: isAuto ? "no_matching_button" : "not_automated_session",
+        automated_session: isAuto
     ))
 }
 
@@ -2804,6 +2996,169 @@ if cmd == "self-test-rename-fixture" {
         code: 0,
         message: matched ? "matched" : "not_matched",
         renamed: matched
+    ))
+}
+
+func isDeleteMenuItem(title: String, desc: String) -> Bool {
+    func normalize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("…") || s.hasSuffix(".") {
+            s = String(s.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+    let t = normalize(title)
+    let d = normalize(desc)
+    let tl = t.lowercased()
+    let dl = d.lowercased()
+    let exactZh: Set<String> = ["删除", "删除对话", "删除此对话"]
+    let exactEn: Set<String> = ["delete", "delete chat", "delete conversation", "delete this conversation"]
+    return exactZh.contains(t) || exactZh.contains(d) || exactEn.contains(tl) || exactEn.contains(dl)
+}
+
+func isDeleteDialog(texts: [String]) -> Bool {
+    for raw in texts {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { continue }
+        let lower = s.lowercased()
+        if s.contains("删除") || lower.contains("delete") {
+            return true
+        }
+    }
+    return false
+}
+
+func isDeleteConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
+    if enabled == false { return false }
+    let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    let idLower = idTrim.lowercased()
+    if idLower == "action-button-2" || idLower == "cancelbutton" ||
+       idTrim == "tab_stop_取消" || idLower == "tab_stop_cancel" {
+        return false
+    }
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tl = t.lowercased()
+    let dl = d.lowercased()
+    let cancelLabels: Set<String> = ["取消", "关闭", "否", "不删除", "cancel", "close", "no", "dismiss", "keep"]
+    if cancelLabels.contains(t) || cancelLabels.contains(d) || cancelLabels.contains(tl) || cancelLabels.contains(dl) {
+        return false
+    }
+    if idTrim == "tab_stop_删除" || idLower == "tab_stop_delete" {
+        return true
+    }
+    let exactZh: Set<String> = ["删除", "确认删除", "删除对话"]
+    let exactEn: Set<String> = ["delete", "confirm delete", "delete chat", "delete conversation"]
+    return exactZh.contains(t) || exactZh.contains(d) || exactEn.contains(tl) || exactEn.contains(dl)
+}
+
+func isMatchingDeleteContextMenu(
+    menuId: String,
+    hasDeleteItem: Bool,
+    frameWidth: Double,
+    targetConvId: String,
+    inTargetCell: Bool
+) -> Bool {
+    guard hasDeleteItem else { return false }
+    if inTargetCell {
+        if !menuId.isEmpty && menuId != targetConvId { return false }
+        return true
+    }
+    if menuId == targetConvId { return true }
+    return frameWidth > 0
+}
+
+if cmd == "self-test-delete-fixture" {
+    var mode = ""
+    var btnId = ""
+    var btnTitle = ""
+    var btnDesc = ""
+    var btnEnabled: Bool? = nil
+    var dialogTexts: [String] = []
+    var i = 1
+    while i < args.count {
+        if args[i] == "--mode", i + 1 < args.count {
+            mode = args[i + 1]; i += 2
+        } else if args[i] == "--id", i + 1 < args.count {
+            btnId = args[i + 1]; i += 2
+        } else if args[i] == "--title", i + 1 < args.count {
+            btnTitle = args[i + 1]; i += 2
+        } else if args[i] == "--desc", i + 1 < args.count {
+            btnDesc = args[i + 1]; i += 2
+        } else if args[i] == "--enabled", i + 1 < args.count {
+            btnEnabled = (args[i + 1] == "1" || args[i + 1] == "true"); i += 2
+        } else if args[i] == "--text", i + 1 < args.count {
+            dialogTexts.append(args[i + 1]); i += 2
+        } else {
+            i += 1
+        }
+    }
+    if mode.isEmpty {
+        var failures: [String] = []
+        func expect(_ name: String, _ actual: Bool, _ expected: Bool) {
+            if actual != expected {
+                failures.append("\(name): expected \(expected), got \(actual)")
+            }
+        }
+        // 菜单项匹配（中英文正例与反例）
+        expect("menu_zh_delete", isDeleteMenuItem(title: "删除", desc: ""), true)
+        expect("menu_zh_delete_desc", isDeleteMenuItem(title: "", desc: "删除"), true)
+        expect("menu_en_delete", isDeleteMenuItem(title: "Delete", desc: ""), true)
+        expect("menu_en_delete_chat", isDeleteMenuItem(title: "Delete chat", desc: ""), true)
+        expect("menu_reject_rename", isDeleteMenuItem(title: "重命名", desc: "Rename"), false)
+        expect("menu_reject_pin", isDeleteMenuItem(title: "固定", desc: "Pin"), false)
+        expect("menu_reject_share", isDeleteMenuItem(title: "分享对话", desc: "Share"), false)
+        expect("menu_reject_cancel", isDeleteMenuItem(title: "取消", desc: "Cancel"), false)
+
+        // 确认删除按钮匹配（中英文正例与绝不误点取消反例）
+        expect("confirm_zh_action1", isDeleteConfirmButton(id: "action-button-1", title: "", desc: "删除", enabled: true), true)
+        expect("confirm_en_action1", isDeleteConfirmButton(id: "action-button-1", title: "", desc: "Delete", enabled: true), true)
+        expect("confirm_tab_stop_zh", isDeleteConfirmButton(id: "tab_stop_删除", title: "", desc: "", enabled: true), true)
+        expect("confirm_tab_stop_en", isDeleteConfirmButton(id: "tab_stop_delete", title: "", desc: "", enabled: true), true)
+        expect("confirm_reject_cancel_zh", isDeleteConfirmButton(id: "action-button-2", title: "", desc: "取消", enabled: true), false)
+        expect("confirm_reject_cancel_en", isDeleteConfirmButton(id: "action-button-2", title: "", desc: "Cancel", enabled: true), false)
+        expect("confirm_reject_action2_even_delete_label", isDeleteConfirmButton(id: "action-button-2", title: "删除", desc: "删除", enabled: true), false)
+        expect("confirm_reject_action1_cancel", isDeleteConfirmButton(id: "action-button-1", title: "", desc: "取消", enabled: true), false)
+        expect("confirm_reject_action1_allow", isDeleteConfirmButton(id: "action-button-1", title: "", desc: "允许", enabled: true), false)
+        expect("confirm_reject_disabled", isDeleteConfirmButton(id: "action-button-1", title: "", desc: "删除", enabled: false), false)
+
+        // 删除确认弹窗文案匹配
+        expect("dialog_zh", isDeleteDialog(texts: ["要删除此对话吗？"]), true)
+        expect("dialog_en", isDeleteDialog(texts: ["Delete this conversation?"]), true)
+        expect("dialog_reject_rename", isDeleteDialog(texts: ["重命名对话"]), false)
+        expect("dialog_reject_empty", isDeleteDialog(texts: ["", "   "]), false)
+
+        if failures.isEmpty {
+            emitAndExit(JSONResult(
+                ok: true,
+                code: 0,
+                message: "self-test-delete-fixture: 22/22 passed",
+                deleted: true
+            ))
+        } else {
+            emitAndExit(JSONResult(
+                ok: false,
+                code: 14,
+                error: "self-test-delete-fixture failed: " + failures.joined(separator: "; "),
+                deleted: false
+            ))
+        }
+    }
+    let matched: Bool
+    if mode == "menu" {
+        matched = isDeleteMenuItem(title: btnTitle, desc: btnDesc)
+    } else if mode == "confirm" {
+        matched = isDeleteConfirmButton(id: btnId, title: btnTitle, desc: btnDesc, enabled: btnEnabled)
+    } else if mode == "dialog" {
+        matched = isDeleteDialog(texts: dialogTexts)
+    } else {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "未知 self-test-delete-fixture mode: \(mode)", deleted: false))
+    }
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: matched ? "matched" : "not_matched",
+        deleted: matched
     ))
 }
 
@@ -3121,11 +3476,31 @@ if cmd == "connect-folder" {
         ))
     }
 
-    // 为彻底避免前景抢占与窗口抬升，不再在代码内拉起 NSOpenPanel 强制切前台
+    // 零弹窗后台写入 Gemini Connected folders 书签（不弹 NSOpenPanel，不抢前台）
+    let addRes = addAuthorizedConnectedFolder(absDir: absDir, activeUserAlias: activeUserAlias)
+    if addRes.ok {
+        let updatedConnected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+        let mode = addRes.alreadyPresent ? "already_connected" : "connected"
+        let msg = addRes.alreadyPresent
+            ? "目录已在 Gemini Connected folders 中，无需重复连接"
+            : "已自动写入 Gemini Connected folders 书签（零弹窗）；如 Gemini.app 当前在跑，空闲重载后菜单即可生效"
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: msg,
+            folder_mode: mode,
+            mount_dir: absDir,
+            target_dir: absDir,
+            foreground_sec: 0.0,
+            connected_folders: updatedConnected,
+            active_user_alias: activeUserAlias
+        ))
+    }
+
     emitAndExit(JSONResult(
         ok: false,
         code: 13,
-        error: "目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。为防止切前台与窗口浮起，已禁用自动弹 NSOpenPanel；请手动在 Gemini「设置 -> 已连接的文件夹」添加 \(absDir) 一次，随后执行 `gemini-app-run prepare-pool --dir \(absDir)` 即可全程纯后台零弹窗派活。",
+        error: addRes.error ?? "自动写入 Gemini Connected folders 失败：\(absDir)",
         folder_mode: "unconnected",
         target_dir: absDir,
         foreground_sec: 0.0,
@@ -3586,7 +3961,16 @@ if cmd == "dispatch" {
     ))
 }
 
-// 匹配工具运行确认的完整标题，避免把「允许」通用按钮当作工具授权。
+// 严格限定仅 gemini-app-run 特征会话才可复用或自动放行确认卡，绝不触碰用户普通聊天。
+func isAutomatedTaskConversationTexts(_ texts: [String]) -> Bool {
+    let joined = texts.joined(separator: "\n")
+    return joined.contains(".gemini-task/") ||
+        joined.contains("项目工作目录是 ") ||
+        joined.contains("[gapp-pool]") ||
+        joined.contains("绝对路径 ")
+}
+
+// 匹配工具运行确认的完整标题，用于优先提取工具名作为 tool_allowed 展示。
 func toolConfirmationName(_ text: String) -> String? {
     let patterns = [
         #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
@@ -3602,67 +3986,334 @@ func toolConfirmationName(_ text: String) -> String? {
     return nil
 }
 
-func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
+struct ConfirmationButtonSpec {
+    let id: String
+    let title: String
+    let desc: String
+    let enabled: Bool
+}
+
+struct AutoApproveDecision {
+    let toolAllowed: String
+    let cardTitle: String
+    let cardBody: String
+    let buttonLabel: String
+    let priority: Int
+    let buttonIndex: Int
+}
+
+func stripConfirmationShortcutSuffix(_ text: String) -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for prefix in ["允许", "Allow"] {
-        if trimmed == prefix { return true }
-        if trimmed.hasPrefix(prefix) {
-            let rest = trimmed.dropFirst(prefix.count)
-            if rest.hasPrefix("，") || rest.hasPrefix(",") {
-                return true
-            }
-        }
+    let seps: [Character] = ["，", ",", "(", "（"]
+    if let idx = trimmed.firstIndex(where: { seps.contains($0) }) {
+        return String(trimmed[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return trimmed
+}
+
+func isNegativeConfirmationLabel(_ text: String) -> Bool {
+    let base = stripConfirmationShortcutSuffix(text).lowercased()
+    if base.isEmpty { return false }
+    let exactNegatives: Set<String> = [
+        "拒绝", "不允许", "不批准", "不运行", "不继续", "不同意", "取消", "否", "跳过", "关闭",
+        "deny", "reject", "cancel", "disallow", "decline", "dismiss", "no", "never", "skip", "close", "block", "stop", "abort",
+    ]
+    if exactNegatives.contains(base) { return true }
+    let prefixNegatives = [
+        "拒绝", "不允许", "不批准", "不同意", "取消", "don't ", "do not ", "deny ", "reject ", "cancel ", "disallow ",
+    ]
+    for p in prefixNegatives {
+        if base.hasPrefix(p) { return true }
     }
     return false
 }
 
-func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
-    if id == "tab_stop_允许" || id == "tab_stop_Allow" {
-        return true
+// 按钮优先级：始终允许/Always allow/允许本对话 等「长期允许」类 (200) > 允许/Allow/批准/Approve (120) > 继续/Continue/确认/Confirm/运行/Run/是/Yes (100)
+func confirmationButtonPriority(id: String, title: String, desc: String) -> Int {
+    var candidates: [String] = []
+    for raw in [title, desc] {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { candidates.append(t) }
     }
-    return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
+    let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if idTrim.hasPrefix("tab_stop_") {
+        let stripped = String(idTrim.dropFirst("tab_stop_".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stripped.isEmpty { candidates.append(stripped) }
+    }
+    if candidates.isEmpty { return 0 }
+    for c in candidates {
+        if isNegativeConfirmationLabel(c) { return 0 }
+    }
+
+    let persistentZh = [
+        "始终允许", "总是允许", "永久允许", "一律允许",
+        "允许本对话", "在此对话中允许", "本对话中始终允许", "此对话中始终允许",
+        "本次对话始终允许", "在此会话中始终允许", "会话期间始终允许",
+        "始终批准", "总是批准", "始终信任", "全部允许", "允许全部", "始终授予", "总是授予",
+    ]
+    let persistentEn = [
+        "always allow", "allow always",
+        "allow for this conversation", "allow in this conversation",
+        "allow for this chat", "allow in this chat",
+        "allow for this session", "allow in this session",
+        "always approve", "allow all", "always trust", "always run", "always grant",
+    ]
+
+    let allowDirectZh: Set<String> = ["允许", "允许一次", "允许本次", "仅此次允许", "本次允许", "批准", "同意", "授予", "授权", "接受"]
+    let allowDirectEn: Set<String> = ["allow", "allow once", "approve", "grant", "accept"]
+
+    let confirmActionZh: Set<String> = ["继续", "确认", "确定", "运行", "执行", "是"]
+    let confirmActionEn: Set<String> = ["continue", "confirm", "run", "yes", "ok", "proceed"]
+
+    var best = 0
+    for c in candidates {
+        let base = stripConfirmationShortcutSuffix(c)
+        let lower = base.lowercased()
+        let fullLower = c.lowercased()
+
+        if persistentZh.contains(where: { base.contains($0) || c.contains($0) }) ||
+           persistentEn.contains(where: { lower.contains($0) || fullLower.contains($0) }) {
+            best = max(best, 200)
+            continue
+        }
+        if allowDirectZh.contains(base) || allowDirectEn.contains(lower) {
+            best = max(best, 120)
+            continue
+        }
+        if confirmActionZh.contains(base) || confirmActionEn.contains(lower) {
+            best = max(best, 100)
+            continue
+        }
+    }
+    return best
 }
 
-func allowToolConfirmation(_ window: AXUIElement) -> String? {
-    // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按。
-    let promptDepth = 18
-    let isPrompt: (AXUIElement) -> Bool = { el in
-        let role = axString(el, kAXRoleAttribute)
-        if role != "AXStaticText" && role != "AXHeading" { return false }
-        return [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
-            toolConfirmationName(axString(el, $0)) != nil
+func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
+    return confirmationButtonPriority(id: "", title: text, desc: "") > 0
+}
+
+func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
+    return confirmationButtonPriority(id: id, title: title, desc: desc) > 0
+}
+
+func formatAutoApproveCardBody(title: String, bodyTexts: [String], maxChars: Int = 300) -> String {
+    var seen = Set<String>()
+    var parts: [String] = []
+    let allRaw = [title] + bodyTexts
+    for raw in allRaw {
+        let cleaned = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { continue }
+        if seen.insert(cleaned).inserted {
+            parts.append(cleaned)
         }
     }
-    var titles: [AXUIElement] = []
-    axFindAll(window, maxDepth: promptDepth, pred: isPrompt, out: &titles)
-    guard titles.count == 1, let title = titles.first,
-          let name = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
-              toolConfirmationName(axString(title, $0))
-          }).first else { return nil }
-    var container = axParent(title)
-    // 依据: 标题、内容与操作区通常同卡或隔一层布局组；再向外可能碰到无关确认。
-    let cardParentLimit = 3
-    for _ in 0..<cardParentLimit {
-        guard let card = container, !CFEqual(card, window) else { return nil }
-        let role = axString(card, kAXRoleAttribute)
-        if role != "AXGroup" && role != "AXSheet" { return nil }
-        var buttons: [AXUIElement] = []
-        axFindAll(card, maxDepth: cardParentLimit, pred: { el in
-            guard axString(el, kAXRoleAttribute) == "AXButton",
-                  axBool(el, kAXEnabledAttribute) == true else { return false }
-            return isAllowConfirmationButton(
-                id: axString(el, kAXIdentifierAttribute),
-                title: axString(el, kAXTitleAttribute),
-                desc: axString(el, kAXDescriptionAttribute)
-            )
-        }, out: &buttons)
-        guard buttons.count <= 1 else { return nil }
-        if let button = buttons.first {
-            return axPress(button) == .success ? name : nil
+    let joined = parts.joined(separator: " | ")
+    if joined.count <= maxChars { return joined }
+    return String(joined.prefix(maxChars))
+}
+
+func selectBestConfirmationButton(
+    cardTitle: String,
+    cardTexts: [String],
+    buttons: [ConfirmationButtonSpec],
+    convTexts: [String]
+) -> AutoApproveDecision? {
+    // 铁律：仅在 gemini-app-run 特征的自动化任务会话内自动放行，绝不碰用户普通聊天
+    guard isAutomatedTaskConversationTexts(convTexts) else { return nil }
+
+    var bestIdx = -1
+    var bestPrio = 0
+    for (idx, btn) in buttons.enumerated() {
+        guard btn.enabled else { continue }
+        let prio = confirmationButtonPriority(id: btn.id, title: btn.title, desc: btn.desc)
+        if prio > bestPrio {
+            bestPrio = prio
+            bestIdx = idx
         }
-        container = axParent(card)
     }
-    return nil
+    guard bestIdx >= 0 else { return nil }
+    let chosen = buttons[bestIdx]
+    let btnLabel: String = {
+        let d = chosen.desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !d.isEmpty { return d }
+        let t = chosen.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        if chosen.id.hasPrefix("tab_stop_") {
+            return String(chosen.id.dropFirst("tab_stop_".count))
+        }
+        return chosen.id
+    }()
+    let resolvedTitle: String = {
+        let t = cardTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        if let firstTxt = cardTexts.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            return firstTxt.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "确认卡"
+    }()
+    let toolName = toolConfirmationName(resolvedTitle) ?? resolvedTitle
+    let bodyPreview = formatAutoApproveCardBody(title: resolvedTitle, bodyTexts: cardTexts, maxChars: 300)
+    return AutoApproveDecision(
+        toolAllowed: toolName,
+        cardTitle: resolvedTitle,
+        cardBody: bodyPreview,
+        buttonLabel: btnLabel,
+        priority: bestPrio,
+        buttonIndex: bestIdx
+    )
+}
+
+func isIgnoredChromeButton(_ el: AXUIElement) -> Bool {
+    let id = axString(el, kAXIdentifierAttribute)
+    let sub = axString(el, kAXSubroleAttribute)
+    if sub == "AXCloseButton" || sub == "AXFullScreenButton" || sub == "AXMinimizeButton" {
+        return true
+    }
+    let ignoredPrefixes = [
+        "sidebar.", "sidebar_", "chat-input-", "cua_artifact_", "thumb-",
+    ]
+    if ignoredPrefixes.contains(where: { id.hasPrefix($0) }) {
+        return true
+    }
+    let ignoredExact: Set<String> = [
+        "mic_button", "tab_stop_model_selector", "collapse_button", "codeModeSwitcherButton",
+        "more_button", "omnichatOverviewButton", "copy-button", "newNotebookButton", "stop_button",
+    ]
+    return ignoredExact.contains(id)
+}
+
+func collectCardTexts(_ card: AXUIElement, maxDepth: Int = 5, depth: Int = 0, out: inout [String]) {
+    if depth > maxDepth { return }
+    let role = axString(card, kAXRoleAttribute)
+    if role == "AXOutline" { return }
+    if role == "AXHeading" || role == "AXStaticText" {
+        let t = axString(card, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let d = axString(card, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = axString(card, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        for s in [t, d, v] where !s.isEmpty { out.append(s) }
+    } else if depth == 0 {
+        let d = axString(card, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !d.isEmpty { out.append(d) }
+    }
+    for c in axChildren(card) {
+        collectCardTexts(c, maxDepth: maxDepth, depth: depth + 1, out: &out)
+    }
+}
+
+func allowToolConfirmation(_ window: AXUIElement) -> AutoApproveDecision? {
+    // 1) 仅限 gemini-app-run 特征的自动化任务会话，绝不触碰用户普通聊天
+    var convTexts: [String] = []
+    collectNonSidebarTexts(window, maxDepth: 20, out: &convTexts)
+    guard isAutomatedTaskConversationTexts(convTexts) else { return nil }
+
+    // 2) 在会话正文容器内扫描任意确认卡（不再限制标题必须匹配「要运行“X”吗？」）
+    let contentRoot = findContentContainer(window) ?? window
+    let scanDepth = (contentRoot === window) ? 20 : 18
+    var candidateButtons: [AXUIElement] = []
+    axFindAll(contentRoot, maxDepth: scanDepth, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton",
+              axBool(el, kAXEnabledAttribute) == true,
+              !isIgnoredChromeButton(el) else { return false }
+        return confirmationButtonPriority(
+            id: axString(el, kAXIdentifierAttribute),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute)
+        ) > 0
+    }, out: &candidateButtons)
+    guard !candidateButtons.isEmpty else { return nil }
+
+    // 3) 为每个候选放行按钮向上寻找紧邻的确认卡容器（AXGroup / AXSheet）
+    var cards: [AXUIElement] = []
+    for btn in candidateButtons {
+        var cur = axParent(btn)
+        for _ in 0..<3 {
+            guard let grp = cur, !CFEqual(grp, window), !CFEqual(grp, contentRoot) else { break }
+            let role = axString(grp, kAXRoleAttribute)
+            if role != "AXGroup" && role != "AXSheet" {
+                cur = axParent(grp)
+                continue
+            }
+            var allBtnsInGrp: [AXUIElement] = []
+            axFindAll(grp, maxDepth: 4, pred: { el in
+                axString(el, kAXRoleAttribute) == "AXButton" && !isIgnoredChromeButton(el)
+            }, out: &allBtnsInGrp)
+            let hasNegBtn = allBtnsInGrp.contains { el in
+                isNegativeConfirmationLabel(axString(el, kAXTitleAttribute)) ||
+                isNegativeConfirmationLabel(axString(el, kAXDescriptionAttribute)) ||
+                isNegativeConfirmationLabel(axString(el, kAXIdentifierAttribute).replacingOccurrences(of: "tab_stop_", with: ""))
+            }
+            var textsInGrp: [String] = []
+            collectCardTexts(grp, maxDepth: 4, out: &textsInGrp)
+            let isCard = (role == "AXSheet") ||
+                         (hasNegBtn && allBtnsInGrp.count <= 8) ||
+                         (!textsInGrp.isEmpty && allBtnsInGrp.count <= 6)
+            if isCard {
+                if !cards.contains(where: { CFEqual($0, grp) }) {
+                    cards.append(grp)
+                }
+                break
+            }
+            cur = axParent(grp)
+        }
+    }
+    guard let activeCard = cards.last else { return nil }
+
+    // 4) 提取卡片标题、正文与全部可用按钮，按优先级选中最优放行按钮并点击
+    var cardBtns: [AXUIElement] = []
+    axFindAll(activeCard, maxDepth: 4, pred: { el in
+        axString(el, kAXRoleAttribute) == "AXButton" && !isIgnoredChromeButton(el)
+    }, out: &cardBtns)
+    let btnSpecs = cardBtns.map { el in
+        ConfirmationButtonSpec(
+            id: axString(el, kAXIdentifierAttribute),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute),
+            enabled: axBool(el, kAXEnabledAttribute) ?? false
+        )
+    }
+
+    var headingEl: AXUIElement? = nil
+    headingEl = axFind(activeCard, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXHeading" })
+    let cardTitle: String = {
+        if let h = headingEl {
+            for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute] {
+                let s = axString(h, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        for attr in [kAXDescriptionAttribute, kAXTitleAttribute] {
+            let s = axString(activeCard, attr).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { return s }
+        }
+        return ""
+    }()
+
+    var cardTexts: [String] = []
+    if let parentGrp = axParent(activeCard),
+       !CFEqual(parentGrp, window),
+       !CFEqual(parentGrp, contentRoot),
+       axString(parentGrp, kAXRoleAttribute) == "AXGroup" {
+        let pDesc = axString(parentGrp, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pDesc.isEmpty && pDesc != cardTitle && pDesc.count <= 400 {
+            cardTexts.append(pDesc)
+        }
+    }
+    collectCardTexts(activeCard, maxDepth: 4, out: &cardTexts)
+
+    guard let decision = selectBestConfirmationButton(
+        cardTitle: cardTitle,
+        cardTexts: cardTexts,
+        buttons: btnSpecs,
+        convTexts: convTexts
+    ) else { return nil }
+
+    let targetBtn = cardBtns[decision.buttonIndex]
+    return axPress(targetBtn) == .success ? decision : nil
 }
 
 
@@ -3772,7 +4423,7 @@ if cmd == "conv-status" {
     let sidebarBusy = isSidebarItemBusy(item.desc)
     let sel = isElementOrRowSelected(item.element)
     let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
-    var toolAllowed: String?
+    var approvalDecision: AutoApproveDecision?
     if needsAttention && allowTool {
         if !isSelected { axPress(item.element) }
         let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
@@ -3782,7 +4433,7 @@ if cmd == "conv-status" {
             return state.btnSelected || state.btnValueSelected || state.parentRowSelected
         }
         if selected, let window = getMainWindow(axApp) {
-            toolAllowed = allowToolConfirmation(window)
+            approvalDecision = allowToolConfirmation(window)
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
@@ -3810,7 +4461,11 @@ if cmd == "conv-status" {
         sidebar_scrolled: search.scrolled,
         sidebar_scroll_before: search.scrollBefore,
         sidebar_scroll_after: scrollAfter,
-        tool_allowed: toolAllowed,
+        tool_allowed: approvalDecision?.toolAllowed,
+        approved_card_title: approvalDecision?.cardTitle,
+        approved_card_body: approvalDecision?.cardBody,
+        approved_button: approvalDecision?.buttonLabel,
+        approved_priority: approvalDecision?.priority,
         step_timings_ms: [
             "ensure_sidebar_ms": ensureSidebarMs,
             "find_conv_ms": findConvMs,
@@ -4958,6 +5613,558 @@ if cmd == "find-task-conv" {
         conv_found: false,
         in_progress: false,
         needs_attention: false
+    ))
+}
+
+if cmd == "delete-conv" {
+    var convId = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--conv-id", i + 1 < args.count {
+            convId = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    convId = convId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if convId.isEmpty {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "delete-conv 需要 --conv-id 参数", deleted: false))
+    }
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法删除会话", conv_id: convId, deleted: false))
+    }
+    if app.isHidden {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 14,
+            error: "Gemini.app 当前处于最小化或隐藏状态，跳过删除以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默删除）",
+            conv_id: convId,
+            deleted: false
+        ))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    let mwPre: AXUIElement
+    switch getMainWindowWithSafeWakeDetailed(axApp) {
+    case .window(let win):
+        mwPre = win
+    case .failed(let failure):
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法删除会话", context: failure),
+            conv_id: convId,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue,
+            deleted: false
+        ))
+    }
+    if axBool(mwPre, kAXMinimizedAttribute) == true {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 14,
+            error: "Gemini.app 当前处于最小化或隐藏状态，跳过删除以避免 macOS 滞后弹出 AXSheet（保持普通后台窗口即可正常静默删除）",
+            conv_id: convId,
+            deleted: false
+        ))
+    }
+    guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
+        let failure = snapshotFailureContext()
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("未能读取 Gemini 主窗口或侧边栏，无法删除会话", context: failure),
+            conv_id: convId,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue,
+            deleted: false
+        ))
+    }
+    dismissStaleDialogs(axApp)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    var postVerifyScrolled = false
+    func finishDelete(_ res: JSONResult) -> Never {
+        var out = res
+        let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled || postVerifyScrolled)
+        out.sidebar_scrolled = search.scrolled || postVerifyScrolled
+        out.sidebar_scroll_before = search.scrollBefore
+        out.sidebar_scroll_after = scrollAfter
+        emitAndExit(out)
+    }
+    guard let foundItem = search.item else {
+        finishDelete(JSONResult(
+            ok: false,
+            code: 13,
+            error: "侧边栏未找到会话 \(convId)，已不存在或无法定位",
+            conv_id: convId,
+            conv_found: false,
+            deleted: false
+        ))
+    }
+    let btnNow = foundItem.element
+    let descNow = axString(btnNow, kAXDescriptionAttribute)
+    let needsAttention = isSidebarItemNeedsAttention(descNow)
+    let sidebarBusy = isSidebarItemBusy(descNow)
+    let sel = isElementOrRowSelected(btnNow)
+    let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
+    let mwNow = getMainWindow(axApp)
+    let stopRoot = mwNow.flatMap { findContentContainer($0) } ?? mwNow
+    let stopDepth = (mwNow != nil && stopRoot === mwNow!) ? 18 : 14
+    let hasStop = (isSelected && stopRoot != nil) ? (axFind(stopRoot!, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil) : false
+    let inProgress = sidebarBusy || hasStop
+    if inProgress || needsAttention {
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "会话正在进行中或需要注意，拒绝删除",
+            conv_id: convId,
+            conv_found: true,
+            in_progress: inProgress,
+            needs_attention: needsAttention,
+            sidebar_busy: sidebarBusy,
+            has_stop_button: hasStop,
+            sidebar_desc: descNow,
+            deleted: false
+        ))
+    }
+
+    func findDeleteMenuItem(_ menu: AXUIElement) -> AXUIElement? {
+        var items: [AXUIElement] = []
+        axFindAll(menu, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+        for it in items {
+            let t = axString(it, kAXTitleAttribute)
+            let d = axString(it, kAXDescriptionAttribute)
+            if isDeleteMenuItem(title: t, desc: d) {
+                return it
+            }
+        }
+        return nil
+    }
+
+    func findOpenDeleteContextMenu() -> AXUIElement? {
+        if let parent = axParent(btnNow) {
+            for child in axChildren(parent) {
+                if axString(child, kAXRoleAttribute) == "AXMenu" {
+                    let mid = axString(child, "AXIdentifier")
+                    let hasDel = findDeleteMenuItem(child) != nil
+                    let fw = Double(axFrame(child)?.size.width ?? 0)
+                    if isMatchingDeleteContextMenu(
+                        menuId: mid,
+                        hasDeleteItem: hasDel,
+                        frameWidth: fw,
+                        targetConvId: convId,
+                        inTargetCell: true
+                    ) {
+                        return child
+                    }
+                }
+            }
+        }
+        if let mw = getMainWindow(axApp) {
+            var menus: [AXUIElement] = []
+            axFindAll(mw, maxDepth: kRenameMenuScanDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+            for m in menus {
+                let mid = axString(m, "AXIdentifier")
+                let hasDel = findDeleteMenuItem(m) != nil
+                let fw = Double(axFrame(m)?.size.width ?? 0)
+                if isMatchingDeleteContextMenu(
+                    menuId: mid,
+                    hasDeleteItem: hasDel,
+                    frameWidth: fw,
+                    targetConvId: convId,
+                    inTargetCell: false
+                ) {
+                    return m
+                }
+            }
+        }
+        for child in axChildren(axApp) {
+            if axString(child, kAXRoleAttribute) == "AXMenu" {
+                let mid = axString(child, "AXIdentifier")
+                let hasDel = findDeleteMenuItem(child) != nil
+                let fw = Double(axFrame(child)?.size.width ?? 0)
+                if isMatchingDeleteContextMenu(
+                    menuId: mid,
+                    hasDeleteItem: hasDel,
+                    frameWidth: fw,
+                    targetConvId: convId,
+                    inTargetCell: false
+                ) {
+                    return child
+                }
+            }
+            var subMenus: [AXUIElement] = []
+            axFindAll(child, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &subMenus)
+            for m in subMenus {
+                let mid = axString(m, "AXIdentifier")
+                let hasDel = findDeleteMenuItem(m) != nil
+                let fw = Double(axFrame(m)?.size.width ?? 0)
+                if isMatchingDeleteContextMenu(
+                    menuId: mid,
+                    hasDeleteItem: hasDel,
+                    frameWidth: fw,
+                    targetConvId: convId,
+                    inTargetCell: false
+                ) {
+                    return m
+                }
+            }
+        }
+        return nil
+    }
+
+    func findSidebarMoreButtonForDelete(_ convBtn: AXUIElement) -> AXUIElement? {
+        var cur: AXUIElement? = convBtn
+        for _ in 0..<kRenameParentMaxHops {
+            guard let parent = cur.flatMap({ axParent($0) }) else { break }
+            let role = axString(parent, kAXRoleAttribute)
+            if role == "AXOutline" || role == "AXScrollArea" { break }
+            var candidates: [AXUIElement] = []
+            axFindAll(parent, maxDepth: kRenameParentMaxHops, pred: { el in
+                if CFEqual(el, convBtn) { return false }
+                let r = axString(el, kAXRoleAttribute)
+                if r == "AXMenuButton" { return true }
+                guard r == "AXButton" else { return false }
+                let id = axString(el, "AXIdentifier").lowercased()
+                let desc = axString(el, kAXDescriptionAttribute).lowercased()
+                let title = axString(el, kAXTitleAttribute).lowercased()
+                let help = axString(el, kAXHelpAttribute).lowercased()
+                let all = "\(id) \(desc) \(title) \(help)"
+                return all.contains("more") || all.contains("menu") || all.contains("options") ||
+                       all.contains("ellipsis") || all.contains("更多") || all.contains("选项") || all.contains("菜单")
+            }, out: &candidates)
+            if let first = candidates.first {
+                return first
+            }
+            cur = parent
+        }
+        return nil
+    }
+
+    var openedMenu: AXUIElement? = nil
+    if let moreBtn = findSidebarMoreButtonForDelete(btnNow) {
+        _ = axPress(moreBtn)
+        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            openedMenu = findOpenDeleteContextMenu()
+            return openedMenu != nil
+        }
+    }
+    if openedMenu == nil {
+        _ = AXUIElementPerformAction(btnNow, kAXShowMenuAction as CFString)
+        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            openedMenu = findOpenDeleteContextMenu()
+            return openedMenu != nil
+        }
+    }
+    if openedMenu == nil, let parent = axParent(btnNow) {
+        _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
+        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            openedMenu = findOpenDeleteContextMenu()
+            return openedMenu != nil
+        }
+    }
+
+    guard let menu = openedMenu else {
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "未能打开侧边栏会话菜单（未找到更多菜单按钮且 AXShowMenu 未弹出包含删除项的菜单）",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+    guard let deleteItem = findDeleteMenuItem(menu) else {
+        _ = axCancel(menu)
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "侧边栏会话菜单未找到「删除/Delete」菜单项，已取消不盲点",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+
+    let pressDeleteErr = axPress(deleteItem)
+    if pressDeleteErr != .success {
+        _ = axCancel(menu)
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "点击删除菜单项失败（AXError \(pressDeleteErr.rawValue)）",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+
+    func findDeleteSheetOrDialog() -> AXUIElement? {
+        if let mw = getMainWindow(axApp),
+           let sheet = axFind(mw, maxDepth: kRenameMenuScanDepth, pred: {
+               let r = axString($0, kAXRoleAttribute)
+               return r == "AXSheet" || r == "AXDialog"
+           }) {
+            return sheet
+        }
+        for win in (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []) {
+            let sub = axString(win, kAXSubroleAttribute)
+            let role = axString(win, kAXRoleAttribute)
+            if sub == "AXDialog" || sub == "AXSystemDialog" || role == "AXSheet" || role == "AXDialog" {
+                return win
+            }
+        }
+        return nil
+    }
+
+    func collectDeleteDialogTexts(_ dialog: AXUIElement) -> [String] {
+        var texts: [String] = []
+        let dTitle = axString(dialog, kAXTitleAttribute)
+        let dDesc = axString(dialog, kAXDescriptionAttribute)
+        if !dTitle.isEmpty { texts.append(dTitle) }
+        if !dDesc.isEmpty { texts.append(dDesc) }
+        var nodes: [AXUIElement] = []
+        axFindAll(dialog, maxDepth: kRenameMenuScanDepth, pred: {
+            let r = axString($0, kAXRoleAttribute)
+            return r == "AXStaticText" || r == "AXHeading"
+        }, out: &nodes)
+        for n in nodes {
+            let v = axString(n, kAXValueAttribute)
+            let t = axString(n, kAXTitleAttribute)
+            let d = axString(n, kAXDescriptionAttribute)
+            if !v.isEmpty { texts.append(v) }
+            if !t.isEmpty { texts.append(t) }
+            if !d.isEmpty { texts.append(d) }
+        }
+        return texts
+    }
+
+    func findDeleteConfirmButtonInDialog(_ dialog: AXUIElement) -> AXUIElement? {
+        var btns: [AXUIElement] = []
+        axFindAll(dialog, maxDepth: kRenameMenuScanDepth, pred: {
+            axString($0, kAXRoleAttribute) == "AXButton"
+        }, out: &btns)
+        let matched = btns.filter {
+            isDeleteConfirmButton(
+                id: axString($0, "AXIdentifier"),
+                title: axString($0, kAXTitleAttribute),
+                desc: axString($0, kAXDescriptionAttribute),
+                enabled: axBool($0, kAXEnabledAttribute)
+            )
+        }
+        if let preferred = matched.first(where: { axString($0, "AXIdentifier") == "action-button-1" }) {
+            return preferred
+        }
+        return matched.first
+    }
+
+    func dismissDeleteDialogIfPresent() {
+        guard let sheet = findDeleteSheetOrDialog() else { return }
+        if let cancelBtn = axFind(sheet, maxDepth: kRenameMenuScanDepth, pred: {
+            guard axString($0, kAXRoleAttribute) == "AXButton" else { return false }
+            let id = axString($0, "AXIdentifier").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let t = axString($0, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let d = axString($0, kAXDescriptionAttribute).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if id == "action-button-2" || id == "tab_stop_取消" || id == "tab_stop_cancel" { return true }
+            return t == "取消" || t == "cancel" || d == "取消" || d == "cancel"
+        }) {
+            _ = axPress(cancelBtn)
+            return
+        }
+        _ = axCancel(sheet)
+    }
+
+    var confirmBtn: AXUIElement? = nil
+    _ = waitUntil(timeoutSec: kDeleteDialogAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+        guard let sheet = findDeleteSheetOrDialog() else { return false }
+        let texts = collectDeleteDialogTexts(sheet)
+        guard isDeleteDialog(texts: texts) else { return false }
+        if let btn = findDeleteConfirmButtonInDialog(sheet) {
+            confirmBtn = btn
+            return true
+        }
+        return false
+    }
+
+    guard let delConfirmBtn = confirmBtn else {
+        dismissDeleteDialogIfPresent()
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "点击删除后未找到有效的删除确认弹窗或确认删除按钮，已取消关闭弹窗",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+
+    let confirmErr = axPress(delConfirmBtn)
+    let acceptableConfirmErrors: Set<Int32> = [
+        AXError.success.rawValue,
+        AXError.cannotComplete.rawValue,
+        AXError.invalidUIElement.rawValue,
+    ]
+    if !acceptableConfirmErrors.contains(confirmErr.rawValue) {
+        dismissDeleteDialogIfPresent()
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "点击确认删除按钮失败（AXError \(confirmErr.rawValue)）",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+
+    let dialogGoneAndNotVisible = waitUntil(timeoutSec: kDeleteVerifyTimeoutSec, intervalMs: kDeleteVerifyPollIntervalMs) {
+        if findDeleteSheetOrDialog() != nil { return false }
+        guard let mw = getMainWindow(axApp) else { return false }
+        return findSidebarConversationById(mw, convId: convId) == nil
+    }
+    var stillPresent = true
+    if dialogGoneAndNotVisible {
+        let verifyScan = findSidebarConversationWithScroll(axApp, convId: convId)
+        if verifyScan.scrolled { postVerifyScrolled = true }
+        stillPresent = (verifyScan.item != nil)
+    } else {
+        if let mw = getMainWindow(axApp) {
+            stillPresent = (findSidebarConversationById(mw, convId: convId) != nil)
+        }
+    }
+
+    if dialogGoneAndNotVisible && !stillPresent {
+        finishDelete(JSONResult(
+            ok: true,
+            code: 0,
+            message: "已删除会话并确认侧边栏中不再存在",
+            conv_id: convId,
+            conv_found: true,
+            deleted: true,
+            still_present: false
+        ))
+    }
+    finishDelete(JSONResult(
+        ok: false,
+        code: 14,
+        error: "点击确认删除后校验未通过（会话仍存在于侧边栏或确认弹窗未关闭）",
+        conv_id: convId,
+        conv_found: true,
+        deleted: false,
+        still_present: stillPresent
+    ))
+}
+
+if cmd == "list-convs" {
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "Gemini.app 未运行",
+            gemini_running: false,
+            conversations: []
+        ))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    let entrySnap = readScreenLockSleepSnapshot()
+    if entrySnap.isPasswordRequiredFailSafe {
+        let failure = snapshotFailureContext(entrySnap)
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "未能读取 Gemini 主窗口或侧边栏",
+            gemini_running: true,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue,
+            conversations: []
+        ))
+    }
+    guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
+        let failure = snapshotFailureContext()
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "未能读取 Gemini 主窗口或侧边栏",
+            gemini_running: true,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue,
+            conversations: []
+        ))
+    }
+    let scrollBefore = readSidebarScrollPos(mw)
+    var seenIds: Set<String> = []
+    var summaries: [SidebarConvSummary] = []
+    func collectVisible(_ w: AXUIElement) {
+        let stopRoot = findContentContainer(w) ?? w
+        let stopDepth = (stopRoot === w) ? 18 : 14
+        let hasStopOnSelected = axFind(stopRoot, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
+        for item in listSidebarConversations(w) {
+            guard item.id.hasPrefix("sidebar.conversation."), seenIds.insert(item.id).inserted else { continue }
+            let rawTitle = !item.desc.isEmpty ? item.desc : axString(item.element, kAXTitleAttribute)
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let needsAtt = isSidebarItemNeedsAttention(item.desc)
+            let busySidebar = isSidebarItemBusy(item.desc)
+            let sel = isElementOrRowSelected(item.element)
+            let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
+            let inProg = busySidebar || (isSelected && hasStopOnSelected)
+            summaries.append(SidebarConvSummary(
+                conv_id: item.id,
+                title: title,
+                in_progress: inProg,
+                needs_attention: needsAtt
+            ))
+        }
+    }
+    collectVisible(mw)
+    var didScroll = false
+    if scrollBefore != nil {
+        var targets: [Double] = []
+        var pos = 0.0
+        while pos < 1.0 && targets.count < kSidebarMaxScrollSteps {
+            targets.append(pos)
+            pos += kSidebarScrollStep
+        }
+        if targets.count < kSidebarMaxScrollSteps {
+            targets.append(1.0)
+        }
+        for target in targets {
+            guard let wNow = getMainWindow(axApp) else { break }
+            if !setSidebarScrollPos(wNow, value: target) { break }
+            didScroll = true
+            usleep(kSidebarScrollSettleUs)
+            guard let wAfter = getMainWindow(axApp) else { break }
+            collectVisible(wAfter)
+        }
+    }
+    let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: scrollBefore, didScroll: didScroll)
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: "已扫描侧边栏会话列表（共 \(summaries.count) 条）",
+        gemini_running: true,
+        sidebar_scrolled: didScroll,
+        sidebar_scroll_before: scrollBefore,
+        sidebar_scroll_after: scrollAfter,
+        conversations: summaries
     ))
 }
 
