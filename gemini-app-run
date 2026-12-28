@@ -1894,11 +1894,30 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     return False, err
 
 
+def _is_entry_actively_reserved(entry: dict, now: float) -> bool:
+    """判断池条目是否处于有效保留期；默认 RESERVE_SECONDS=0 时，自动忽略旧版遗留的 2 小时(7200s) reserved_until。"""
+    try:
+        reserved_until = float(entry.get("reserved_until") or 0.0)
+    except (ValueError, TypeError):
+        return False
+    if reserved_until <= now:
+        return False
+    if get_reserve_sec() <= 0.0:
+        try:
+            last_used_ts = float(entry.get("last_used_ts") or 0.0)
+        except (ValueError, TypeError):
+            last_used_ts = 0.0
+        # 仅当 last_used_ts 为真实纪元时间戳且 reserved_until 与其差值 >= 7000s（旧版 2h=7200s 常量）时视作遗留保留期并忽略
+        if last_used_ts > 1_000_000_000.0 and (reserved_until - last_used_ts) >= 7000.0:
+            return False
+    return True
+
+
 def _prune_idle_pool_entries_with_removed(
     pool: dict,
     max_idle_per_mount: int | None = None,
 ) -> list[tuple[str, str]]:
-    """每个挂载目录最多保留 K 个空闲对话，原地裁剪 conv_pool.json 并返回被裁掉的 [(conv_id, mount_key), ...]；活跃 busy 与保留期内对话不动。"""
+    """每个挂载目录最多保留 K 个空闲对话，原地裁剪 conv_pool.json 并返回被裁掉的 [(conv_id, mount_key), ...]；活跃 busy 与有效保留期条目不动。"""
     limit = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
     convs = pool.get("conversations")
     if not isinstance(convs, dict) or len(convs) <= limit:
@@ -1911,11 +1930,8 @@ def _prune_idle_pool_entries_with_removed(
         bpid = int(entry.get("busy_pid") or 0)
         if entry.get("status") == "busy" and pid_alive(bpid):
             continue
-        try:
-            if float(entry.get("reserved_until") or 0.0) > now:
-                continue
-        except (ValueError, TypeError):
-            pass
+        if _is_entry_actively_reserved(entry, now):
+            continue
         mount_raw = entry.get("mount_dir") or ""
         mount_key = os.path.realpath(mount_raw) if mount_raw else ""
         last_done = entry.get("last_done")
@@ -2021,14 +2037,10 @@ def pool_candidates_for_mount_detailed(pool: dict, mount_dir: str) -> tuple[list
         if status == "busy" and pid_alive(bpid):
             excluded.append(cid)
             continue
-        try:
-            reserved_until = float(entry.get("reserved_until") or 0.0)
-        except (ValueError, TypeError):
-            reserved_until = 0.0
-        if reserved_until > now:
+        if _is_entry_actively_reserved(entry, now):
             excluded.append(cid)
             if is_target_mount:
-                rem_s = max(1, int(reserved_until - now))
+                rem_s = max(1, int(float(entry.get("reserved_until") or 0.0) - now))
                 skipped_idle.append((cid, f"原主人保留期未到（剩余 {rem_s}s）"))
             continue
         last_done = entry.get("last_done")
@@ -2957,6 +2969,7 @@ def delete_conv_safely(
     require_user_idle: bool = True,
     enqueue_if_deferred: bool = True,
     reason: str = "excess_idle",
+    ignore_reserved: bool = False,
 ) -> dict:
     """安全删除单个侧栏对话：活任务/预留保护 -> HID 空闲保护 -> conv-status 校验 -> 先清 backup/ -> 低优先级锁删侧栏 -> 同步清池与队列。"""
     cid = _normalize_backup_conv_id(conv_id)
@@ -2980,12 +2993,9 @@ def delete_conv_safely(
             if busy_pid > 0 and busy_pid != exclude_pid and pid_alive(busy_pid):
                 remove_pending_conv_deletes([full_cid, cid])
                 return {"ok": False, "status": "skipped", "reason": "live_task", "conv_id": full_cid}
-        try:
-            if float(entry.get("reserved_until") or 0.0) > time.time():
-                remove_pending_conv_deletes([full_cid, cid])
-                return {"ok": False, "status": "skipped", "reason": "reserved", "conv_id": full_cid}
-        except (ValueError, TypeError):
-            pass
+        if not ignore_reserved and _is_entry_actively_reserved(entry, time.time()):
+            remove_pending_conv_deletes([full_cid, cid])
+            return {"ok": False, "status": "skipped", "reason": "reserved", "conv_id": full_cid}
 
     if require_user_idle:
         idle_ok, idle_sec = is_user_idle_for_conv_delete()
@@ -3081,7 +3091,7 @@ def cleanup_excess_idle_convs_for_mount(
     pool = load_pool()
     convs = pool.get("conversations") if isinstance(pool, dict) else None
     if isinstance(convs, dict):
-        idle_items: list[tuple[int, float, int, str]] = []
+        idle_items: list[tuple[int, int, float, int, str]] = []
         for key, entry in convs.items():
             if not isinstance(entry, dict):
                 continue
@@ -3094,16 +3104,12 @@ def cleanup_excess_idle_convs_for_mount(
             bpid = int(entry.get("busy_pid") or 0)
             if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
                 continue
-            try:
-                if float(entry.get("reserved_until") or 0.0) > now:
-                    continue
-            except (ValueError, TypeError):
-                pass
+            is_res = _is_entry_actively_reserved(entry, now)
             healthy = (entry.get("last_done") is not False) and (str(entry.get("last_outcome") or "") in ("", "done"))
-            idle_items.append((0 if healthy else 1, -float(entry.get("last_used_ts") or 0.0), int(entry.get("turns") or 0), key))
+            idle_items.append((0 if is_res else 1, 0 if healthy else 1, -float(entry.get("last_used_ts") or 0.0), int(entry.get("turns") or 0), key))
         if len(idle_items) > cap:
             idle_items.sort()
-            for _h, _ts, _t, key in idle_items[cap:]:
+            for _r, _h, _ts, _t, key in idle_items[cap:]:
                 short_cid = _normalize_backup_conv_id(key)
                 if short_cid and short_cid not in seen:
                     seen.add(short_cid)
@@ -3142,6 +3148,7 @@ def cleanup_excess_idle_convs_for_mount(
             require_user_idle=True,
             enqueue_if_deferred=True,
             reason="excess_idle",
+            ignore_reserved=True,
         )
         if res.get("ok"):
             deleted_count += 1
@@ -3465,9 +3472,9 @@ def run_auto_lightweight_gc(
                 True,
             ))
 
-        # ① 全挂载目录超额空闲对话（每目录 > MAX_IDLE_CONVS_PER_MOUNT）
+        # ① 全挂载目录超额空闲对话（每目录 > MAX_IDLE_CONVS_PER_MOUNT，保留期条目优先留前 cap 个但超额仍淘汰）
         cap = get_max_idle_convs_per_mount()
-        idle_by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
+        idle_by_mount: dict[str, list[tuple[int, int, float, int, str]]] = {}
         for key, entry in pool_convs.items():
             if not isinstance(entry, dict):
                 continue
@@ -3477,15 +3484,12 @@ def run_auto_lightweight_gc(
             bpid = int(entry.get("busy_pid") or 0)
             if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
                 continue
-            try:
-                if float(entry.get("reserved_until") or 0.0) > now:
-                    continue
-            except (ValueError, TypeError):
-                pass
+            is_res = _is_entry_actively_reserved(entry, now)
             emount = str(entry.get("mount_dir") or "")
             mkey = os.path.realpath(emount) if emount else ""
             healthy = (entry.get("last_done") is not False) and (str(entry.get("last_outcome") or "") in ("", "done"))
             idle_by_mount.setdefault(mkey, []).append((
+                0 if is_res else 1,
                 0 if healthy else 1,
                 -float(entry.get("last_used_ts") or 0.0),
                 int(entry.get("turns") or 0),
@@ -3500,7 +3504,7 @@ def run_auto_lightweight_gc(
             if len(group) <= cap:
                 continue
             group.sort()
-            for _h, _neg_ts, _turns, key in group[cap:]:
+            for _r, _h, _neg_ts, _turns, key in group[cap:]:
                 sc = _normalize_backup_conv_id(key)
                 if not sc or sc in seen_short:
                     continue
@@ -3558,6 +3562,7 @@ def run_auto_lightweight_gc(
                         require_user_idle=True,
                         enqueue_if_deferred=True,
                         reason=cand_reason,
+                        ignore_reserved=(cand_reason in ("excess_idle", "pool_pruned", "abandoned")),
                     )
                     remaining -= 1
                     stats["processed"] += 1

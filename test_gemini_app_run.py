@@ -7423,6 +7423,40 @@ function run(argv) {
         self.assertIn(f"跳过池内 idle 槽 {c_res}：原主人保留期未到", p.stderr)
         self.assertIn(f"跳过池内 idle 槽 {c_fail}：上次未正常完成", p.stderr)
 
+    def test_excess_idle_over_2_pruned_even_with_legacy_2h_reserved_until(self):
+        """每目录超额空闲(>2)即使带旧版 2 小时 reserved_until，也在 status 触发时把多出的条目淘汰到最多保留 2 个。"""
+        tasks_base = self.root / "gemini_tasks_gd6_excess_9"
+        mount = os.path.realpath(str(self.parent_a))
+        now = time.time()
+        cids = [f"sidebar.conversation.c_gd6_ex_{i:02d}" for i in range(9)]
+        convs = {}
+        for i, cid in enumerate(cids):
+            self._create_fake_conv_backup(tasks_base, cid)
+            ts = now - 500.0 + i * 10.0
+            convs[cid] = {
+                "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                "turns": 1, "last_used_ts": ts, "last_done": True, "last_outcome": "done",
+                "reserved_until": ts + 7200.0,
+            }
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid: "idle" for cid in cids}),
+            },
+        )
+        p = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        deleted = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(set(deleted), set(cids[:7]), f"expected 7 oldest excess idle deleted, got {deleted}")
+        pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
+        self.assertEqual(set(pool_after.keys()), set(cids[7:]), f"expected newest 2 kept, got {pool_after}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
