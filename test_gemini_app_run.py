@@ -7441,6 +7441,56 @@ function run(argv) {
         pool_after = json.loads(pool_file.read_text(encoding="utf-8")).get("conversations", {})
         self.assertEqual(set(pool_after.keys()), {real_keep})
 
+    def test_auto_lightweight_gc_prioritizes_excess_idle_and_newest_orphans_over_old_history(self):
+        """自动轻量清理优先处理超额空闲与最新完成的旧任务孤儿，不被大量更早历史任务记录饿死。"""
+        tasks_base = self.root / "gemini_tasks_gd6_newest_first"
+        tasks_dir = self.state_dir / "tasks"
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+        mount = os.path.realpath(str(self.parent_a))
+
+        c_k1 = "sidebar.conversation.c_nf_keep1"
+        c_k2 = "sidebar.conversation.c_nf_keep2"
+        c_ex = "sidebar.conversation.c_nf_excess"
+        old_cids = [f"sidebar.conversation.c_nf_old_{i:02d}" for i in range(12)]
+        new_cids = ["sidebar.conversation.c_nf_new_01", "sidebar.conversation.c_nf_new_02"]
+
+        for cid in [c_k1, c_k2, c_ex] + old_cids + new_cids:
+            self._create_fake_conv_backup(tasks_base, cid)
+
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                c_ex: {"mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
+                c_k1: {"mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 200.0, "last_done": True, "last_outcome": "done"},
+                c_k2: {"mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 300.0, "last_done": True, "last_outcome": "done"},
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        base_t = time.time() - 3600.0
+        for idx, cid in enumerate(old_cids):
+            tf = tasks_dir / f"20261228-0200{idx:02d}.json"
+            tf.write_text(json.dumps({"task_id": f"old_{idx}", "status": "done", "pid": 990100 + idx, "mount_dir": mount, "conv_id": cid}), encoding="utf-8")
+            os.utime(tf, (base_t + idx, base_t + idx))
+        for idx, cid in enumerate(new_cids):
+            tf = tasks_dir / f"20261228-1700{idx:02d}.json"
+            tf.write_text(json.dumps({"task_id": f"new_{idx}", "status": "done", "pid": 990200 + idx, "mount_dir": mount, "conv_id": cid}), encoding="utf-8")
+            os.utime(tf, (base_t + 3500 + idx, base_t + 3500 + idx))
+
+        status_map = {cid: "idle" for cid in [c_k1, c_k2, c_ex] + old_cids + new_cids}
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
+            },
+        )
+        p = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        deleted = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(len(deleted), 10, f"expected budget=10, got {len(deleted)}: {deleted}")
+        self.assertIn(c_ex, deleted, "超额空闲必须优先被清理")
+        for ncid in new_cids:
+            self.assertIn(ncid, deleted, f"最新完成的旧任务孤儿 {ncid} 必须优先被清理，不能被更早历史饿死")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
