@@ -7362,6 +7362,67 @@ function run(argv) {
         for gid in ghosts:
             self.assertNotIn(gid, pool_after, f"fresh_fallback=reuse 预检必须清除幽灵池记录 {gid}")
 
+    def test_default_reserve_sec_zero_reuses_finished_idle_slot_immediately(self):
+        """默认 RESERVE_SECONDS=0：任务完成后不锁死 2 小时，下一次默认派发立即复用该空闲槽而非新建对话。"""
+        cid = "sidebar.conversation.c_gd6_reuse01"
+        env1 = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_CONV_ID": cid},
+        )
+        p1 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env1, capture_output=True, text=True,
+        )
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        self.assertEqual(pool["conversations"][cid].get("reserved_until", 0.0), 0.0)
+
+        env2 = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_SIMULATE_NEW_MENU": "1", "FAKE_CONV_STATUS_BY_ID": json.dumps({cid: "idle"})},
+        )
+        p2 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env2, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        self.assertIn("模式=reuse", p2.stderr)
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 2, dispatches)
+        self.assertEqual(dispatches[1]["preferred_convs"], [cid])
+
+    def test_skipping_idle_pool_slots_logs_reason_to_stderr(self):
+        """派发跳过池内任何同目录 idle 槽时（保留期未到 / 上次未完成），必须向 stderr 打印明确跳过原因。"""
+        mount = os.path.realpath(str(self.parent_a))
+        c_res = "sidebar.conversation.c_gd6_skip_res"
+        c_fail = "sidebar.conversation.c_gd6_skip_fail"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                c_res: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                    "reserved_until": time.time() + 600.0,
+                },
+                c_fail: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 101.0, "last_done": False, "last_outcome": "failed",
+                    "reserved_until": 0.0,
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_SIMULATE_NEW_MENU": "1"},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertIn(f"跳过池内 idle 槽 {c_res}：原主人保留期未到", p.stderr)
+        self.assertIn(f"跳过池内 idle 槽 {c_fail}：上次未正常完成", p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

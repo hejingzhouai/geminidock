@@ -248,8 +248,8 @@ EXIT_CODE_CONV_LOST = 19
 STOP_HELPER_TIMEOUT_SEC = 6
 # 依据: 任务书约定最近 10 分钟(600 秒)内有心跳 .alive 更新或结果文件变大即判仍在产出
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
-# 依据: 2026-12-11 任务书定每件跑完后对话留给原主人 2 小时(7200 秒)，期间仅 followup 可用，到期回池复用
-RESERVE_SECONDS = 2 * 60 * 60
+# 依据: 默认 0 秒，任务结束后空闲槽立即可被复用且纳入每目录上限 2 治理，避免 2 小时锁死导致新建而不复用及超额堆积；如需保留期可用 GEMINI_APP_RUN_RESERVE_SEC 覆盖
+RESERVE_SECONDS = 0
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
 # 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
@@ -1998,21 +1998,24 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
-    """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
+def pool_candidates_for_mount_detailed(pool: dict, mount_dir: str) -> tuple[list[str], list[str], list[tuple[str, str]]]:
+    """返回 (preferred_idle_conv_ids, excluded_conv_ids, skipped_mount_idle_reasons)。
     - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
     - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
+    - skipped_mount_idle_reasons: 属于 mount_dir 且非 busy 但被跳过的 idle 槽 [(conv_id, reason), ...]，供派发日志明确说明跳过原因。
     """
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
     preferred = []
     excluded = []
+    skipped_idle: list[tuple[str, str]] = []
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
         if not isinstance(entry, dict):
             continue
         emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
+        is_target_mount = bool(mount_canon and emount == mount_canon)
         status = entry.get("status", "idle")
         bpid = int(entry.get("busy_pid") or 0)
         if status == "busy" and pid_alive(bpid):
@@ -2024,18 +2027,30 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
             reserved_until = 0.0
         if reserved_until > now:
             excluded.append(cid)
+            if is_target_mount:
+                rem_s = max(1, int(reserved_until - now))
+                skipped_idle.append((cid, f"原主人保留期未到（剩余 {rem_s}s）"))
             continue
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
         if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
             excluded.append(cid)
+            if is_target_mount:
+                detail = last_outcome if (last_outcome and last_outcome != "done") else ("last_done=False" if last_done is False else "最近任务记录未完成或需要注意")
+                skipped_idle.append((cid, f"上次未正常完成（{detail}）"))
             continue
-        if mount_canon and emount == mount_canon:
+        if is_target_mount:
             preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
         elif emount and mount_canon and emount != mount_canon:
             excluded.append(cid)
     preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    return [x[2] for x in preferred], sorted(set(excluded)), skipped_idle
+
+
+def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+    """返回 (preferred_idle_conv_ids, excluded_conv_ids)。"""
+    preferred, excluded, _ = pool_candidates_for_mount_detailed(pool, mount_dir)
+    return preferred, excluded
 
 
 def _is_conv_confirmed_missing_in_sidebar(chk_code: int, chk_data: dict) -> bool:
@@ -5583,6 +5598,7 @@ def cmd_run(args) -> int:
                 excl_candidates: list[str] = []
                 prechecked_bad: set[str] = set()
                 ghost_pruned_cids: set[str] = set()
+                logged_skipped_idle: set[str] = set()
                 if not force_new_conv:
                     # 第 1 步（短锁）：读取会话池并回收死租约，立刻放锁
                     with fair_lock("pool-read", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
@@ -5612,7 +5628,11 @@ def cmd_run(args) -> int:
                             pool = load_pool()
                             if reap_dead_pool_leases(pool):
                                 save_pool(pool)
-                        pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                        pref_candidates, excl_candidates, skipped_idle_step1 = pool_candidates_for_mount_detailed(pool, mount_dir or str(project_dir))
+                        for s_cid, s_reason in skipped_idle_step1:
+                            if s_cid not in logged_skipped_idle:
+                                logged_skipped_idle.add(s_cid)
+                                eprint(f"[gemini-app-run] 跳过池内 idle 槽 {s_cid}：{s_reason}。")
 
                     # 第 2 步（分步短锁）：候选预检每次只占一把单次查询锁，查完立刻放锁让高优状态/停对话插队
                     if pref_candidates:
@@ -5715,7 +5735,12 @@ def cmd_run(args) -> int:
                         pool = load_pool()
                         if reap_dead_pool_leases(pool):
                             save_pool(pool)
-                    preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                    preferred_convs, excluded_convs, skipped_idle_step3 = pool_candidates_for_mount_detailed(pool, mount_dir or str(project_dir))
+                    if not force_new_conv:
+                        for s_cid, s_reason in skipped_idle_step3:
+                            if s_cid not in logged_skipped_idle:
+                                logged_skipped_idle.add(s_cid)
+                                eprint(f"[gemini-app-run] 跳过池内 idle 槽 {s_cid}：{s_reason}。")
                     if force_new_conv:
                         preferred_convs = []
                         excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
