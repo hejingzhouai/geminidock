@@ -95,7 +95,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_RUN_WAIT_SLOT_MIN` | `30` | 无空闲可复用槽位且不允许建槽时按 FCFS 排队等待的最长分钟数（`--wait-slot` 优先；设为 `0` 恢复旧行为立刻退出 `13`） |
-| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `6` | 每个挂载目录在 `conv_pool.json` 中默认保留的最大空闲槽位数（多 Agent 并发派活时 3 个不够，已默认提升至 6） |
+| `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` | `2` | 每个挂载目录在 `conv_pool.json` 中默认保留的最大空闲槽位数（需要更高多 Agent 并发时可通过本环境变量调大） |
 | `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` | `5~10`（随机） | `--fresh` 遇退出码 `12` 或未拿到 `conv_id` 时重试前的退避等待秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | `--wait-slot 0` 模式下显式启用时，派发遇 `pool_all_busy` 的最大重试次数 |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |

@@ -58,7 +58,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 
 ## 核心特性
 
-- **真后台、零弹窗复用池与 FCFS 排队** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`，每目录空闲槽默认上限 `MAX_IDLE_CONVS_PER_MOUNT=6`，可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖以适配多 Agent 并发）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；无空闲槽且不允许建槽时按先来先服务（FCFS）排队等待（`--wait-slot` / MCP `wait_slot_minutes` 默认 `30` 分钟，每 60 秒向 stderr 输出排队位次与已等待时长心跳）；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` 通过菜单栏「下一个模型」零弹窗后台切模型。
+- **真后台、零弹窗复用池与 FCFS 排队** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`，每目录空闲槽默认上限 `MAX_IDLE_CONVS_PER_MOUNT=2`，可用 `GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 覆盖以适配多 Agent 并发）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；无空闲槽且不允许建槽时按先来先服务（FCFS）排队等待（`--wait-slot` / MCP `wait_slot_minutes` 默认 `30` 分钟，每 60 秒向 stderr 输出排队位次与已等待时长心跳）；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` 通过菜单栏「下一个模型」零弹窗后台切模型。
 - **并发非阻塞 MCP 服务** — 零第三方依赖的 stdio MCP（`mcp_server.py`）支持 `background=true`、防 3 分钟客户端硬超时的 `wait_seconds`（超时不杀进程平滑返回 `running`）、`timeout_min` 显式分钟别名、`wait_slot_minutes` 槽位排队时长与 `status(task_id=...)` 按 ID 回收；工作线程并发响应，长任务等待期间同一连接的 `status` 与 `ping` 立即返回。
 - **四重防串话、串行建槽与多账号隔离** — `dispatch.lock` 原子租用并绑定存活 PID；`--fresh` 新开对话全过程在单一 `dispatch.lock`（`fresh-dispatch`）下全程串行，遇退出码 `12` 或未拿到 `conv_id` 时自动退避 `5~10` 秒重试 1 次（可用 `GEMINI_APP_RUN_FRESH_RETRY_BACKOFF_SEC` 覆盖），重试仍失败则自动退回复用空闲槽（或进入 FCFS 排队）并记录 `fresh_fallback=reuse`；实时检查侧边栏忙碌/确认态与正文 `stop_button`；完整规范路径消歧并自动标脏失效槽位；自动读取 `account_config` 当前激活账号别名（`user1` / `user2` / `user3`），严格隔离不同账号已连接目录。
 - **草稿保护、防重发与防迟到写入** — 20h 主动预防重启前只读检测输入框草稿（有草稿直接跳过），慢速故障重启前以 `0600` 权限落盘备份；发送未确认时带 `MAYBE_SENT` 标记禁止二次点击或换会话重派；派发超时或未拿到 `conv_id` 时先按 `task_id` 回查侧边栏/正文（`find-task-conv`）恢复，确认未启动才停掉可疑会话、标记 `.abandoned` 并在 `result.md` 末行写入 `ABANDONED` 防止重派后迟到写入；用户手动关闭 `Gemini.app` 立即中止不再强拉起。
@@ -254,7 +254,7 @@ bash install.sh && bash scripts/doctor.sh
 | **非 Apple Silicon / macOS < 15** | 官方 `/Applications/Gemini.app` 仅支持 M 系列芯片与 macOS 15+ | Intel / Windows 无法跑核心模块；Windows 可看 [GemLatch](https://github.com/DicSeek/gemlatch)，Colab 扩展可单独使用 |
 | **退出码 `10`** | 宿主或 `gemini-ax-helper` 缺少辅助功能授权，或升级后签名失效 | 跑 `bash scripts/doctor.sh` 确认宿主名，在「辅助功能」里先 **`-` 删除再 `+` 重加** |
 | **Gatekeeper 拦截弹窗** | 预编译副本带 `com.apple.quarantine` 隔离标记 | 装 `xcode-select --install` 后重跑 `bash install.sh` 本机编译消除 |
-| **退出码 `13`** | 目录未连接、FCFS 排队超时（「等待 N 分钟无空闲槽」，默认 `--wait-slot 30`，`0` 立刻失败）、或手动关闭了 Gemini.app | 在 Gemini 设置添加父目录并预建空闲槽（每目录默认上限 `6`，`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 可调），或调大 `--wait-slot` / `wait_slot_minutes` |
+| **退出码 `13`** | 目录未连接、FCFS 排队超时（「等待 N 分钟无空闲槽」，默认 `--wait-slot 30`，`0` 立刻失败）、或手动关闭了 Gemini.app | 在 Gemini 设置添加父目录并预建空闲槽（每目录默认上限 `2`，`GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT` 可调），或调大 `--wait-slot` / `wait_slot_minutes` |
 | **退出码 `14`（含 `MAYBE_SENT`）** | 已点发送但 UI 未及时清空，为防重复派发未再重试 | 先检查对应对话是否已收到任务，再决定追问或重派 |
 | **派发超时 / 缺 `conv_id`（`ABANDONED`）** | 派发阶段超时或未拿到 `conv_id`，经 `find-task-conv` 按 `task_id` 回查确认未启动 | 已尝试停掉可疑会话并标记 `.abandoned` 与 `result.md` 末行 `ABANDONED` 防迟到写入；可安全重派新任务 |
 | **退出码 `16` / `17` / `124`** | 对话提前停顿无 `DONE` / 等人工确认超时 / 总超时 | 读已生成的 `result.md`，用 `geminidock status --all` 拿 `conv_id` 追问续跑 |

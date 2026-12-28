@@ -274,8 +274,8 @@ LOCK_TICKET_GRACE_SEC = 0.5
 LOCK_BUSY_ALERT_SEC = 300.0
 # 依据: 允许单元测试通过环境变量调低连续锁忙告警阈值，防止 0 或负数误触发
 MIN_LOCK_BUSY_ALERT_SEC = 0.2
-# 依据: 多 Agent 并发派活时 3 个不够，每个挂载目录默认最多保留 6 个空闲对话（GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖），多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）
-MAX_IDLE_CONVS_PER_MOUNT = 6
+# 依据: 每个挂载目录默认最多保留 2 个空闲对话以控制侧边栏与复用槽规模（需要更高并发时可用 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 覆盖），多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）
+MAX_IDLE_CONVS_PER_MOUNT = 2
 # 依据: 允许单元测试通过环境变量调整单挂载目录空闲上限，最小保留 1 个
 MIN_IDLE_CONVS_PER_MOUNT = 1
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB

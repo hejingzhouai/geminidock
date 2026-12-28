@@ -1885,6 +1885,7 @@ function run(argv) {
             connected=[self.parent_a],
             extra={
                 "FAKE_SIMULATE_NEW_MENU": "1",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "4",
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({
                     "sidebar.conversation.c_attn": "needs_attention",
                     "sidebar.conversation.c_busy": "busy",
@@ -2412,14 +2413,14 @@ function run(argv) {
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def test_pool_prunes_excess_idle_convs_per_mount(self):
-        """每个挂载目录空闲对话超过上限 K=3 时从 conv_pool.json 摘除多余条目，保留最近使用的 3 个空闲及全部活跃 busy 对话。"""
+        """每个挂载目录空闲对话超过默认上限 K=2 时从 conv_pool.json 摘除多余条目，保留最近使用的 2 个空闲及全部活跃 busy 对话；GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖上限。"""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         other_root = self.root / "other_root"
         other_root.mkdir(parents=True, exist_ok=True)
         mount_a = str(self.parent_a.resolve())
         mount_b = str(other_root.resolve())
         convs = {}
-        # 依据: 构造 10 个 mount_a 空闲 + 2 个活跃 busy + 6 个 mount_b 空闲，验证修剪后每目录仅留 3 个空闲且不碰 busy。
+        # 依据: 构造 10 个 mount_a 空闲 + 2 个活跃 busy + 8 个 mount_b 空闲，验证默认修剪后每目录仅留 2 个空闲且不碰 busy。
         for i in range(10):
             convs[f"sidebar.conversation.c_a_idle_{i:02d}"] = {
                 "mount_dir": mount_a,
@@ -2468,11 +2469,36 @@ function run(argv) {
         a_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
         a_busy = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
         b_idle = [cid for cid, e in pool_after.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
-        self.assertEqual(len(a_idle), 6, a_idle)
-        self.assertEqual(sorted(a_idle), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(4, 10)])
+        self.assertEqual(len(a_idle), 2, a_idle)
+        self.assertEqual(sorted(a_idle), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(8, 10)])
         self.assertEqual(sorted(a_busy), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
-        self.assertEqual(len(b_idle), 6, b_idle)
-        self.assertEqual(sorted(b_idle), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(2, 8)])
+        self.assertEqual(len(b_idle), 2, b_idle)
+        self.assertEqual(sorted(b_idle), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(6, 8)])
+
+        # 验证环境变量 GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT 仍可覆盖默认值 2
+        pool_file.write_text(json.dumps({"conversations": convs}, ensure_ascii=False), encoding="utf-8")
+        env_override = self._base_env(
+            connected=[self.parent_a, other_root],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_a_idle_09",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT": "4",
+            },
+        )
+        p_ov = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_override, capture_output=True, text=True,
+        )
+        self.assertEqual(p_ov.returncode, 0, (p_ov.stdout, p_ov.stderr))
+        pool_ov = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
+        a_idle_ov = [cid for cid, e in pool_ov.items() if e["mount_dir"] == mount_a and e["status"] == "idle"]
+        a_busy_ov = [cid for cid, e in pool_ov.items() if e["mount_dir"] == mount_a and e["status"] == "busy"]
+        b_idle_ov = [cid for cid, e in pool_ov.items() if e["mount_dir"] == mount_b and e["status"] == "idle"]
+        self.assertEqual(len(a_idle_ov), 4, a_idle_ov)
+        self.assertEqual(sorted(a_idle_ov), [f"sidebar.conversation.c_a_idle_{i:02d}" for i in range(6, 10)])
+        self.assertEqual(sorted(a_busy_ov), ["sidebar.conversation.c_a_busy_00", "sidebar.conversation.c_a_busy_01"])
+        self.assertEqual(len(b_idle_ov), 4, b_idle_ov)
+        self.assertEqual(sorted(b_idle_ov), [f"sidebar.conversation.c_b_idle_{i:02d}" for i in range(4, 8)])
 
     def test_dispatch_calls_rename_conv_and_reuse_renames_again(self):
         """派发拿到 conv_id 后调 rename-conv 改名，复用对话时同样改成新名字，且标题不超过 28 字。"""
