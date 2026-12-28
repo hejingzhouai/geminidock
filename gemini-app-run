@@ -2100,6 +2100,19 @@ def _full_conv_id(conv_id: str) -> str:
     return f"sidebar.conversation.{cid}"
 
 
+def record_abandoned_conv_id(state: dict, conv_id: str) -> str:
+    full_cid = _full_conv_id(conv_id)
+    if not full_cid:
+        return ""
+    abandoned = state.get("abandoned_conv_ids")
+    if not isinstance(abandoned, list):
+        abandoned = []
+        state["abandoned_conv_ids"] = abandoned
+    if full_cid not in abandoned:
+        abandoned.append(full_cid)
+    return full_cid
+
+
 def _fmt_bytes(num_bytes: int) -> str:
     val = float(max(0, int(num_bytes)))
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -3720,6 +3733,26 @@ def cmd_run(args) -> int:
     recovery_checked_on_last_attempt = False
     target_mount_for_wait = mount_dir or str(project_dir)
 
+    def abandon_conv(cid: str, *, release_lease: bool = False, last_outcome: str = "failed") -> str:
+        nonlocal leased_conv_id
+        full_cid = record_abandoned_conv_id(state, cid)
+        if not full_cid:
+            return ""
+        save_state(state_file, state)
+        same_as_leased = bool(leased_conv_id and _full_conv_id(leased_conv_id) == full_cid)
+        if release_lease or same_as_leased:
+            target_lease_cid = leased_conv_id if same_as_leased else (cid or full_cid)
+            release_pool_lease(target_lease_cid, my_pid, last_done=False, last_outcome=last_outcome)
+            if same_as_leased:
+                leased_conv_id = ""
+        cleanup_conv_backup(
+            full_cid,
+            user_alias=active_user_alias,
+            last_outcome="abandoned",
+            exclude_pid=my_pid,
+        )
+        return full_cid
+
     def _try_recover_dispatched_task(trigger_reason: str) -> bool:
         nonlocal code, resp, leased_conv_id, active_slot_ticket, recovery_checked_on_last_attempt
         if not dispatch_helper_attempted or recovery_checked_on_last_attempt:
@@ -3731,6 +3764,9 @@ def cmd_run(args) -> int:
             timeout_sec=20.0,
         )
         if found and rec_cid:
+            prev_leased_cid = leased_conv_id
+            if prev_leased_cid and _full_conv_id(prev_leased_cid) != _full_conv_id(rec_cid):
+                abandon_conv(prev_leased_cid, release_lease=True, last_outcome="failed")
             with fair_lock("recover-conv-lease", LOCK_PRIORITY_HIGH, wait_sec=5.0) as r_locked:
                 if r_locked:
                     pool_rec = load_pool()
@@ -4228,6 +4264,9 @@ def cmd_run(args) -> int:
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
                 if force_new_conv and (code == 12 or is_missing_conv_id) and fresh_retry_count < MAX_FRESH_RETRIES:
+                    failed_fresh_cid = leased_conv_id or str(resp.get("conv_id") or "")
+                    if failed_fresh_cid:
+                        abandon_conv(failed_fresh_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
                     if get_gemini_app_pids():
                         gemini_was_running = True
                     fresh_retry_count += 1
@@ -4260,6 +4299,9 @@ def cmd_run(args) -> int:
                     and (not gemini_was_running or bool(get_gemini_app_pids()))
                 )
                 if can_fresh_fallback:
+                    failed_fresh_cid = leased_conv_id or str(resp.get("conv_id") or "")
+                    if failed_fresh_cid:
+                        abandon_conv(failed_fresh_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
                     force_new_conv = False
                     fresh_fallback = "reuse"
                     state["fresh_fallback"] = "reuse"
@@ -4271,6 +4313,9 @@ def cmd_run(args) -> int:
                     dispatch_deadline_ts = time.time() + dispatch_timeout_sec
                     continue
                 if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                    bad_cid = str(resp.get("conv_id") or leased_conv_id or "")
+                    if bad_cid:
+                        abandon_conv(bad_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
                     redispatch_count += 1
                     force_new_conv = True
                     eprint(
@@ -4382,6 +4427,9 @@ def cmd_run(args) -> int:
             mark_task_abandoned(task_dir, result_path, task_id, err_msg, final_exit_code)
             state["abandoned"] = True
             state["abandoned_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            abandoned_fail_cid = suspect_cid or leased_conv_id or target_conv_id or str(resp.get("conv_id") or "")
+            if abandoned_fail_cid:
+                record_abandoned_conv_id(state, abandoned_fail_cid)
             eprint(f"[gemini-app-run] 已标记任务目录 {task_dir} 为 abandoned 并写入 result.md 末行 ABANDONED（防迟到写入）。")
         cleanup_conv_backup(
             suspect_cid or leased_conv_id or target_conv_id or str(resp.get("conv_id") or ""),
@@ -4850,8 +4898,9 @@ def cmd_run(args) -> int:
                                     if redispatch_count < MAX_REDISPATCH_NEW_CONV:
                                         old_cid = active_conv_id
                                         redispatch_count += 1
-                                        local_excluded_convs.add(old_cid)
-                                        release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
+                                        if old_cid:
+                                            local_excluded_convs.add(old_cid)
+                                        abandon_conv(old_cid or leased_conv_id, release_lease=True, last_outcome="failed")
                                         leased_conv_id = ""
                                         r_code, r_resp, new_cid = dispatch_new_conversation_locked(
                                             project_dir,
@@ -4887,6 +4936,9 @@ def cmd_run(args) -> int:
                                                 f"已改开新对话 {active_conv_id} 重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
                                             )
                                         else:
+                                            failed_new_cid = str(r_resp.get("conv_id") or new_cid or "")
+                                            if failed_new_cid and _full_conv_id(failed_new_cid) != _full_conv_id(old_cid):
+                                                abandon_conv(failed_new_cid, release_lease=False)
                                             exit_code = r_code if r_code != 0 else 14
                                             elapsed = round(time.time() - started_ts, 2)
                                             reason = (
