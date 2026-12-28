@@ -298,6 +298,12 @@ HID_IDLE_CMD_TIMEOUT_SEC = 3.0
 DELETE_CONV_LOCK_WAIT_SEC = 5.0
 # 依据: 对齐 drain_pending_backup_cleanups 单次上限 10 条，避免单次命令耗时过长
 CONV_DELETE_MAX_DRAIN_ITEMS = 10
+# 依据: 全自动轻量清理每次触发（任务结束/status/pool-status/派发入口）最多处理 10 条，避免阻塞主路径
+AUTO_GC_MAX_ITEMS_PER_TRIGGER = 10
+# 依据: 已确认不存在的旧任务 conv_id 缓存上限，避免重复对历史记录做无谓 conv-status 检查
+AUTO_GC_GONE_CACHE_MAX_IDS = 2000
+# 依据: 侧栏仍存在的个人/非池会话 backup/ 检查冷却 10 分钟，避免每次触发重复扫描个人会话
+AUTO_GC_BACKUP_SKIP_TTL_SEC = 600.0
 # 依据: 超过 7 天仍未完成的待删记录自动过期清理，防止队列无限增长
 PENDING_CONV_DELETE_MAX_AGE_SEC = 7 * 86400
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
@@ -3147,6 +3153,486 @@ def drain_pending_conv_deletes(max_items: int = CONV_DELETE_MAX_DRAIN_ITEMS, exc
     return deleted_count, deferred_count
 
 
+def get_auto_gc_max_items(override: int | None = None) -> int:
+    """读取单次自动轻量清理的最大处理条数（默认 10，可通过 GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS 覆盖）。"""
+    if override is not None:
+        return max(1, int(override))
+    raw = os.environ.get("GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return AUTO_GC_MAX_ITEMS_PER_TRIGGER
+
+
+def get_auto_gc_backup_skip_ttl_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_AUTO_GC_SKIP_TTL_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return AUTO_GC_BACKUP_SKIP_TTL_SEC
+
+
+def _auto_gc_state_file() -> Path:
+    return STATE_DIR / "auto_gc_state.json"
+
+
+def _load_auto_gc_state() -> tuple[list[str], dict[str, float]]:
+    p = _auto_gc_state_file()
+    if not p.is_file():
+        return [], {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return [], {}
+        raw_gone = data.get("gone_cids")
+        gone: list[str] = []
+        if isinstance(raw_gone, list):
+            for x in raw_gone:
+                cid = _normalize_backup_conv_id(str(x or ""))
+                if cid:
+                    gone.append(cid)
+        raw_skip = data.get("backup_skip_until")
+        skip_map: dict[str, float] = {}
+        now = time.time()
+        if isinstance(raw_skip, dict):
+            for k, v in raw_skip.items():
+                cid = _normalize_backup_conv_id(str(k or ""))
+                try:
+                    ts = float(v)
+                except (ValueError, TypeError):
+                    continue
+                if cid and ts > now:
+                    skip_map[cid] = ts
+        return gone[-AUTO_GC_GONE_CACHE_MAX_IDS:], skip_map
+    except Exception:
+        return [], {}
+
+
+def _save_auto_gc_state(gone: list[str], skip_map: dict[str, float]) -> None:
+    ensure_state_dirs()
+    now = time.time()
+    dedup_gone: list[str] = []
+    seen: set[str] = set()
+    for cid in gone:
+        norm = _normalize_backup_conv_id(cid)
+        if norm and norm not in seen:
+            seen.add(norm)
+            dedup_gone.append(norm)
+    dedup_gone = dedup_gone[-AUTO_GC_GONE_CACHE_MAX_IDS:]
+    pruned_skip = {
+        k: v for k, v in sorted(skip_map.items(), key=lambda kv: kv[1])[-AUTO_GC_GONE_CACHE_MAX_IDS:]
+        if v > now
+    }
+    p = _auto_gc_state_file()
+    if not dedup_gone and not pruned_skip:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps({"gone_cids": dedup_gone, "backup_skip_until": pruned_skip}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _collect_task_abandoned_and_orphan_conv_ids(
+    *,
+    live_occupied: set[str],
+    pool_cids: set[str],
+    gone_set: set[str],
+    protected_cids: set[str],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """只从 TASKS_DIR 收集有明确来源的②被放弃会话与③旧任务孤儿会话（绝不碰来源不明会话）。"""
+    abandoned: list[tuple[str, str]] = []
+    orphans: list[tuple[str, str]] = []
+    seen_ab: set[str] = set()
+    seen_or: set[str] = set()
+    if not TASKS_DIR.is_dir():
+        return abandoned, orphans
+    try:
+        files = sorted(TASKS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return abandoned, orphans
+    for path in files:
+        try:
+            st = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(st, dict):
+            continue
+        mdir = str(st.get("mount_dir") or st.get("dir") or "")
+        for raw_ab in _extract_abandoned_conv_ids(st):
+            cid = _normalize_backup_conv_id(raw_ab)
+            if (
+                not cid
+                or cid in live_occupied
+                or cid in pool_cids
+                or cid in gone_set
+                or cid in protected_cids
+                or cid in seen_ab
+            ):
+                continue
+            seen_ab.add(cid)
+            abandoned.append((_full_conv_id(cid), mdir))
+        status = str(st.get("status") or "")
+        if status in ("queued", "dispatching", "running") and pid_alive(int(st.get("pid") or 0)):
+            continue
+        cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
+        if (
+            not cid
+            or cid in live_occupied
+            or cid in pool_cids
+            or cid in gone_set
+            or cid in protected_cids
+            or cid in seen_ab
+            or cid in seen_or
+        ):
+            continue
+        seen_or.add(cid)
+        orphans.append((_full_conv_id(cid), mdir))
+    return abandoned, orphans
+
+
+def run_auto_lightweight_gc(
+    *,
+    trigger: str = "auto",
+    mount_dir: str = "",
+    user_alias: str = "",
+    exclude_pid: int = 0,
+    max_items: int | None = None,
+    protected_conv_ids: set[str] | None = None,
+) -> dict:
+    """
+    全自动轻量清理（挂钩于任务结束 / status / pool-status / 派发入口），单次最多处理 max_items 条（默认 10）：
+      ① 超额空闲对话（每挂载目录 > MAX_IDLE_CONVS_PER_MOUNT）删侧栏对话 + backup/；
+      ② 被放弃的会话（待删队列 + TASKS_DIR abandoned_conv_ids）删侧栏对话 + backup/；
+      ③ 能查到来源的旧任务孤儿对话（TASKS_DIR 历史记录且不在池/无活任务）删侧栏对话 + backup/；
+      ④ 会话已不在池且不在侧栏的孤儿 backup/ 目录（pending_backup_cleanups + users/*/*/backup）删掉。
+    规则：
+      - 用户活跃（HID 空闲 <120s）时：①②③绝不弹窗，仅写入 pending_conv_deletes.json，待空闲后自动补删；
+      - 来源不明的对话绝不自动删；
+      - 单次总处理条数严格不超过 budget（默认 10）。
+    """
+    budget = get_auto_gc_max_items(max_items)
+    remaining = budget
+    stats = {
+        "trigger": trigger,
+        "budget": budget,
+        "processed": 0,
+        "conv_deleted": 0,
+        "conv_deferred": 0,
+        "enqueued": 0,
+        "backup_deleted": 0,
+        "backup_bytes": 0,
+    }
+    ensure_state_dirs()
+    now = time.time()
+    preferred_mount = os.path.realpath(mount_dir) if mount_dir else ""
+    protected_short = {
+        _normalize_backup_conv_id(c)
+        for c in (protected_conv_ids or ())
+        if _normalize_backup_conv_id(c)
+    }
+    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
+    pool = load_pool()
+    pool_convs = pool.get("conversations") if isinstance(pool, dict) else {}
+    if not isinstance(pool_convs, dict):
+        pool_convs = {}
+    pool_short_set = {
+        _normalize_backup_conv_id(k)
+        for k in pool_convs.keys()
+        if _normalize_backup_conv_id(k)
+    }
+
+    gone_list, backup_skip_until = _load_auto_gc_state()
+    gone_set = set(gone_list)
+    state_dirty = False
+    handled_short: set[str] = set()
+
+    # ── 阶段 A（①②③ 侧栏对话 + backup/ 联动清理）────────────────────────
+    if is_auto_delete_convs_enabled() and remaining > 0:
+        pending_map = (load_pending_conv_deletes().get("pending") or {}) if _pending_conv_deletes_file().is_file() else {}
+        expired_pending: list[str] = []
+        active_pending: list[tuple[str, dict]] = []
+        pending_short_set: set[str] = set()
+        for key, item in pending_map.items():
+            if not isinstance(item, dict):
+                expired_pending.append(key)
+                continue
+            enqueued_at = float(item.get("enqueued_at") or 0.0)
+            if enqueued_at > 0 and (now - enqueued_at) > PENDING_CONV_DELETE_MAX_AGE_SEC:
+                expired_pending.append(key)
+                continue
+            sc = _normalize_backup_conv_id(str(item.get("conv_id") or key))
+            if not sc:
+                expired_pending.append(key)
+                continue
+            pending_short_set.add(sc)
+            active_pending.append((key, item))
+        if expired_pending:
+            remove_pending_conv_deletes(expired_pending)
+
+        # 候选队列：(full_cid, short_cid, mount_key, alias, reason, already_in_pending)
+        conv_candidates: list[tuple[str, str, str, str, str, bool]] = []
+        seen_short: set[str] = set()
+
+        # 优先级 0：已入队的待删记录（含历史被延后的 ①超额空闲 / ②被放弃 / ③旧任务孤儿 / pool_pruned）
+        active_pending.sort(
+            key=lambda kv: (
+                float(kv[1].get("last_checked_at") or kv[1].get("enqueued_at") or 0.0),
+                float(kv[1].get("enqueued_at") or 0.0),
+            )
+        )
+        for key, item in active_pending:
+            full_cid = _full_conv_id(str(item.get("conv_id") or key))
+            sc = _normalize_backup_conv_id(full_cid)
+            if not sc or sc in seen_short or sc in live_occupied or sc in protected_short:
+                continue
+            seen_short.add(sc)
+            imount = str(item.get("mount_dir") or "")
+            conv_candidates.append((
+                full_cid,
+                sc,
+                os.path.realpath(imount) if imount else "",
+                str(item.get("user_alias") or user_alias),
+                str(item.get("reason") or "pending_drain"),
+                True,
+            ))
+
+        # ① 全挂载目录超额空闲对话（每目录 > MAX_IDLE_CONVS_PER_MOUNT）
+        cap = get_max_idle_convs_per_mount()
+        idle_by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
+        for key, entry in pool_convs.items():
+            if not isinstance(entry, dict):
+                continue
+            sc = _normalize_backup_conv_id(key)
+            if not sc or sc in live_occupied or sc in protected_short:
+                continue
+            bpid = int(entry.get("busy_pid") or 0)
+            if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
+                continue
+            try:
+                if float(entry.get("reserved_until") or 0.0) > now:
+                    continue
+            except (ValueError, TypeError):
+                pass
+            emount = str(entry.get("mount_dir") or "")
+            mkey = os.path.realpath(emount) if emount else ""
+            healthy = (entry.get("last_done") is not False) and (str(entry.get("last_outcome") or "") in ("", "done"))
+            idle_by_mount.setdefault(mkey, []).append((
+                0 if healthy else 1,
+                -float(entry.get("last_used_ts") or 0.0),
+                int(entry.get("turns") or 0),
+                key,
+            ))
+        ordered_mounts = sorted(
+            idle_by_mount.keys(),
+            key=lambda m: (0 if (preferred_mount and m == preferred_mount) else 1, m),
+        )
+        for mkey in ordered_mounts:
+            group = idle_by_mount[mkey]
+            if len(group) <= cap:
+                continue
+            group.sort()
+            for _h, _neg_ts, _turns, key in group[cap:]:
+                sc = _normalize_backup_conv_id(key)
+                if not sc or sc in seen_short:
+                    continue
+                seen_short.add(sc)
+                conv_candidates.append((_full_conv_id(sc), sc, mkey, user_alias, "excess_idle", sc in pending_short_set))
+
+        # ② TASKS_DIR 中记录的被放弃会话 + ③ TASKS_DIR 中可追溯来源的旧任务孤儿会话
+        abandoned_cands, orphan_cands = _collect_task_abandoned_and_orphan_conv_ids(
+            live_occupied=live_occupied,
+            pool_cids=pool_short_set,
+            gone_set=gone_set,
+            protected_cids=protected_short,
+        )
+        for full_cid, mdir in abandoned_cands:
+            sc = _normalize_backup_conv_id(full_cid)
+            if not sc or sc in seen_short:
+                continue
+            seen_short.add(sc)
+            conv_candidates.append((full_cid, sc, os.path.realpath(mdir) if mdir else "", user_alias, "abandoned", sc in pending_short_set))
+        for full_cid, mdir in orphan_cands:
+            sc = _normalize_backup_conv_id(full_cid)
+            if not sc or sc in seen_short:
+                continue
+            seen_short.add(sc)
+            conv_candidates.append((full_cid, sc, os.path.realpath(mdir) if mdir else "", user_alias, "orphan_task", sc in pending_short_set))
+
+        if conv_candidates:
+            idle_ok, _ = is_user_idle_for_conv_delete()
+            if not idle_ok:
+                # 用户活跃（HID <120s）：绝不弹窗，仅把尚未入队的候选项写入待删队列（最多入队 budget 条）
+                enq_count = 0
+                for full_cid, _sc, mkey, alias, cand_reason, in_pending in conv_candidates:
+                    if in_pending:
+                        continue
+                    if enq_count >= budget:
+                        break
+                    enqueue_pending_conv_delete(
+                        full_cid,
+                        mount_dir=mkey,
+                        user_alias=alias,
+                        reason=cand_reason if cand_reason != "pending_drain" else "user_active",
+                    )
+                    enq_count += 1
+                    stats["enqueued"] += 1
+                    stats["conv_deferred"] += 1
+            else:
+                for idx, (full_cid, sc, mkey, alias, cand_reason, _in_pending) in enumerate(conv_candidates):
+                    if remaining <= 0:
+                        break
+                    res = delete_conv_safely(
+                        full_cid,
+                        user_alias=alias,
+                        mount_dir=mkey,
+                        exclude_pid=exclude_pid,
+                        require_user_idle=True,
+                        enqueue_if_deferred=True,
+                        reason=cand_reason,
+                    )
+                    remaining -= 1
+                    stats["processed"] += 1
+                    handled_short.add(sc)
+                    if res.get("ok"):
+                        stats["conv_deleted"] += 1
+                        if sc not in gone_set:
+                            gone_set.add(sc)
+                            gone_list.append(sc)
+                            state_dirty = True
+                        if sc in backup_skip_until:
+                            del backup_skip_until[sc]
+                            state_dirty = True
+                        pool_short_set.discard(sc)
+                    elif res.get("status") == "deferred":
+                        stats["conv_deferred"] += 1
+                        defer_reason = str(res.get("reason") or "")
+                        if defer_reason == "user_active":
+                            # 执行中途用户恢复键鼠输入：立刻停手，把剩余未入队候选写入队列（受 budget 约束）
+                            enq_rem = 0
+                            for rem_full, _rem_sc, rem_mkey, rem_alias, rem_reason, rem_in_pending in conv_candidates[idx + 1:]:
+                                if rem_in_pending:
+                                    continue
+                                if enq_rem >= budget:
+                                    break
+                                enqueue_pending_conv_delete(
+                                    rem_full,
+                                    mount_dir=rem_mkey,
+                                    user_alias=rem_alias,
+                                    reason=rem_reason if rem_reason != "pending_drain" else "user_active",
+                                )
+                                enq_rem += 1
+                                stats["enqueued"] += 1
+                                stats["conv_deferred"] += 1
+                            break
+                        if defer_reason in ("gemini_not_running", "window_unavailable", "lock_busy"):
+                            break
+
+    # ── 阶段 B（④ 不在池且不在侧栏的孤儿 backup/ 清理）──────────────────
+    if remaining > 0 and is_backup_cleanup_enabled():
+        if _pending_backup_cleanups_file().is_file():
+            pending_bk_before = len((_load_pending_backup_cleanups_unlocked().get("pending") or {}))
+            if pending_bk_before > 0:
+                bk_dirs, bk_bytes = drain_pending_backup_cleanups(max_items=remaining, exclude_pid=exclude_pid)
+                consumed = min(pending_bk_before, remaining)
+                remaining = max(0, remaining - consumed)
+                stats["processed"] += consumed
+                stats["backup_deleted"] += bk_dirs
+                stats["backup_bytes"] += bk_bytes
+
+        if remaining > 0:
+            users_root = get_gemini_tasks_base_dir() / "users"
+            if users_root.is_dir() and not users_root.is_symlink():
+                skip_ttl = get_auto_gc_backup_skip_ttl_sec()
+                orphan_bk_dirs_removed = 0
+                orphan_bk_bytes_removed = 0
+                removed_bk_cids: list[str] = []
+                stop_scan = False
+                try:
+                    user_dirs = sorted(users_root.iterdir())
+                except OSError:
+                    user_dirs = []
+                for user_dir in user_dirs:
+                    if remaining <= 0 or stop_scan:
+                        break
+                    if not user_dir.is_dir() or user_dir.is_symlink():
+                        continue
+                    try:
+                        conv_dirs = sorted(user_dir.iterdir())
+                    except OSError:
+                        continue
+                    for conv_dir in conv_dirs:
+                        if remaining <= 0 or stop_scan:
+                            break
+                        if not conv_dir.is_dir() or conv_dir.is_symlink():
+                            continue
+                        sc = _normalize_backup_conv_id(conv_dir.name)
+                        if (
+                            not sc
+                            or sc in handled_short
+                            or sc in live_occupied
+                            or sc in pool_short_set
+                            or sc in protected_short
+                        ):
+                            continue
+                        if backup_skip_until.get(sc, 0.0) > now:
+                            continue
+                        bdir = conv_dir / "backup"
+                        if not bdir.is_dir() or bdir.is_symlink():
+                            continue
+                        full_cid = _full_conv_id(sc)
+                        ok, cs_data = try_check_conv_status_nonblocking(full_cid)
+                        remaining -= 1
+                        stats["processed"] += 1
+                        handled_short.add(sc)
+                        if not ok or not isinstance(cs_data, dict) or cs_data.get("lock_busy") or cs_data.get("timeout"):
+                            stop_scan = True
+                            break
+                        if cs_data.get("gemini_running") is False:
+                            stop_scan = True
+                            break
+                        msg = str(cs_data.get("message") or "")
+                        if "未能读取" in msg or cs_data.get("screen_locked") or cs_data.get("window_unavailable_reason"):
+                            stop_scan = True
+                            break
+                        if cs_data.get("conv_found") is True:
+                            if skip_ttl > 0:
+                                backup_skip_until[sc] = now + skip_ttl
+                                state_dirty = True
+                            continue
+                        if cs_data.get("gemini_running") is True and cs_data.get("conv_found") is False:
+                            ok_rm, sz = _remove_backup_dir_no_follow(bdir)
+                            orphan_bk_bytes_removed += sz
+                            if ok_rm:
+                                orphan_bk_dirs_removed += 1
+                                removed_bk_cids.append(full_cid)
+                if removed_bk_cids:
+                    remove_pending_backup_cleanups(removed_bk_cids)
+                if orphan_bk_dirs_removed > 0:
+                    stats["backup_deleted"] += orphan_bk_dirs_removed
+                    stats["backup_bytes"] += orphan_bk_bytes_removed
+                    eprint(
+                        f"[gemini-app-run] 自动轻量清理已移除 {orphan_bk_dirs_removed} 个孤儿会话 backup/ 目录"
+                        f"（释放约 {_fmt_bytes(orphan_bk_bytes_removed)}）。"
+                    )
+
+    if state_dirty:
+        _save_auto_gc_state(gone_list, backup_skip_until)
+    return stats
+
+
 def release_pool_lease(
     conv_id: str | None,
     owner_pid: int,
@@ -3769,8 +4255,7 @@ def cmd_setup_roots(args) -> int:
 
 def cmd_pool_status(_args) -> int:
     ensure_state_dirs()
-    drain_pending_backup_cleanups(max_items=10)
-    drain_pending_conv_deletes(max_items=CONV_DELETE_MAX_DRAIN_ITEMS)
+    run_auto_lightweight_gc(trigger="pool_status", exclude_pid=os.getpid())
     with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
         pool = load_pool()
         if reap_dead_pool_leases(pool):
@@ -4427,8 +4912,7 @@ def cmd_gc_convs(args) -> int:
 
 def cmd_status(args) -> int:
     ensure_state_dirs()
-    drain_pending_backup_cleanups(max_items=10)
-    drain_pending_conv_deletes(max_items=CONV_DELETE_MAX_DRAIN_ITEMS)
+    run_auto_lightweight_gc(trigger="status", exclude_pid=os.getpid())
     files = sorted(TASKS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     running = []
     recent = []
@@ -4497,8 +4981,13 @@ def cmd_status(args) -> int:
 
 def cmd_run(args) -> int:
     ensure_state_dirs()
-    drain_pending_backup_cleanups(max_items=5, exclude_pid=os.getpid())
-    drain_pending_conv_deletes(max_items=5, exclude_pid=os.getpid())
+    protected_entry_cids = {str(args.conv_id).strip()} if getattr(args, "conv_id", None) else None
+    run_auto_lightweight_gc(
+        trigger="dispatch_entry",
+        mount_dir=str(getattr(args, "dir", "") or ""),
+        exclude_pid=os.getpid(),
+        protected_conv_ids=protected_entry_cids,
+    )
 
     project_dir = Path(args.dir).expanduser().resolve()
     if not project_dir.exists() or not project_dir.is_dir():
@@ -4693,8 +5182,9 @@ def cmd_run(args) -> int:
             sys.exit(13)
         state["stop_verified"] = stop_active_conversation(leased_conv_id or state.get("conv_id", ""))
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="cancelled")
-        cleanup_excess_idle_convs_for_mount(
-            str(state.get("mount_dir") or mount_dir or project_dir),
+        run_auto_lightweight_gc(
+            trigger="task_end_signal",
+            mount_dir=str(state.get("mount_dir") or mount_dir or project_dir),
             user_alias=active_user_alias,
             exclude_pid=my_pid,
         )
@@ -5474,8 +5964,9 @@ def cmd_run(args) -> int:
             if abandoned_fail_cid:
                 abandon_conv(abandoned_fail_cid, release_lease=False, last_outcome="abandoned")
             eprint(f"[gemini-app-run] 已标记任务目录 {task_dir} 为 abandoned 并写入 result.md 末行 ABANDONED（防迟到写入）。")
-        cleanup_excess_idle_convs_for_mount(
-            str(resp.get("mount_dir") or state.get("mount_dir") or mount_dir or project_dir),
+        run_auto_lightweight_gc(
+            trigger="task_end_dispatch_fail",
+            mount_dir=str(resp.get("mount_dir") or state.get("mount_dir") or mount_dir or project_dir),
             user_alias=active_user_alias,
             exclude_pid=my_pid,
         )
@@ -6068,8 +6559,9 @@ def cmd_run(args) -> int:
             time.sleep(sleep_for)
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
-        cleanup_excess_idle_convs_for_mount(
-            str(actual_mount or mount_dir or project_dir),
+        run_auto_lightweight_gc(
+            trigger="task_end_finally",
+            mount_dir=str(actual_mount or mount_dir or project_dir),
             user_alias=active_user_alias,
             exclude_pid=my_pid,
         )

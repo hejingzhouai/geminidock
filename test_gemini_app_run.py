@@ -376,7 +376,14 @@ if cmd == "conv-status":
     by_id = json.loads(by_id_raw) if by_id_raw else {}
     seq_raw = os.environ.get("FAKE_CONV_STATUS_SEQ", "")
     seq = json.loads(seq_raw) if seq_raw else ["idle"]
-    state_tok = by_id.get(cid, seq[min(cnt - 1, len(seq) - 1)])
+    if cid in by_id:
+        state_tok = by_id[cid]
+    else:
+        seq_cnt_f = log_file.with_suffix(".conv_status_seq_count")
+        seq_cnt = int(seq_cnt_f.read_text(encoding="utf-8").strip()) if seq_cnt_f.exists() else 0
+        seq_cnt += 1
+        seq_cnt_f.write_text(str(seq_cnt), encoding="utf-8")
+        state_tok = seq[min(seq_cnt - 1, len(seq) - 1)]
     conv_found = state_tok != "not_found"
     scrolled = state_tok == "scrolled_idle"
     scroll_before = float(os.environ.get("FAKE_SCROLL_BEFORE", "0.12"))
@@ -747,11 +754,15 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_MAX_IDLE_PER_MOUNT",
             "GEMINI_APP_RUN_HID_IDLE_SEC",
             "GEMINI_APP_RUN_CONV_DELETE_IDLE_SEC",
+            "GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS",
+            "GEMINI_APP_RUN_AUTO_GC_SKIP_TTL_SEC",
             "FAKE_LIST_CONVS_JSON",
             "FAKE_DELETE_CONV_FAIL_IDS",
             "FAKE_DELETE_CONV_NOT_FOUND_IDS",
         ):
             env.pop(k, None)
+        # 隔离 backup/ 扫描路径，防止任何单测误扫宿主机真实 ~/.gemini/tasks
+        env["GEMINI_APP_RUN_TASKS_BASE_DIR"] = str(self.root / "_isolated_gemini_tasks")
         # 默认模拟用户活跃（HID 空闲 0s），避免单测受宿主机实时 ioreg 空闲时长影响而偶发触发后台删对话
         env["GEMINI_APP_RUN_HID_IDLE_SEC"] = "0"
         if extra:
@@ -6997,6 +7008,228 @@ function run(argv) {
         self.assertTrue(dispatches_env)
         self.assertTrue(all(not r["allow_folder_menu"] for r in dispatches_env))
         self.assertIn("进入等待队列", p_env.stderr)
+
+    def test_auto_lightweight_gc_cleans_all_four_categories_and_protects_unknown_source(self):
+        """status 自动轻量清理一次覆盖 4 类（①超额空闲 ②被放弃 ③旧任务孤儿 ④孤儿backup/），绝不碰来源不明对话。"""
+        tasks_base = self.root / "gemini_tasks_auto_gc_4"
+        tasks_dir = self.state_dir / "tasks"
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+
+        c_keep1 = "sidebar.conversation.c_agc_keep1"
+        c_keep2 = "sidebar.conversation.c_agc_keep2"
+        c_excess = "sidebar.conversation.c_agc_excess"
+        c_abandoned = "sidebar.conversation.c_agc_abandoned"
+        c_old_orphan = "sidebar.conversation.c_agc_old_orphan"
+        c_orphan_bk = "sidebar.conversation.c_agc_orphan_bk"
+        c_unknown = "sidebar.conversation.c_agc_unknown_personal"
+
+        b_keep1, _ = self._create_fake_conv_backup(tasks_base, c_keep1)
+        b_keep2, _ = self._create_fake_conv_backup(tasks_base, c_keep2)
+        b_excess, w_excess = self._create_fake_conv_backup(tasks_base, c_excess)
+        b_abandoned, w_abandoned = self._create_fake_conv_backup(tasks_base, c_abandoned)
+        b_old_orphan, w_old_orphan = self._create_fake_conv_backup(tasks_base, c_old_orphan)
+        b_orphan_bk, w_orphan_bk = self._create_fake_conv_backup(tasks_base, c_orphan_bk)
+        b_unknown, _ = self._create_fake_conv_backup(tasks_base, c_unknown)
+
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                c_excess: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 2, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
+                c_keep1: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 200.0, "last_done": True, "last_outcome": "done"},
+                c_keep2: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 300.0, "last_done": True, "last_outcome": "done"},
+            }
+        }), encoding="utf-8")
+        (tasks_dir / "20261228-090001.json").write_text(json.dumps({
+            "task_id": "20261228-090001",
+            "status": "failed",
+            "pid": 999991,
+            "mount_dir": str(self.parent_a),
+            "conv_id": c_keep2,
+            "abandoned_conv_ids": [c_abandoned],
+        }), encoding="utf-8")
+        (tasks_dir / "20261228-090002.json").write_text(json.dumps({
+            "task_id": "20261228-090002",
+            "status": "done",
+            "pid": 999992,
+            "mount_dir": str(self.parent_a),
+            "conv_id": c_old_orphan,
+        }), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({
+                    c_keep1: "idle",
+                    c_keep2: "idle",
+                    c_excess: "idle",
+                    c_abandoned: "idle",
+                    c_old_orphan: "idle",
+                    c_orphan_bk: "not_found",
+                    c_unknown: "idle",
+                }),
+            },
+        )
+        p = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+
+        delete_calls = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(set(delete_calls), {c_excess, c_abandoned, c_old_orphan}, f"unexpected delete-conv calls: {delete_calls}")
+        self.assertNotIn(c_unknown, delete_calls, "来源不明对话绝不能自动删")
+        self.assertNotIn(c_keep1, delete_calls)
+        self.assertNotIn(c_keep2, delete_calls)
+
+        for bdir, wdir in (
+            (b_excess, w_excess),
+            (b_abandoned, w_abandoned),
+            (b_old_orphan, w_old_orphan),
+            (b_orphan_bk, w_orphan_bk),
+        ):
+            self.assertFalse(bdir.exists(), f"expected backup removed: {bdir}")
+            self.assertTrue((wdir / "keep.txt").is_file(), f"workspace must remain intact: {wdir}")
+
+        self.assertTrue(b_keep1.is_dir())
+        self.assertTrue(b_keep2.is_dir())
+        self.assertTrue(b_unknown.is_dir(), "来源不明且仍在侧栏的个人对话 backup/ 必须保留")
+
+    def test_auto_lightweight_gc_defers_while_active_then_auto_drains_on_pool_status_and_task_end(self):
+        """用户活跃(<120s)时①②③入待删队列零弹窗、④孤儿backup/照常清理；空闲后 pool-status 与任务结束自动补删。"""
+        tasks_base = self.root / "gemini_tasks_auto_gc_defer"
+        tasks_dir = self.state_dir / "tasks"
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+
+        c_k1 = "sidebar.conversation.c_agcd_k1"
+        c_k2 = "sidebar.conversation.c_agcd_k2"
+        c_ex = "sidebar.conversation.c_agcd_excess"
+        c_ab = "sidebar.conversation.c_agcd_abandoned"
+        c_or = "sidebar.conversation.c_agcd_orphan"
+        c_bk = "sidebar.conversation.c_agcd_orphan_bk"
+
+        b_ex, _ = self._create_fake_conv_backup(tasks_base, c_ex)
+        b_ab, _ = self._create_fake_conv_backup(tasks_base, c_ab)
+        b_or, _ = self._create_fake_conv_backup(tasks_base, c_or)
+        b_bk, w_bk = self._create_fake_conv_backup(tasks_base, c_bk)
+
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                c_ex: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
+                c_k1: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 200.0, "last_done": True, "last_outcome": "done"},
+                c_k2: {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 300.0, "last_done": True, "last_outcome": "done"},
+            }
+        }), encoding="utf-8")
+        (tasks_dir / "20261228-091001.json").write_text(json.dumps({
+            "task_id": "20261228-091001", "status": "done", "pid": 999993,
+            "mount_dir": str(self.parent_a), "conv_id": c_or, "abandoned_conv_ids": [c_ab],
+        }), encoding="utf-8")
+
+        status_map = {c_ex: "idle", c_ab: "idle", c_or: "idle", c_k1: "idle", c_k2: "idle", c_bk: "not_found"}
+        # Step 1: 用户活跃（HID=10s < 120s）跑 pool-status -> 零 delete-conv，①②③入队，④孤儿 backup/ 已清
+        env_active = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_HID_IDLE_SEC": "10",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
+            },
+        )
+        p1 = subprocess.run([str(CLI_BIN), "pool-status"], env=env_active, capture_output=True, text=True)
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        self.assertEqual([e for e in self._read_logs() if e.get("cmd") == "delete-conv"], [])
+        pending_data = json.loads((self.state_dir / "pending_conv_deletes.json").read_text(encoding="utf-8")).get("pending", {})
+        for cid in (c_ex, c_ab, c_or):
+            self.assertIn(cid, pending_data)
+        self.assertTrue(b_ex.is_dir() and b_ab.is_dir() and b_or.is_dir())
+        self.assertFalse(b_bk.exists(), "不在池且不在侧栏的孤儿 backup/ 无需弹窗应直接清理")
+        self.assertTrue((w_bk / "keep.txt").is_file())
+
+        # Step 2: 用户空闲（HID=300s >= 120s）跑 pool-status -> 自动补删 ①②③ 侧栏与 backup/
+        env_idle = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
+            },
+        )
+        p2 = subprocess.run([str(CLI_BIN), "pool-status"], env=env_idle, capture_output=True, text=True)
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        delete_calls = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(set(delete_calls), {c_ex, c_ab, c_or})
+        self.assertFalse(b_ex.exists() or b_ab.exists() or b_or.exists())
+        self.assertFalse((self.state_dir / "pending_conv_deletes.json").exists())
+
+        # Step 3: 派发入口 + 任务结束自动顺带清理新产生的旧任务孤儿与孤儿 backup/
+        self.log_file.unlink(missing_ok=True)
+        c_end_or = "sidebar.conversation.c_agcd_end_orphan"
+        c_end_bk = "sidebar.conversation.c_agcd_end_bk"
+        b_end_or, _ = self._create_fake_conv_backup(tasks_base, c_end_or)
+        b_end_bk, _ = self._create_fake_conv_backup(tasks_base, c_end_bk)
+        (tasks_dir / "20261228-091002.json").write_text(json.dumps({
+            "task_id": "20261228-091002", "status": "done", "pid": 999994,
+            "mount_dir": str(self.parent_a), "conv_id": c_end_or,
+        }), encoding="utf-8")
+        status_map.update({c_end_or: "idle", c_end_bk: "not_found"})
+        env_run = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "GEMINI_APP_RUN_RESERVE_SEC": "0",
+                "FAKE_CONV_ID": c_k1,
+                "FAKE_CONV_STATUS_BY_ID": json.dumps(status_map),
+            },
+        )
+        p3 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.parent_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env_run, capture_output=True, text=True,
+        )
+        self.assertEqual(p3.returncode, 0, (p3.stdout, p3.stderr))
+        run_deletes = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertIn(c_end_or, run_deletes)
+        self.assertFalse(b_end_or.exists())
+        self.assertFalse(b_end_bk.exists())
+
+    def test_auto_lightweight_gc_caps_at_10_items_per_trigger_by_default(self):
+        """单次自动轻量清理默认最多处理 10 条，超出部分留待后续触发自动补完。"""
+        tasks_base = self.root / "gemini_tasks_auto_gc_cap"
+        tasks_dir = self.state_dir / "tasks"
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+
+        cids = [f"sidebar.conversation.c_agccap_{i:02d}" for i in range(12)]
+        backups = {}
+        for idx, cid in enumerate(cids):
+            bdir, _ = self._create_fake_conv_backup(tasks_base, cid)
+            backups[cid] = bdir
+            (tasks_dir / f"20261228-0920{idx:02d}.json").write_text(json.dumps({
+                "task_id": f"20261228-0920{idx:02d}",
+                "status": "done",
+                "pid": 990000 + idx,
+                "mount_dir": str(self.parent_a),
+                "conv_id": cid,
+            }), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "GEMINI_APP_RUN_HID_IDLE_SEC": "300",
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid: "idle" for cid in cids}),
+            },
+        )
+        # 第 1 次触发：严格只删 10 条
+        p1 = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        del_1 = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(len(del_1), 10, f"expected cap=10 on first trigger, got {len(del_1)}: {del_1}")
+        remaining_after_1 = [cid for cid in cids if backups[cid].exists()]
+        self.assertEqual(len(remaining_after_1), 2)
+
+        # 第 2 次触发：自动清完剩余 2 条
+        p2 = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        del_all = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(set(del_all), set(cids))
+        self.assertTrue(all(not backups[cid].exists() for cid in cids))
 
 
 if __name__ == "__main__":
