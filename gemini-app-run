@@ -302,6 +302,8 @@ AUTO_GC_GONE_CACHE_MAX_IDS = 2000
 AUTO_GC_BACKUP_SKIP_TTL_SEC = 600.0
 # 依据: status/pool-status 池内会话幽灵巡检的存活缓存 60 秒，避免连续查状态重复扫已确认存活的槽位
 AUTO_GC_POOL_ALIVE_TTL_SEC = 60.0
+# 依据: 刚新建/派发中且尚未写完池记录的非终态任务宽限期 120 秒，防止「最新倒序优先」误删刚新建的 fresh 对话
+AUTO_GC_FRESH_CONV_GRACE_SEC = 120.0
 # 依据: 超过 7 天仍未完成的待删记录自动过期清理，防止队列无限增长
 PENDING_CONV_DELETE_MAX_AGE_SEC = 7 * 86400
 # 依据: 保留最近 200 条 conv-status/dispatch 耗时记录（远大于 5 次判据窗口），控制滚动文件体积 <30KB
@@ -2926,7 +2928,7 @@ def delete_conv_safely(
     full_cid = _full_conv_id(cid)
     mount_key = os.path.realpath(mount_dir) if mount_dir else ""
 
-    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
+    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid) | _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid=exclude_pid)
     if cid in live_occupied:
         remove_pending_conv_deletes([full_cid, cid])
         return {"ok": False, "status": "skipped", "reason": "live_task", "conv_id": full_cid}
@@ -3176,6 +3178,86 @@ def get_auto_gc_pool_alive_ttl_sec() -> float:
     return AUTO_GC_POOL_ALIVE_TTL_SEC
 
 
+def get_auto_gc_fresh_grace_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_RUN_AUTO_GC_FRESH_GRACE_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return AUTO_GC_FRESH_CONV_GRACE_SEC
+
+
+def _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid: int = 0) -> set[str]:
+    """收集所有非终态任务、存活进程占用、或在宽限期内刚新建/派发中尚未入池的会话短 ID，严禁进入孤儿或超额清理。"""
+    protected: set[str] = set()
+    now = time.time()
+    grace_sec = get_auto_gc_fresh_grace_sec()
+
+    if TASKS_DIR.is_dir():
+        try:
+            for path in TASKS_DIR.glob("*.json"):
+                try:
+                    st = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(st, dict):
+                    continue
+                cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
+                if not cid:
+                    continue
+                abandoned_set = _extract_abandoned_conv_ids(st)
+                if cid in abandoned_set:
+                    continue
+                status = str(st.get("status") or "").strip().lower()
+                try:
+                    pid = int(st.get("pid") or 0)
+                except (TypeError, ValueError):
+                    pid = 0
+                if exclude_pid and pid == exclude_pid:
+                    continue
+                alive = pid > 0 and pid_alive(pid)
+                if alive:
+                    protected.add(cid)
+                    continue
+                if status not in TERMINAL_TASK_STATUSES:
+                    try:
+                        age = max(0.0, now - path.stat().st_mtime)
+                    except OSError:
+                        age = 0.0
+                    # 非终态任务（queued/dispatching/running 等）在宽限期内（或未写 PID 的刚建槽记录）一律保护
+                    if pid <= 0 or age < grace_sec:
+                        protected.add(cid)
+        except OSError:
+            pass
+
+    pool = load_pool()
+    for raw_cid, entry in (pool.get("conversations") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("status") != "busy":
+            continue
+        cid = _normalize_backup_conv_id(raw_cid)
+        if not cid:
+            continue
+        try:
+            bpid = int(entry.get("busy_pid") or 0)
+        except (TypeError, ValueError):
+            bpid = 0
+        if exclude_pid and bpid == exclude_pid:
+            continue
+        if bpid > 0 and pid_alive(bpid):
+            protected.add(cid)
+        elif bpid <= 0:
+            try:
+                age = max(0.0, now - float(entry.get("last_used_ts") or 0.0))
+            except (TypeError, ValueError):
+                age = 0.0
+            if age < grace_sec:
+                protected.add(cid)
+    return protected
+
+
 def _auto_gc_state_file() -> Path:
     return STATE_DIR / "auto_gc_state.json"
 
@@ -3308,8 +3390,14 @@ def _collect_task_abandoned_and_orphan_conv_ids(
                 continue
             seen_ab.add(cid)
             abandoned.append((_full_conv_id(cid), mdir))
-        status = str(st.get("status") or "")
-        if status in ("queued", "dispatching", "running") and pid_alive(int(st.get("pid") or 0)):
+        status = str(st.get("status") or "").strip().lower()
+        try:
+            rec_pid = int(st.get("pid") or 0)
+        except (TypeError, ValueError):
+            rec_pid = 0
+        if status not in TERMINAL_TASK_STATUSES:
+            continue
+        if rec_pid > 0 and pid_alive(rec_pid):
             continue
         cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
         if (
@@ -3367,7 +3455,7 @@ def run_auto_lightweight_gc(
         for c in (protected_conv_ids or ())
         if _normalize_backup_conv_id(c)
     }
-    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
+    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid) | _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid=exclude_pid)
     pool = load_pool()
     pool_convs = pool.get("conversations") if isinstance(pool, dict) else {}
     if not isinstance(pool_convs, dict):

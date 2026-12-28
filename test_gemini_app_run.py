@@ -757,6 +757,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_AUTO_GC_MAX_ITEMS",
             "GEMINI_APP_RUN_AUTO_GC_SKIP_TTL_SEC",
             "GEMINI_APP_RUN_AUTO_GC_POOL_ALIVE_TTL_SEC",
+            "GEMINI_APP_RUN_AUTO_GC_FRESH_GRACE_SEC",
             "FAKE_LIST_CONVS_JSON",
             "FAKE_DELETE_CONV_FAIL_IDS",
             "FAKE_DELETE_CONV_NOT_FOUND_IDS",
@@ -7490,6 +7491,81 @@ function run(argv) {
         self.assertIn(c_ex, deleted, "超额空闲必须优先被清理")
         for ncid in new_cids:
             self.assertIn(ncid, deleted, f"最新完成的旧任务孤儿 {ncid} 必须优先被清理，不能被更早历史饿死")
+
+    def test_auto_gc_never_deletes_live_non_terminal_busy_or_fresh_unpooled_conv(self):
+        """在跑任务（非终态 / 进程存活 / 池内 busy）及宽限期内刚新建未入池的 fresh 对话绝不进入孤儿或超额清理。"""
+        tasks_base = self.root / "gemini_tasks_gd7_live_protect"
+        tasks_dir = self.state_dir / "tasks"
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+        mount = os.path.realpath(str(self.parent_a))
+
+        c_non_term_live = "sidebar.conversation.c_gd7_running_live"
+        c_fresh_unpooled = "sidebar.conversation.c_gd7_fresh_grace"
+        c_done_reused_live = "sidebar.conversation.c_gd7_reused_live"
+        c_pool_busy = "sidebar.conversation.c_gd7_pool_busy"
+        c_idle_k1 = "sidebar.conversation.c_gd7_idle_k1"
+        c_idle_k2 = "sidebar.conversation.c_gd7_idle_k2"
+        c_idle_excess = "sidebar.conversation.c_gd7_idle_ex"
+        c_real_done_orphan = "sidebar.conversation.c_gd7_done_orphan"
+
+        all_cids = [
+            c_non_term_live, c_fresh_unpooled, c_done_reused_live,
+            c_pool_busy, c_idle_k1, c_idle_k2, c_idle_excess, c_real_done_orphan,
+        ]
+        backups = {cid: self._create_fake_conv_backup(tasks_base, cid)[0] for cid in all_cids}
+
+        now = time.time()
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                c_pool_busy: {"mount_dir": mount, "status": "busy", "busy_pid": os.getpid(), "task_id": "t_busy", "turns": 1, "last_used_ts": now - 5.0, "last_done": False, "last_outcome": "running"},
+                c_idle_excess: {"mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done"},
+                c_idle_k1: {"mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 200.0, "last_done": True, "last_outcome": "done"},
+                c_idle_k2: {"mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 300.0, "last_done": True, "last_outcome": "done"},
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 1) 非终态 + 存活进程（未入池）
+        (tasks_dir / "20261228-175001.json").write_text(json.dumps({
+            "task_id": "20261228-175001", "status": "running", "pid": os.getpid(),
+            "mount_dir": mount, "conv_id": c_non_term_live,
+        }), encoding="utf-8")
+        # 2) 刚新建、尚未写入池、宽限期内的 dispatching fresh 任务（pid=0，mtime 为此刻，且排在最新倒序第一位）
+        (tasks_dir / "20261228-175005.json").write_text(json.dumps({
+            "task_id": "20261228-175005", "status": "dispatching", "pid": 0,
+            "mount_dir": mount, "conv_id": c_fresh_unpooled,
+        }), encoding="utf-8")
+        # 3) 历史有 done 记录，但同时被一个存活 running 任务占用（未入池）
+        (tasks_dir / "20261228-170001.json").write_text(json.dumps({
+            "task_id": "20261228-170001", "status": "done", "pid": 999995,
+            "mount_dir": mount, "conv_id": c_done_reused_live,
+        }), encoding="utf-8")
+        (tasks_dir / "20261228-175002.json").write_text(json.dumps({
+            "task_id": "20261228-175002", "status": "running", "pid": os.getpid(),
+            "mount_dir": mount, "conv_id": c_done_reused_live,
+        }), encoding="utf-8")
+        # 4) 真正已完结（done + 进程已退出 + 不在池）的孤儿对话 -> 应被正常清理
+        (tasks_dir / "20261228-174000.json").write_text(json.dumps({
+            "task_id": "20261228-174000", "status": "done", "pid": 999996,
+            "mount_dir": mount, "conv_id": c_real_done_orphan,
+        }), encoding="utf-8")
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_TASKS_BASE_DIR": str(tasks_base),
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({cid: "idle" for cid in all_cids}),
+            },
+        )
+        p = subprocess.run([str(CLI_BIN), "status"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+
+        deleted = [e.get("conv_id") for e in self._read_logs() if e.get("cmd") == "delete-conv"]
+        self.assertEqual(set(deleted), {c_idle_excess, c_real_done_orphan}, f"unexpected deletes: {deleted}")
+        for protected in (c_non_term_live, c_fresh_unpooled, c_done_reused_live, c_pool_busy, c_idle_k1, c_idle_k2):
+            self.assertNotIn(protected, deleted, f"受保护对话 {protected} 绝不能被清理")
+            self.assertTrue(backups[protected].is_dir(), f"受保护对话 {protected} 的 backup/ 必须保留")
+        self.assertFalse(backups[c_idle_excess].exists())
+        self.assertFalse(backups[c_real_done_orphan].exists())
 
 
 if __name__ == "__main__":
