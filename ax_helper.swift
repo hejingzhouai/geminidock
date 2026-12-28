@@ -6214,6 +6214,8 @@ if cmd == "delete-conv" {
         AXError.success.rawValue,
         AXError.cannotComplete.rawValue,
         AXError.invalidUIElement.rawValue,
+        AXError.attributeUnsupported.rawValue,
+        AXError.actionUnsupported.rawValue,
         AXError.notImplemented.rawValue,
     ]
     if !acceptableConfirmErrors.contains(confirmErr.rawValue) {
