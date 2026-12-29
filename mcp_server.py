@@ -110,6 +110,20 @@ TOOLS = [
                     "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165；超时不杀任务，转为返回 running）",
                     "default": 145,
                 },
+                "project": {
+                    "type": "string",
+                    "description": "可选：长期项目名，自动注入 ~/.local/share/geminidock/projects/<project>/memory.md（可通过 GEMINI_APP_MEMORY_ROOT 自定义）并将结果追加至 journal.md",
+                },
+                "no_memory_inject": {
+                    "type": "boolean",
+                    "description": "可选：是否跳过向任务书注入 memory.md（默认 false）",
+                    "default": False,
+                },
+                "cleanup": {
+                    "type": "boolean",
+                    "description": "可选：任务完成后自动归档结果并清理项目内 .gemini-task/<id> 目录（默认 false）",
+                    "default": False,
+                },
             },
             "required": ["dir", "brief_text"],
         },
@@ -144,6 +158,20 @@ TOOLS = [
                     "type": "number",
                     "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165；超时不杀任务，转为返回 running）",
                     "default": 145,
+                },
+                "project": {
+                    "type": "string",
+                    "description": "可选：长期项目名，自动注入 ~/.local/share/geminidock/projects/<project>/memory.md（可通过 GEMINI_APP_MEMORY_ROOT 自定义）并将结果追加至 journal.md",
+                },
+                "no_memory_inject": {
+                    "type": "boolean",
+                    "description": "可选：是否跳过向任务书注入 memory.md（默认 false）",
+                    "default": False,
+                },
+                "cleanup": {
+                    "type": "boolean",
+                    "description": "可选：任务完成后自动归档结果并清理项目内 .gemini-task/<id> 目录（默认 false）",
+                    "default": False,
                 },
             },
             "required": ["conv_id", "dir", "text"],
@@ -276,6 +304,9 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
+    project: str = "",
+    no_memory_inject: bool = False,
+    cleanup: bool = False,
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -295,6 +326,12 @@ def _run_dispatch(
         cmd.extend(["--conv-id", conv_id])
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
+    if (project or "").strip():
+        cmd.extend(["--project", project.strip()])
+    if no_memory_inject:
+        cmd.append("--no-memory-inject")
+    if cleanup:
+        cmd.append("--cleanup")
 
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
@@ -496,6 +533,9 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
+                    project=str(args.get("project") or ""),
+                    no_memory_inject=bool(args.get("no_memory_inject", False)),
+                    cleanup=bool(args.get("cleanup", False)),
                 )
             elif name == "followup":
                 res = _run_dispatch(
@@ -506,6 +546,9 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
+                    project=str(args.get("project") or ""),
+                    no_memory_inject=bool(args.get("no_memory_inject", False)),
+                    cleanup=bool(args.get("cleanup", False)),
                 )
             elif name == "status":
                 res = _run_status(

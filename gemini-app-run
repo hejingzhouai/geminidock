@@ -41,6 +41,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from run_status import read_json
+from project_hooks import (
+    append_journal_entry,
+    archive_and_cleanup_task_dir,
+    prepare_brief_text,
+    resolve_memory_paths,
+)
 HELPER_SRC = SCRIPT_DIR / "ax_helper.swift"
 HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_HELPER_BIN", str(SCRIPT_DIR / "gemini-ax-helper")))
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
@@ -1231,6 +1237,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"（安全边界：禁止读取或输出 .env、私钥、*.pem、*.key、credentials.json 等敏感凭证文件）"
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
@@ -1239,6 +1246,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
         f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"（安全边界：禁止读取或输出 .env、私钥、*.pem、*.key、credentials.json 等敏感凭证文件）"
         f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
     )
 
@@ -2416,11 +2424,37 @@ def cmd_run(args) -> int:
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
 
+    project_name = (getattr(args, "project", None) or "").strip()
+    memory_file_arg = (getattr(args, "memory_file", None) or "").strip()
+    inject_memory = not bool(getattr(args, "no_memory_inject", False))
+    redact_enabled = not bool(getattr(args, "no_redact", False))
+    cleanup_enabled = bool(
+        getattr(args, "cleanup", False) or os.environ.get("GEMINI_APP_AUTO_CLEANUP") == "1"
+    )
+    memory_path, journal_path = resolve_memory_paths(project_name, memory_file_arg)
+    raw_brief_text = ""
+    brief_prep_meta = {"memory_injected": False, "memory_chars": 0, "secret_redactions": 0}
+
     try:
         task_id, task_dir = create_task_dir(project_dir)
         brief_dst = task_dir / "brief.md"
         result_path = task_dir / "result.md"
-        shutil.copy2(brief_src, brief_dst)
+        raw_brief_text = brief_src.read_text(encoding="utf-8", errors="replace")
+        prepared_brief, brief_prep_meta = prepare_brief_text(
+            raw_brief_text,
+            memory_path=memory_path,
+            inject_memory=inject_memory,
+            redact=redact_enabled,
+        )
+        brief_dst.write_text(prepared_brief, encoding="utf-8")
+        if brief_prep_meta["secret_redactions"] > 0:
+            eprint(
+                f"[gemini-app-run] 安全提示：已自动脱敏任务书中的 {brief_prep_meta['secret_redactions']} 处高置信度密钥片段。"
+            )
+        if brief_prep_meta["memory_injected"] and memory_path:
+            eprint(
+                f"[gemini-app-run] 已注入长期项目记忆：{memory_path}（{brief_prep_meta['memory_chars']} 字符）。"
+            )
     except OSError as exc:
         eprint(f"错误：创建任务目录或拷贝任务书失败：{exc}")
         return 2
@@ -2467,6 +2501,11 @@ def cmd_run(args) -> int:
         "brief_src": str(brief_src),
         "brief_copy": str(brief_dst),
         "result_path": str(result_path),
+        "project": project_name,
+        "memory_file": str(memory_path) if memory_path else "",
+        "memory_injected": bool(brief_prep_meta["memory_injected"]),
+        "secret_redactions": int(brief_prep_meta["secret_redactions"]),
+        "cleanup": cleanup_enabled,
         "prompt": prompt,
         "timeout_min": args.timeout,
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -3045,9 +3084,37 @@ def cmd_run(args) -> int:
                     state["steered"] = steered_count
                     state["extended"] = extended_count
                     state["quality_followups"] = quality_followup_count
+                    if journal_path:
+                        try:
+                            res_body = result_path.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            res_body = ""
+                        if append_journal_entry(
+                            journal_path,
+                            task_id=task_id,
+                            conv_id=active_conv_id,
+                            project_dir=project_dir,
+                            brief_text=raw_brief_text,
+                            result_text=res_body,
+                            redact=redact_enabled,
+                        ):
+                            state["journal_file"] = str(journal_path)
+                            eprint(f"[gemini-app-run] 已将任务摘要追加至共享流水：{journal_path}")
+                    final_result_path = result_path
+                    if cleanup_enabled:
+                        final_result_path = archive_and_cleanup_task_dir(
+                            task_dir,
+                            STATE_DIR / "archive",
+                            task_id,
+                            result_path,
+                        )
+                        if final_result_path != result_path:
+                            state["archived_from"] = str(task_dir)
+                            eprint(f"[gemini-app-run] 已无痕清理项目任务目录并归档结果至：{final_result_path}")
+                    state["result_path"] = str(final_result_path)
                     save_state(state_file, state)
                     eprint(f"[gemini-app-run] 任务 {task_id} 完成，耗时 {fmt_duration(elapsed)}（排队 {queue_sec_val:.1f}s / 派发 {dispatch_sec_val:.1f}s / 生成 {elapsed:.1f}s）。")
-                    print(str(result_path))
+                    print(str(final_result_path))
                     return 0
 
             if steer_file and steer_file.is_file() and active_conv_id:
@@ -3491,6 +3558,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--line", help="派活所属线名（未显式传 --conv-title 时可自动拼标题）")
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
+    p.add_argument("--project", help="长期项目名（读写 GEMINI_APP_MEMORY_ROOT 或 ~/.local/share/geminidock/projects/<project>/memory.md 与 journal.md）")
+    p.add_argument("--memory-file", help="显式指定长期记忆文件路径（优先于 --project）")
+    p.add_argument("--no-memory-inject", action="store_true", help="跳过向 brief.md 注入 memory.md（仍可追加 journal.md）")
+    p.add_argument("--no-redact", action="store_true", help="跳过对 brief.md 副本的高置信度密钥自动脱敏")
+    p.add_argument("--cleanup", action="store_true", help="任务完成后将结果归档至 state/archive 并清理项目目录 .gemini-task/<id>")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")

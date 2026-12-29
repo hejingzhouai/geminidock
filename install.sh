@@ -117,6 +117,7 @@ FILES_TO_COPY=(
   "gemini-app-run"
   "ax_helper.swift"
   "run_status.py"
+  "project_hooks.py"
   "mcp_server.py"
   "colab_mcp_bridge.py"
   "setup-mcp.sh"
