@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -194,14 +196,33 @@ def _read_json_safe(path: Path) -> dict:
         return {}
 
 
-def _find_task_by_pid(pid: int) -> dict:
+def _sorted_task_files(tasks_dir: Path, pattern: str = "*.json") -> list[Path]:
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    return sorted(tasks_dir.glob(pattern), key=_mtime, reverse=True)
+
+
+def _find_task_by_pid(pid: int, min_started_ts: float = 0.0) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
         return {}
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in _sorted_task_files(tasks_dir):
         data = _read_json_safe(path)
-        if data.get("pid") == pid:
-            return data
+        if data.get("pid") != pid:
+            continue
+        if min_started_ts > 0:
+            started_ts = data.get("started_ts")
+            if (
+                isinstance(started_ts, (int, float))
+                and not isinstance(started_ts, bool)
+                and float(started_ts) < min_started_ts
+            ):
+                continue
+        return data
     return {}
 
 
@@ -209,7 +230,7 @@ def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not result_path:
         return ""
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in _sorted_task_files(tasks_dir):
         data = _read_json_safe(path)
         if data.get("result_path") == result_path and data.get("conv_id"):
             return str(data["conv_id"])
@@ -330,6 +351,7 @@ def _run_dispatch(
     if wait_slot_minutes is not None:
         cmd.extend(["--wait-slot", str(wait_slot_minutes)])
 
+    launch_ts = time.time() - 1.0
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
     try:
@@ -358,7 +380,7 @@ def _run_dispatch(
             break
         time.sleep(min(0.25, remaining))
 
-    task_meta = _find_task_by_pid(proc.pid)
+    task_meta = _find_task_by_pid(proc.pid, min_started_ts=launch_ts)
     if rc is None:
         # 仍在后台运行：短暂探测一次已落盘的 task_id/conv_id，若探测期间已退出则直接转入完成/报错分支
         if not task_meta:
@@ -367,7 +389,7 @@ def _run_dispatch(
                 rc = proc.poll()
                 if rc is not None:
                     break
-                task_meta = _find_task_by_pid(proc.pid)
+                task_meta = _find_task_by_pid(proc.pid, min_started_ts=launch_ts)
                 if task_meta:
                     break
                 time.sleep(0.05)
@@ -429,11 +451,15 @@ def _find_task_by_id(tid: str) -> dict:
     exact = tasks_dir / f"{tid}.json"
     if exact.is_file():
         return _read_json_safe(exact)
-    for path in sorted(tasks_dir.glob(f"{tid}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    prefix_pat = f"{glob.escape(tid)}-*.json"
+    pid_suffix_re = re.compile(rf"^{re.escape(tid)}-\d+\.json$")
+    for path in _sorted_task_files(tasks_dir, prefix_pat):
+        if not pid_suffix_re.match(path.name):
+            continue
         data = _read_json_safe(path)
         if str(data.get("task_id") or "") == tid:
             return data
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in _sorted_task_files(tasks_dir):
         data = _read_json_safe(path)
         if str(data.get("task_id") or "") == tid or str(data.get("pid") or "") == tid:
             return data
