@@ -1609,7 +1609,13 @@ func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
 
 func isSidebarItemNeedsAttention(_ desc: String) -> Bool {
     let lower = desc.lowercased()
-    return desc.contains("需要注意") || lower.contains("needs attention")
+    return desc.contains("需要注意")
+        || desc.contains("等待确认")
+        || desc.contains("需要确认")
+        || desc.contains("等待批准")
+        || lower.contains("needs attention")
+        || lower.contains("action required")
+        || lower.contains("waiting for confirmation")
 }
 
 func isSidebarItemBusy(_ desc: String) -> Bool {
@@ -4155,7 +4161,8 @@ func confirmationButtonPriority(id: String, title: String, desc: String) -> Int 
 
     let persistentZh = [
         "始终允许", "总是允许", "永久允许", "一律允许",
-        "允许本对话", "在此对话中允许", "本对话中始终允许", "此对话中始终允许",
+        "允许本对话", "本对话允许", "此对话允许", "允许此对话",
+        "在此对话中允许", "本对话中始终允许", "此对话中始终允许",
         "本次对话始终允许", "在此会话中始终允许", "会话期间始终允许",
         "始终批准", "总是批准", "始终信任", "全部允许", "允许全部", "始终授予", "总是授予",
     ]
@@ -4167,8 +4174,8 @@ func confirmationButtonPriority(id: String, title: String, desc: String) -> Int 
         "always approve", "allow all", "always trust", "always run", "always grant",
     ]
 
-    let allowDirectZh: Set<String> = ["允许", "允许一次", "允许本次", "仅此次允许", "本次允许", "批准", "同意", "授予", "授权", "接受"]
-    let allowDirectEn: Set<String> = ["allow", "allow once", "approve", "grant", "accept"]
+    let allowDirectZh: Set<String> = ["允许", "允许访问", "允许一次", "允许本次", "仅此次允许", "本次允许", "批准", "同意", "授予", "授权", "接受"]
+    let allowDirectEn: Set<String> = ["allow", "allow access", "allow once", "approve", "grant", "accept"]
 
     let confirmActionZh: Set<String> = ["继续", "确认", "确定", "运行", "执行", "是"]
     let confirmActionEn: Set<String> = ["continue", "confirm", "run", "yes", "ok", "proceed"]
@@ -4527,21 +4534,35 @@ if cmd == "conv-status" {
             ]
         ))
     }
-    let needsAttention = isSidebarItemNeedsAttention(item.desc)
+    var needsAttention = isSidebarItemNeedsAttention(item.desc)
     let sidebarBusy = isSidebarItemBusy(item.desc)
     let sel = isElementOrRowSelected(item.element)
     let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
     var approvalDecision: AutoApproveDecision?
     if needsAttention && allowTool {
-        if !isSelected { axPress(item.element) }
-        let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
-            guard let window = getMainWindow(axApp),
-                  let current = findSidebarConversationById(window, convId: convId) else { return false }
-            let state = isElementOrRowSelected(current.element)
-            return state.btnSelected || state.btnValueSelected || state.parentRowSelected
+        if isSelected {
+            if let window = getMainWindow(axApp) {
+                approvalDecision = allowToolConfirmation(window)
+            }
+        } else {
+            axPress(item.element)
+            let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
+                guard let window = getMainWindow(axApp),
+                      let current = findSidebarConversationById(window, convId: convId) else { return false }
+                let state = isElementOrRowSelected(current.element)
+                return state.btnSelected || state.btnValueSelected || state.parentRowSelected
+            }
+            if selected {
+                usleep(150_000)
+                _ = waitUntil(timeoutSec: 0.6, intervalMs: 120) {
+                    guard let window = getMainWindow(axApp) else { return false }
+                    approvalDecision = allowToolConfirmation(window)
+                    return approvalDecision != nil
+                }
+            }
         }
-        if selected, let window = getMainWindow(axApp) {
-            approvalDecision = allowToolConfirmation(window)
+        if approvalDecision != nil {
+            needsAttention = false
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
@@ -4557,7 +4578,7 @@ if cmd == "conv-status" {
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
-        message: needsAttention ? "会话需要注意(等待确认)" : (inProgress ? "会话进行中" : "会话已停止"),
+        message: approvalDecision != nil ? "已自动允许工具确认(会话进行中)" : (needsAttention ? "会话需要注意(等待确认)" : (inProgress ? "会话进行中" : "会话已停止")),
         gemini_running: true,
         conv_id: convId,
         conv_found: true,

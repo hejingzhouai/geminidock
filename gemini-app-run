@@ -4446,7 +4446,7 @@ def is_connect_reload_enabled() -> bool:
     if raw is not None and raw.strip() != "":
         return raw.strip().lower() not in ("0", "false", "no", "off")
     # 单元测试注入自定义假 helper 时默认不重启宿主机真实 Gemini.app
-    if os.environ.get("GEMINI_APP_RUN_HELPER"):
+    if os.environ.get("GEMINI_APP_RUN_HELPER_BIN", "").strip():
         return False
     return True
 
@@ -4550,6 +4550,7 @@ def cmd_setup_roots(args) -> int:
     roots = args.roots if args.roots else DEFAULT_PARENT_ROOTS
     ensure_state_dirs()
     failed = 0
+    newly_connected: list[str] = []
     for raw in roots:
         target = Path(raw).expanduser().resolve()
         if not target.exists() or not target.is_dir():
@@ -4558,6 +4559,8 @@ def cmd_setup_roots(args) -> int:
         with fair_lock("setup-roots", LOCK_PRIORITY_LOW):
             code, data = run_helper_json(["connect-folder", "--dir", str(target)])
         if code == 0 and data.get("ok"):
+            if data.get("folder_mode") == "connected":
+                newly_connected.append(str(target))
             print(
                 f"[gemini-app-run] 父目录就绪：{target} "
                 f"(mode={data.get('folder_mode', '')}, 前台={data.get('foreground_sec', 0.0):.2f}s)"
@@ -4565,6 +4568,9 @@ def cmd_setup_roots(args) -> int:
         else:
             eprint(f"[gemini-app-run] 连接父目录失败 {target}（退出码 {code}）：{data.get('error', '未知错误')}")
             failed += 1
+    if newly_connected:
+        with fair_lock("setup-roots-reload", LOCK_PRIORITY_LOW):
+            maybe_reload_gemini_app_after_connect_locked(", ".join(newly_connected), exclude_pid=os.getpid())
     return 0 if failed == 0 else 13
 
 
@@ -6445,7 +6451,11 @@ def cmd_run(args) -> int:
     continue_check_sec = get_continue_check_interval_sec()
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()
     needs_attention_fail_sec = get_needs_attention_fail_sec()
-    last_continue_check_ts = time.time()
+    last_continue_check_ts = (
+        time.time() - (continue_check_sec - 15.0)
+        if continue_check_sec > 15.0
+        else time.time()
+    )
     conv_not_found_since: float | None = None
     needs_attention_since: float | None = None
     lock_busy_since: float | None = None
@@ -6699,6 +6709,7 @@ def cmd_run(args) -> int:
                         state["app_state"] = "working"
                         touch_alive_file(task_dir, now)
                         save_state(state_file, state)
+                        last_continue_check_ts = now - max(0.0, continue_check_sec - min(5.0, continue_check_sec))
                     elif chk_data.get("needs_attention"):
                         state["app_state"] = "needs_attention"
                         if needs_attention_since is None:
@@ -6728,6 +6739,7 @@ def cmd_run(args) -> int:
                             eprint(f"错误（退出码 {EXIT_CODE_NEEDS_ATTENTION}）：{reason}")
                             return EXIT_CODE_NEEDS_ATTENTION
                         save_state(state_file, state)
+                        last_continue_check_ts = now - max(0.0, continue_check_sec - min(10.0, continue_check_sec))
                     elif chk_data.get("in_progress"):
                         if needs_attention_since is not None:
                             needs_attention_since = None
