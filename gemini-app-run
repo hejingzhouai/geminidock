@@ -4587,9 +4587,14 @@ def cmd_pool_status(_args) -> int:
         return 0
     print(f"会话复用池（共 {len(convs)} 个槽位）：")
     for cid, entry in sorted(convs.items()):
+        dirty_suffix = (
+            f" | 不可复用={entry.get('last_outcome') or 'dirty'}"
+            if entry.get("status") == "idle" and entry.get("last_done") is False
+            else ""
+        )
         print(
             f"  - {cid} | 挂载={entry.get('mount_dir')} | 状态={entry.get('status')} "
-            f"| PID={entry.get('busy_pid', 0)} | 轮数={entry.get('turns', 0)}"
+            f"| PID={entry.get('busy_pid', 0)} | 轮数={entry.get('turns', 0)}{dirty_suffix}"
         )
     return 0
 
@@ -6035,6 +6040,7 @@ def cmd_run(args) -> int:
                             else:
                                 eprint(f"[gemini-app-run] fresh_fallback=reuse：新开对话失败且当前无 0 轮空槽，退而复用已有空闲槽（候选 {len(preferred_convs)} 个）。")
 
+                    is_model_switch_error = False
                     rem_dispatch = dispatch_deadline_ts - time.time()
                     if rem_dispatch <= 0:
                         code = 13
@@ -6062,6 +6068,20 @@ def cmd_run(args) -> int:
                             helper_args,
                             timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                         )
+                        is_model_switch_error = (
+                            code == 14
+                            and (
+                                resp.get("available_models") is not None
+                                or (
+                                    bool(effective_model)
+                                    and not resp.get("model_changed")
+                                    and (
+                                        "模型" in str(resp.get("error") or "")
+                                        or "model" in str(resp.get("error") or "").lower()
+                                    )
+                                )
+                            )
+                        )
                         if code == 0 and resp.get("ok"):
                             if resp.get("model_tier"):
                                 state["model_tier"] = str(resp.get("model_tier"))
@@ -6087,6 +6107,18 @@ def cmd_run(args) -> int:
                                     convs[cid]["conv_title"] = conv_title
                                 if app_tag:
                                     convs[cid]["app_tag"] = app_tag
+                                invalid_on_ok = [
+                                    str(c) for c in (resp.get("invalid_convs") or [])
+                                    if c and str(c) != cid
+                                ]
+                                if invalid_on_ok:
+                                    for bad_cid in invalid_on_ok:
+                                        local_excluded_convs.add(bad_cid)
+                                        entry = convs.get(bad_cid)
+                                        if isinstance(entry, dict):
+                                            entry["last_done"] = False
+                                            entry["last_outcome"] = "mount_mismatch"
+                                    eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_on_ok)}")
                                 save_pool(pool)
                                 leased_conv_id = cid
                                 if active_slot_ticket is not None:
@@ -6097,7 +6129,7 @@ def cmd_run(args) -> int:
                             else:
                                 code = 13
                                 resp = {"ok": False, "code": 13, "error": "派发未拿到 conv_id", "missing_conv_id": True}
-                        elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                        elif code == 14 and not is_model_switch_error and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                             bad_cid = resp.get("conv_id") or ""
                             if bad_cid:
                                 local_excluded_convs.add(bad_cid)
@@ -6175,6 +6207,7 @@ def cmd_run(args) -> int:
                 can_fresh_fallback = (
                     (force_new_conv or auto_new_conv_attempt)
                     and fresh_fallback != "reuse"
+                    and not is_model_switch_error
                     and not is_maybe_sent(resp)
                     and not resp.get("timeout")
                     and not resp.get("screen_locked")
@@ -6199,7 +6232,7 @@ def cmd_run(args) -> int:
                     )
                     dispatch_deadline_ts = time.time() + dispatch_timeout_sec
                     continue
-                if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                if code == 14 and not is_model_switch_error and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                     bad_cid = str(resp.get("conv_id") or leased_conv_id or "")
                     if bad_cid:
                         abandon_conv(bad_cid, release_lease=bool(leased_conv_id), last_outcome="failed")
@@ -6245,10 +6278,7 @@ def cmd_run(args) -> int:
                         bool(resp.get("pool_all_busy"))
                         or (
                             resp.get("dispatch_mode") == "reuse_failed"
-                            and (
-                                has_known_busy_after_dispatch
-                                or (not resp.get("invalid_convs") and fresh_fallback != "reuse" and not ghost_pruned_cids)
-                            )
+                            and has_known_busy_after_dispatch
                         )
                     )
                 )
@@ -6258,17 +6288,21 @@ def cmd_run(args) -> int:
                     and resp.get("dispatch_mode") == "reuse_failed"
                     and not has_known_busy_after_dispatch
                     and not resp.get("pool_all_busy")
-                    and (fresh_fallback == "reuse" or bool(ghost_pruned_cids))
+                    and (not effective_allow_folder_menu or fresh_fallback == "reuse" or bool(ghost_pruned_cids))
                 ):
                     pruned_note = (
                         f"已自动清除 {len(ghost_pruned_cids)} 条侧边栏不存在的失效池记录；"
                         if ghost_pruned_cids else ""
                     )
+                    hint_note = (
+                        f"可先执行 `gemini-app-run prepare-pool --dir {mount_dir or project_dir}` 预建槽位，或移除 --no-new-conv / GEMINI_APP_RUN_ALLOW_FOLDER_MENU=0。"
+                        if not effective_allow_folder_menu else ""
+                    )
                     resp = {
                         **resp,
                         "error": (
                             f"{pruned_note}当前目录无可用空闲槽也无在跑活跃槽位，不进入空等排队（原错误："
-                            f"{resp.get('error') or 'reuse_failed'}）。"
+                            f"{resp.get('error') or 'reuse_failed'}）。{hint_note}"
                         ),
                     }
                     break

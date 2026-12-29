@@ -1938,12 +1938,25 @@ func selectReusableMountedConversation(
     var orderedCandidates: [(item: SidebarConvItem, registered: Bool)] = []
     var seen: Set<String> = []
 
-    // 1. 优先尝试池中已登记、空闲且轮数最少的会话
+    // 1. 优先尝试池中已登记、空闲且轮数最少的会话；可视区外则滚动查找并复原滚动位置
     for cid in preferredConvIds {
         if excludedConvIds.contains(cid) {
             continue
         }
-        guard let it = byId[cid] else { continue }
+        let resolvedItem: SidebarConvItem?
+        if let it = byId[cid] {
+            resolvedItem = it
+        } else {
+            let scrolled = findSidebarConversationWithScroll(axApp, convId: cid)
+            _ = restoreSidebarScrollPosition(axApp, scrollBefore: scrolled.scrollBefore, didScroll: scrolled.scrolled)
+            resolvedItem = scrolled.item
+        }
+        guard let it = resolvedItem else {
+            if !allItems.isEmpty && getMainWindow(axApp) != nil {
+                invalidRegistered.append(cid)
+            }
+            continue
+        }
         if isSidebarItemBusyOrNeedsAttention(it.desc) {
             skippedBusy += 1
             preferredBusy += 1
@@ -1971,14 +1984,29 @@ func selectReusableMountedConversation(
     }
 
     for cand in orderedCandidates {
-        // 每次点击前重新定位该按钮，防止列表重排导致句柄失效
-        guard let wNow = getMainWindow(axApp),
-              let btnNow = axFind(wNow, maxDepth: 16, pred: {
-                  axString($0, kAXRoleAttribute) == "AXButton" &&
-                  axString($0, "AXIdentifier") == cand.item.id
-              }) else {
-            continue
+        // 每次点击前重新定位该按钮，防止列表重排导致句柄失效；若已登记槽位在可视区外则滚动定位并在本轮结束后复原
+        var didScrollForCand = false
+        var scrollBeforeForCand: Double? = nil
+        defer {
+            if didScrollForCand {
+                _ = restoreSidebarScrollPosition(axApp, scrollBefore: scrollBeforeForCand, didScroll: true)
+            }
         }
+        guard var wNow = getMainWindow(axApp) else { continue }
+        var foundBtn = axFind(wNow, maxDepth: 16, pred: {
+            axString($0, kAXRoleAttribute) == "AXButton" &&
+            axString($0, "AXIdentifier") == cand.item.id
+        })
+        if foundBtn == nil && cand.registered {
+            let sr = findSidebarConversationWithScroll(axApp, convId: cand.item.id)
+            didScrollForCand = sr.scrolled
+            scrollBeforeForCand = sr.scrollBefore
+            if let found = sr.item, let wRefreshed = getMainWindow(axApp) {
+                wNow = wRefreshed
+                foundBtn = found.element
+            }
+        }
+        guard let btnNow = foundBtn else { continue }
         if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
             skippedBusy += 1
             if cand.registered { preferredBusy += 1 }
@@ -3944,6 +3972,34 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
+        var finalModel = readCurrentModelName(axApp) ?? ""
+        var modelChanged = false
+        if !targetModel.isEmpty {
+            let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+            finalModel = mRes.currentModel
+            modelChanged = mRes.changed
+            if !mRes.ok {
+                emitAndExit(JSONResult(
+                    ok: false,
+                    code: 14,
+                    error: mRes.error ?? "切换模型失败",
+                    folder_mode: folderMode,
+                    mount_dir: conn.mountDir,
+                    target_dir: absDir,
+                    foreground_sec: 0.0,
+                    prev_app: snapshot.prevAppName,
+                    dispatch_mode: dispatchMode,
+                    desktop_restored: r.restored,
+                    gemini_prev_state: snapshot.geminiPrevState,
+                    restore_steps: r.steps,
+                    restore_sec: r.elapsedSec,
+                    model_tier: finalModel,
+                    model_readable: !finalModel.isEmpty,
+                    model_changed: false,
+                    available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+                ))
+            }
+        }
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
         if !sent.ok {
             emitAndExit(JSONResult(
@@ -3960,7 +4016,10 @@ if cmd == "dispatch" {
                 desktop_restored: r.restored,
                 gemini_prev_state: snapshot.geminiPrevState,
                 restore_steps: r.steps,
-                restore_sec: r.elapsedSec
+                restore_sec: r.elapsedSec,
+                model_tier: finalModel,
+                model_readable: !finalModel.isEmpty,
+                model_changed: modelChanged
             ))
         }
         var newCid = ""
@@ -3986,10 +4045,14 @@ if cmd == "dispatch" {
             backup_skipped: sent.backupSkipped,
             conv_id: newCid.isEmpty ? nil : newCid,
             dispatch_mode: dispatchMode,
+            invalid_convs: reuse.invalidRegisteredConvIds.isEmpty ? nil : reuse.invalidRegisteredConvIds,
             desktop_restored: r.restored,
             gemini_prev_state: snapshot.geminiPrevState,
             restore_steps: r.steps,
-            restore_sec: r.elapsedSec
+            restore_sec: r.elapsedSec,
+            model_tier: finalModel,
+            model_readable: !finalModel.isEmpty,
+            model_changed: modelChanged
         ))
     } else {
         // 仅当目标目录的已登记槽位真实忙碌时才标 pool_all_busy=true，避免因无关会话或坏槽位触发上层循环重扫
@@ -4069,6 +4132,7 @@ if cmd == "dispatch" {
         backup_skipped: sent.backupSkipped,
         conv_id: selectedConvId,
         dispatch_mode: dispatchMode,
+        invalid_convs: reuse.invalidRegisteredConvIds.isEmpty ? nil : reuse.invalidRegisteredConvIds,
         model_tier: finalModel,
         model_readable: !finalModel.isEmpty,
         model_changed: modelChanged
