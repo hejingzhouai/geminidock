@@ -1975,15 +1975,15 @@ def save_pool(pool: dict, *, enqueue_pruned: bool = True):
 
 
 def reap_dead_pool_leases(pool: dict) -> bool:
-    """回收已退出进程占用的会话槽位，防止异常退出导致死锁；若任务记录未写 DONE，则由 _latest_task_unfinished_conv_ids 排除复用。"""
+    """回收已退出进程、非 runner 进程或关联终态任务占用的会话槽位，防止异常退出导致死锁；若任务记录未写 DONE，则由 _latest_task_unfinished_conv_ids 排除复用。"""
     changed = False
     convs = pool.setdefault("conversations", {})
+    terminal_task_ids = _collect_terminal_task_ids()
     for cid, entry in convs.items():
         if not isinstance(entry, dict):
             continue
         if entry.get("status") == "busy":
-            bpid = int(entry.get("busy_pid") or 0)
-            if not pid_alive(bpid):
+            if not _is_pool_entry_live_busy(entry, terminal_task_ids=terminal_task_ids):
                 entry["status"] = "idle"
                 entry["busy_pid"] = 0
                 entry["task_id"] = ""
@@ -2176,6 +2176,53 @@ TERMINAL_TASK_STATUSES = {
     "partial",
     "timeout",
 }
+ACTIVE_TASK_STATUSES = {"queued", "dispatching", "running", "starting", "waiting_slot"}
+
+
+def _collect_terminal_task_ids() -> set[str]:
+    """扫描 TASKS_DIR/*.json，收集所有已进入终态（TERMINAL_TASK_STATUSES）的非空 task_id。"""
+    terminal_ids: set[str] = set()
+    if not TASKS_DIR.is_dir():
+        return terminal_ids
+    try:
+        for f in TASKS_DIR.glob("*.json"):
+            try:
+                st = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(st, dict):
+                continue
+            status = str(st.get("status") or "").strip().lower()
+            if status in TERMINAL_TASK_STATUSES:
+                tid = str(st.get("task_id") or "").strip()
+                if tid:
+                    terminal_ids.add(tid)
+    except OSError:
+        pass
+    return terminal_ids
+
+
+def _is_pool_entry_live_busy(
+    entry: dict,
+    exclude_pid: int = 0,
+    terminal_task_ids: set[str] | None = None,
+) -> bool:
+    """判断 conv_pool.json 单条记录是否确实正被存活的本用户 gemini-app-run 进程活跃占用。"""
+    if not isinstance(entry, dict) or entry.get("status") != "busy":
+        return False
+    try:
+        bpid = int(entry.get("busy_pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if bpid <= 0 or (exclude_pid and bpid == exclude_pid):
+        return False
+    entry_task_id = str(entry.get("task_id") or "").strip()
+    if entry_task_id:
+        if terminal_task_ids is None:
+            terminal_task_ids = _collect_terminal_task_ids()
+        if entry_task_id in terminal_task_ids:
+            return False
+    return is_live_runner_pid(bpid)
 
 
 def get_gemini_tasks_base_dir() -> Path:
@@ -2415,6 +2462,7 @@ def collect_live_occupied_conv_ids(exclude_pid: int = 0) -> set[str]:
        仍必须计入 occupied，保证 gc-backups 安全跳过并标记为 live_task。
     """
     occupied: set[str] = set()
+    terminal_task_ids: set[str] = set()
     abandoned_by_pid: dict[int, set[str]] = {}
     active_by_pid: dict[int, set[str]] = {}
     abandoned_by_task_id: dict[str, set[str]] = {}
@@ -2430,7 +2478,12 @@ def collect_live_occupied_conv_ids(exclude_pid: int = 0) -> set[str]:
                 if not isinstance(st, dict):
                     continue
                 status = str(st.get("status") or "").strip().lower()
+                task_id = str(st.get("task_id") or "").strip()
                 if status in TERMINAL_TASK_STATUSES:
+                    if task_id:
+                        terminal_task_ids.add(task_id)
+                    continue
+                if status not in ACTIVE_TASK_STATUSES:
                     continue
                 try:
                     pid = int(st.get("pid") or 0)
@@ -2438,10 +2491,9 @@ def collect_live_occupied_conv_ids(exclude_pid: int = 0) -> set[str]:
                     continue
                 if pid <= 0 or (exclude_pid and pid == exclude_pid):
                     continue
-                if not pid_alive(pid):
+                if not is_live_runner_pid(pid):
                     continue
 
-                task_id = str(st.get("task_id") or "").strip()
                 abandoned_set = _extract_abandoned_conv_ids(st)
                 if abandoned_set:
                     abandoned_by_pid.setdefault(pid, set()).update(abandoned_set)
@@ -2459,18 +2511,11 @@ def collect_live_occupied_conv_ids(exclude_pid: int = 0) -> set[str]:
 
     pool = load_pool()
     for raw_cid, entry in (pool.get("conversations") or {}).items():
-        if not isinstance(entry, dict):
+        if not _is_pool_entry_live_busy(
+            entry, exclude_pid=exclude_pid, terminal_task_ids=terminal_task_ids
+        ):
             continue
-        if entry.get("status") != "busy":
-            continue
-        try:
-            bpid = int(entry.get("busy_pid") or 0)
-        except (TypeError, ValueError):
-            continue
-        if bpid <= 0 or (exclude_pid and bpid == exclude_pid):
-            continue
-        if not pid_alive(bpid):
-            continue
+        bpid = int(entry.get("busy_pid") or 0)
 
         cid = _normalize_backup_conv_id(str(raw_cid or ""))
         if not cid:
@@ -2987,11 +3032,9 @@ def delete_conv_safely(
     if entry is not None:
         if not mount_key and entry.get("mount_dir"):
             mount_key = os.path.realpath(str(entry.get("mount_dir") or ""))
-        if entry.get("status") == "busy":
-            busy_pid = int(entry.get("busy_pid") or 0)
-            if busy_pid > 0 and busy_pid != exclude_pid and pid_alive(busy_pid):
-                remove_pending_conv_deletes([full_cid, cid])
-                return {"ok": False, "status": "skipped", "reason": "live_task", "conv_id": full_cid}
+        if _is_pool_entry_live_busy(entry, exclude_pid=exclude_pid):
+            remove_pending_conv_deletes([full_cid, cid])
+            return {"ok": False, "status": "skipped", "reason": "live_task", "conv_id": full_cid}
         if not ignore_reserved and _is_entry_actively_reserved(entry, time.time()):
             remove_pending_conv_deletes([full_cid, cid])
             return {"ok": False, "status": "skipped", "reason": "reserved", "conv_id": full_cid}
@@ -3083,6 +3126,7 @@ def cleanup_excess_idle_convs_for_mount(
     pool = load_pool()
     convs = pool.get("conversations") if isinstance(pool, dict) else None
     if isinstance(convs, dict):
+        terminal_task_ids = _collect_terminal_task_ids()
         idle_items: list[tuple[int, int, float, int, str]] = []
         for key, entry in convs.items():
             if not isinstance(entry, dict):
@@ -3093,8 +3137,9 @@ def cleanup_excess_idle_convs_for_mount(
             short_cid = _normalize_backup_conv_id(key)
             if not short_cid or short_cid in live_occupied:
                 continue
-            bpid = int(entry.get("busy_pid") or 0)
-            if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
+            if _is_pool_entry_live_busy(
+                entry, exclude_pid=exclude_pid, terminal_task_ids=terminal_task_ids
+            ):
                 continue
             is_res = _is_entry_actively_reserved(entry, now)
             healthy = (entry.get("last_done") is not False) and (str(entry.get("last_outcome") or "") in ("", "done"))
@@ -3238,8 +3283,9 @@ def get_auto_gc_fresh_grace_sec() -> float:
 
 
 def _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid: int = 0) -> set[str]:
-    """收集所有非终态任务、存活进程占用、或在宽限期内刚新建/派发中尚未入池的会话短 ID，严禁进入孤儿或超额清理。"""
+    """收集所有活跃状态任务、存活 runner 进程占用、或在宽限期内刚新建/派发中尚未入池的会话短 ID，严禁进入孤儿或超额清理。"""
     protected: set[str] = set()
+    terminal_task_ids: set[str] = set()
     now = time.time()
     grace_sec = get_auto_gc_fresh_grace_sec()
 
@@ -3252,31 +3298,36 @@ def _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid: int = 0) -> set[st
                     continue
                 if not isinstance(st, dict):
                     continue
+                status = str(st.get("status") or "").strip().lower()
+                task_id = str(st.get("task_id") or "").strip()
+                if status in TERMINAL_TASK_STATUSES:
+                    if task_id:
+                        terminal_task_ids.add(task_id)
+                    continue
+                if status not in ACTIVE_TASK_STATUSES:
+                    continue
                 cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
                 if not cid:
                     continue
                 abandoned_set = _extract_abandoned_conv_ids(st)
                 if cid in abandoned_set:
                     continue
-                status = str(st.get("status") or "").strip().lower()
                 try:
                     pid = int(st.get("pid") or 0)
                 except (TypeError, ValueError):
                     pid = 0
                 if exclude_pid and pid == exclude_pid:
                     continue
-                alive = pid > 0 and pid_alive(pid)
-                if alive:
+                if pid > 0 and is_live_runner_pid(pid):
                     protected.add(cid)
                     continue
-                if status not in TERMINAL_TASK_STATUSES:
-                    try:
-                        age = max(0.0, now - path.stat().st_mtime)
-                    except OSError:
-                        age = 0.0
-                    # 非终态任务（queued/dispatching/running 等）在宽限期内（或未写 PID 的刚建槽记录）一律保护
-                    if pid <= 0 or age < grace_sec:
-                        protected.add(cid)
+                try:
+                    age = max(0.0, now - path.stat().st_mtime)
+                except OSError:
+                    age = 0.0
+                # 活跃状态任务（queued/dispatching/running 等）在宽限期内（或未写 PID 的刚建槽记录）一律保护
+                if pid <= 0 or age < grace_sec:
+                    protected.add(cid)
         except OSError:
             pass
 
@@ -3285,6 +3336,9 @@ def _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid: int = 0) -> set[st
         if not isinstance(entry, dict):
             continue
         if entry.get("status") != "busy":
+            continue
+        entry_task_id = str(entry.get("task_id") or "").strip()
+        if entry_task_id and entry_task_id in terminal_task_ids:
             continue
         cid = _normalize_backup_conv_id(raw_cid)
         if not cid:
@@ -3295,7 +3349,7 @@ def _collect_non_terminal_or_fresh_task_conv_ids(exclude_pid: int = 0) -> set[st
             bpid = 0
         if exclude_pid and bpid == exclude_pid:
             continue
-        if bpid > 0 and pid_alive(bpid):
+        if bpid > 0 and is_live_runner_pid(bpid):
             protected.add(cid)
         elif bpid <= 0:
             try:
@@ -3440,13 +3494,7 @@ def _collect_task_abandoned_and_orphan_conv_ids(
             seen_ab.add(cid)
             abandoned.append((_full_conv_id(cid), mdir))
         status = str(st.get("status") or "").strip().lower()
-        try:
-            rec_pid = int(st.get("pid") or 0)
-        except (TypeError, ValueError):
-            rec_pid = 0
         if status not in TERMINAL_TASK_STATUSES:
-            continue
-        if rec_pid > 0 and pid_alive(rec_pid):
             continue
         cid = _normalize_backup_conv_id(str(st.get("conv_id") or ""))
         if (
@@ -3517,6 +3565,7 @@ def run_auto_lightweight_gc(
     gone_set = set(gone_list)
     state_dirty = False
     handled_short: set[str] = set()
+    terminal_task_ids = _collect_terminal_task_ids()
 
     # ── 阶段 A0（status / pool-status 池内幽灵巡检：侧栏已不存在的 idle 槽直接从 conv_pool.json 清除）──
     if trigger in ("status", "pool_status") and pool_convs:
@@ -3531,8 +3580,9 @@ def run_auto_lightweight_gc(
             sc = _normalize_backup_conv_id(key)
             if not sc or sc in live_occupied or sc in protected_short:
                 continue
-            bpid = int(entry.get("busy_pid") or 0)
-            if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
+            if _is_pool_entry_live_busy(
+                entry, exclude_pid=exclude_pid, terminal_task_ids=terminal_task_ids
+            ):
                 continue
             if pool_alive_until.get(sc, 0.0) > now:
                 continue
@@ -3607,8 +3657,9 @@ def run_auto_lightweight_gc(
             sc = _normalize_backup_conv_id(key)
             if not sc or sc in live_occupied or sc in protected_short:
                 continue
-            bpid = int(entry.get("busy_pid") or 0)
-            if entry.get("status") == "busy" and bpid > 0 and bpid != exclude_pid and pid_alive(bpid):
+            if _is_pool_entry_live_busy(
+                entry, exclude_pid=exclude_pid, terminal_task_ids=terminal_task_ids
+            ):
                 continue
             is_res = _is_entry_actively_reserved(entry, now)
             emount = str(entry.get("mount_dir") or "")
@@ -3901,6 +3952,49 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+_ORIGINAL_PID_ALIVE = pid_alive
+
+
+def _is_same_user_runner_process(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    if os.environ.get("GEMINI_APP_RUN_SKIP_PID_CMD_CHECK", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    if res.returncode != 0:
+        return False
+    cmd = (res.stdout or "").strip().lower()
+    if not cmd:
+        return False
+    return ("gemini-app-run" in cmd) or ("geminidock" in cmd)
+
+
+def is_live_runner_pid(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if not pid_alive(pid):
+        return False
+    if pid == os.getpid():
+        return True
+    if pid_alive is not _ORIGINAL_PID_ALIVE:
+        return True
+    return _is_same_user_runner_process(pid)
 
 
 def fmt_duration(sec: float) -> str:
@@ -4316,6 +4410,7 @@ def is_connect_reload_enabled() -> bool:
 
 
 def has_other_live_tasks(exclude_pid: int = 0) -> bool:
+    terminal_task_ids: set[str] = set()
     if TASKS_DIR.is_dir():
         try:
             for f in TASKS_DIR.glob("*.json"):
@@ -4326,23 +4421,28 @@ def has_other_live_tasks(exclude_pid: int = 0) -> bool:
                 if not isinstance(st, dict):
                     continue
                 status = str(st.get("status") or "").strip().lower()
+                task_id = str(st.get("task_id") or "").strip()
                 if status in TERMINAL_TASK_STATUSES:
+                    if task_id:
+                        terminal_task_ids.add(task_id)
                     continue
-                pid = int(st.get("pid") or 0)
+                if status not in ACTIVE_TASK_STATUSES:
+                    continue
+                try:
+                    pid = int(st.get("pid") or 0)
+                except (TypeError, ValueError):
+                    continue
                 if pid <= 0 or (exclude_pid and pid == exclude_pid):
                     continue
-                if pid_alive(pid):
+                if is_live_runner_pid(pid):
                     return True
         except OSError:
             pass
     pool = load_pool()
     for _cid, entry in (pool.get("conversations") or {}).items():
-        if not isinstance(entry, dict) or entry.get("status") != "busy":
-            continue
-        bpid = int(entry.get("busy_pid") or 0)
-        if bpid <= 0 or (exclude_pid and bpid == exclude_pid):
-            continue
-        if pid_alive(bpid):
+        if _is_pool_entry_live_busy(
+            entry, exclude_pid=exclude_pid, terminal_task_ids=terminal_task_ids
+        ):
             return True
     return False
 
@@ -4831,14 +4931,14 @@ def cmd_gc_convs(args) -> int:
     pool_stale_removed: list[dict] = []
     planned_deletes: list[dict] = []
 
+    terminal_task_ids = _collect_terminal_task_ids()
     pool_idle_by_mount: dict[str, list[tuple[int, float, int, str, dict, dict]]] = {}
     for short_cid, (_key, entry) in pool_by_short.items():
         sb = sidebar_by_short.get(short_cid)
         mount_raw = str(entry.get("mount_dir") or "")
         mdir = os.path.realpath(mount_raw) if mount_raw else ""
         full_cid = _full_conv_id(short_cid)
-        bpid = int(entry.get("busy_pid") or 0)
-        is_busy_live = entry.get("status") == "busy" and bpid > 0 and pid_alive(bpid)
+        is_busy_live = _is_pool_entry_live_busy(entry, terminal_task_ids=terminal_task_ids)
         is_reserved = _is_entry_actively_reserved(entry, now)
 
         if sb is None:

@@ -767,6 +767,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
         env["GEMINI_APP_RUN_TASKS_BASE_DIR"] = str(self.root / "_isolated_gemini_tasks")
         # 默认模拟用户活跃（HID 空闲 0s），避免单测受宿主机实时 ioreg 空闲时长影响而偶发触发后台删对话
         env["GEMINI_APP_RUN_HID_IDLE_SEC"] = "0"
+        env.setdefault("GEMINI_APP_RUN_SKIP_PID_CMD_CHECK", "1")
         if extra:
             env.update(extra)
         return env
