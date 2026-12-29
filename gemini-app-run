@@ -2654,6 +2654,8 @@ def cleanup_conv_backup(
     last_outcome: str = "",
     exclude_pid: int = 0,
     enqueue_if_busy: bool = True,
+    wait_in_progress_sec: float = 0.0,
+    wait_poll_sec: float = 1.5,
 ) -> tuple[int, int]:
     """铁律「会话完成后立即清备份」：经 conv-status 确认不在进行中、不在需要注意且无存活任务占用时整删 backup/；否则绝不删并记入待清单。"""
     if not is_backup_cleanup_enabled():
@@ -2666,36 +2668,53 @@ def cleanup_conv_backup(
         remove_pending_backup_cleanups([cid])
         return 0, 0
 
-    live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid or os.getpid())
-    if cid in live_occupied:
-        if enqueue_if_busy:
-            enqueue_pending_backup_cleanup(cid, user_alias=user_alias, reason="live_task", last_outcome=last_outcome)
-            eprint(f"[gemini-app-run] 会话 {cid} 仍有存活任务占用，暂不删 backup/，已记入待清单。")
-        return 0, 0
-
-    pool_data = load_pool()
-    pool_convs = pool_data.get("conversations") if isinstance(pool_data, dict) else {}
-    now = time.time()
-    if isinstance(pool_convs, dict):
-        for k, entry in pool_convs.items():
-            if (
-                isinstance(entry, dict)
-                and _normalize_backup_conv_id(k) == cid
-                and _is_entry_actively_reserved(entry, now)
-            ):
-                if enqueue_if_busy:
-                    enqueue_pending_backup_cleanup(cid, user_alias=user_alias, reason="reserved", last_outcome=last_outcome)
-                    eprint(f"[gemini-app-run] 会话 {cid} 处于有效保留期，暂不删 backup/，已记入待清单。")
-                return 0, 0
-
+    eff_wait = max(0.0, float(wait_in_progress_sec or 0.0))
+    eff_poll = max(0.01, float(wait_poll_sec)) if wait_poll_sec and float(wait_poll_sec) > 0 else 1.5
+    deadline = time.monotonic() + eff_wait
     full_cid = _full_conv_id(cid)
-    ok, cs_data = try_check_conv_status_nonblocking(full_cid)
-    safe, safe_reason = _is_conv_status_safe_to_clean(ok, cs_data)
-    if not safe:
+    waited = False
+    while True:
+        live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid or os.getpid())
+        if cid in live_occupied:
+            if enqueue_if_busy:
+                enqueue_pending_backup_cleanup(cid, user_alias=user_alias, reason="live_task", last_outcome=last_outcome)
+                eprint(f"[gemini-app-run] 会话 {cid} 仍有存活任务占用，暂不删 backup/，已记入待清单。")
+            return 0, 0
+
+        pool_data = load_pool()
+        pool_convs = pool_data.get("conversations") if isinstance(pool_data, dict) else {}
+        now = time.time()
+        if isinstance(pool_convs, dict):
+            for k, entry in pool_convs.items():
+                if (
+                    isinstance(entry, dict)
+                    and _normalize_backup_conv_id(k) == cid
+                    and _is_entry_actively_reserved(entry, now)
+                ):
+                    if enqueue_if_busy:
+                        enqueue_pending_backup_cleanup(cid, user_alias=user_alias, reason="reserved", last_outcome=last_outcome)
+                        eprint(f"[gemini-app-run] 会话 {cid} 处于有效保留期，暂不删 backup/，已记入待清单。")
+                    return 0, 0
+
+        ok, cs_data = try_check_conv_status_nonblocking(full_cid)
+        safe, safe_reason = _is_conv_status_safe_to_clean(ok, cs_data)
+        if safe:
+            break
+        rem = deadline - time.monotonic()
+        if safe_reason == "in_progress" and rem > 0:
+            waited = True
+            time.sleep(min(eff_poll, rem))
+            continue
         if enqueue_if_busy:
             enqueue_pending_backup_cleanup(cid, user_alias=user_alias, reason=safe_reason, last_outcome=last_outcome)
             eprint(f"[gemini-app-run] 会话 {cid} 实时状态={safe_reason}，绝不删 backup/，已记入待清单待后续补清。")
         return 0, 0
+
+    if waited:
+        backup_dirs = _find_conv_backup_dirs(cid, user_alias=user_alias)
+        if not backup_dirs:
+            remove_pending_backup_cleanups([cid])
+            return 0, 0
 
     removed_dirs = 0
     removed_bytes = 0
@@ -2719,7 +2738,12 @@ def cleanup_conv_backup(
     return removed_dirs, removed_bytes
 
 
-def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> tuple[int, int]:
+def drain_pending_backup_cleanups(
+    max_items: int = 10,
+    exclude_pid: int = 0,
+    *,
+    skip_conv_ids: set[str] | None = None,
+) -> tuple[int, int]:
     """补清待清单中的孤儿 backup/ 与池内空闲（未预留/未在跑）会话的 backup/，跳过在跑、已预留及非池侧栏会话。"""
     if not is_backup_cleanup_enabled():
         return 0, 0
@@ -2730,6 +2754,11 @@ def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> 
     if not pending:
         return 0, 0
 
+    skip_short = {
+        _normalize_backup_conv_id(x)
+        for x in (skip_conv_ids or set())
+        if _normalize_backup_conv_id(x)
+    }
     live_occupied = collect_live_occupied_conv_ids(exclude_pid=exclude_pid)
     pool_data = load_pool()
     pool_convs = pool_data.get("conversations") if isinstance(pool_data, dict) else {}
@@ -2747,7 +2776,11 @@ def drain_pending_backup_cleanups(max_items: int = 10, exclude_pid: int = 0) -> 
     total_bytes = 0
     gemini_not_running_seen = False
 
-    items = list(pending.items())[: max(1, int(max_items))]
+    items = [
+        (k, e)
+        for k, e in pending.items()
+        if _normalize_backup_conv_id(str((e.get("conv_id") if isinstance(e, dict) else None) or k)) not in skip_short
+    ][: max(1, int(max_items))]
     for key, entry in items:
         if not isinstance(entry, dict):
             removed_convs.append(key)
@@ -3520,6 +3553,7 @@ def run_auto_lightweight_gc(
     exclude_pid: int = 0,
     max_items: int | None = None,
     protected_conv_ids: set[str] | None = None,
+    skip_conv_ids: set[str] | None = None,
 ) -> dict:
     """
     全自动轻量清理（挂钩于任务结束 / status / pool-status / 派发入口），单次最多处理 max_items 条（默认 10）：
@@ -3766,10 +3800,18 @@ def run_auto_lightweight_gc(
 
     # ── 阶段 B（④ 不在池且不在侧栏的孤儿 backup/ 清理）──────────────────
     if remaining > 0 and is_backup_cleanup_enabled():
+        for raw_skip in (skip_conv_ids or set()):
+            norm_skip = _normalize_backup_conv_id(raw_skip)
+            if norm_skip:
+                handled_short.add(norm_skip)
         if _pending_backup_cleanups_file().is_file():
             pending_bk_before = len((_load_pending_backup_cleanups_unlocked().get("pending") or {}))
             if pending_bk_before > 0:
-                bk_dirs, bk_bytes = drain_pending_backup_cleanups(max_items=remaining, exclude_pid=exclude_pid)
+                bk_dirs, bk_bytes = drain_pending_backup_cleanups(
+                    max_items=remaining,
+                    exclude_pid=exclude_pid,
+                    skip_conv_ids=skip_conv_ids,
+                )
                 consumed = min(pending_bk_before, remaining)
                 remaining = max(0, remaining - consumed)
                 stats["processed"] += consumed
@@ -6914,18 +6956,24 @@ def cmd_run(args) -> int:
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
         cleanup_target_cid = active_conv_id or leased_conv_id
+        gc_skip_cids: set[str] | None = None
         if cleanup_target_cid:
-            cleanup_conv_backup(
+            bk_rm_dirs, bk_rm_bytes = cleanup_conv_backup(
                 cleanup_target_cid,
                 user_alias=active_user_alias,
                 last_outcome=lease_last_outcome,
                 exclude_pid=my_pid,
+                wait_in_progress_sec=20.0 if lease_last_outcome == "done" else 0.0,
+                wait_poll_sec=min(1.5, max(0.2, poll_sec)),
             )
+            if (bk_rm_dirs, bk_rm_bytes) == (0, 0):
+                gc_skip_cids = {cleanup_target_cid}
         run_auto_lightweight_gc(
             trigger="task_end_finally",
             mount_dir=str(actual_mount or mount_dir or project_dir),
             user_alias=active_user_alias,
             exclude_pid=my_pid,
+            skip_conv_ids=gc_skip_cids,
         )
 
 
