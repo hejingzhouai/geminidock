@@ -1120,6 +1120,24 @@ function run(argv) {
         logs = self._read_logs()
         self.assertEqual(len(logs), 2, f"应先遇到全忙再重试成功：{logs}")
 
+    def test_status_all_prints_conv_id_for_followup(self):
+        """README/SKILL 约定用 `status --all` 拿 conv_id 追问：运行中与已结束的任务都必须显示会话 ID。"""
+        done_cid, running_cid = "sidebar.conversation.c_done001", "sidebar.conversation.c_running001"
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_CONV_ID": done_cid})
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.5", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        done_file = next((self.state_dir / "tasks").glob("*.json"))
+        st = json.loads(done_file.read_text(encoding="utf-8"))
+        st.update(task_id="t-running", status="running", pid=os.getpid(), conv_id=running_cid)
+        done_file.with_name(f"t-running-{os.getpid()}.json").write_text(json.dumps(st), encoding="utf-8")
+
+        out = subprocess.run([str(CLI_BIN), "status", "--all"], env=env, capture_output=True, text=True, check=True).stdout
+        self.assertIn(done_cid, out)
+        self.assertIn(running_cid, out)
+
     def test_prepare_pool_and_pool_status_cli(self):
         """prepare-pool 预建槽位写入 conv_pool.json，pool-status 正确展示。"""
         env = self._base_env(connected=[self.parent_a])

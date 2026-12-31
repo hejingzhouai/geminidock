@@ -2482,6 +2482,8 @@ def cmd_status(args) -> int:
                 f"已跑={elapsed} 超时={st.get('timeout_min')}分钟"
             )
             print(f"    目录: {st.get('dir')} (挂载={st.get('mount_dir') or st.get('dir')})")
+            if st.get("conv_id"):
+                print(f"    会话: {st['conv_id']}")
             print(f"    结果: {st.get('result_path')} ({'已完成' if done_flag else detail})")
     else:
         print("当前没有正在运行的任务。")
@@ -2492,10 +2494,11 @@ def cmd_status(args) -> int:
         for st in show_recent:
             elapsed = st.get("elapsed_sec")
             dur = fmt_duration(elapsed) if elapsed is not None else "-"
+            conv = f" 会话={st['conv_id']}" if st.get("conv_id") else ""
             extra = f" 原因={st['error']}" if st.get("error") else ""
             print(
                 f"  - [{st.get('task_id')}] 状态={st.get('status')} 耗时={dur} "
-                f"目录={st.get('dir')}{extra}"
+                f"目录={st.get('dir')}{conv}{extra}"
             )
     return 0
 
