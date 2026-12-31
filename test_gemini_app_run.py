@@ -318,7 +318,7 @@ if cmd == "conv-status":
     seq_raw = os.environ.get("FAKE_CONV_STATUS_SEQ", "")
     seq = json.loads(seq_raw) if seq_raw else ["idle"]
     state_tok = by_id.get(cid, seq[min(cnt - 1, len(seq) - 1)])
-    conv_found = state_tok != "not_found"
+    conv_found = state_tok not in ("not_found", "unreadable")
     scrolled = state_tok == "scrolled_idle"
     scroll_before = float(os.environ.get("FAKE_SCROLL_BEFORE", "0.12"))
     scroll_after = scroll_before
@@ -368,6 +368,8 @@ if cmd == "conv-status":
         "sidebar_scroll_before": scroll_before,
         "sidebar_scroll_after": scroll_after,
     }
+    if state_tok == "unreadable":
+        conv_status_payload["message"] = "未能读取 Gemini 主窗口或侧边栏"
     conv_status_extra_raw = os.environ.get("FAKE_CONV_STATUS_EXTRA_JSON", "")
     if conv_status_extra_raw:
         conv_status_payload.update(json.loads(conv_status_extra_raw))
@@ -1624,6 +1626,26 @@ function run(argv) {
         self.assertEqual(st.get("app_state"), "lost")
         self.assertTrue(bool(st.get("app_state_lost_at")))
 
+    def test_unreadable_window_is_not_counted_as_lost_conversation(self):
+        """锁屏或主窗口关闭时读不到侧边栏，不算会话丢失；读得到之后重新计时，不能一次没找到就判 lost。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_locked001",
+                "FAKE_SKIP_INITIAL_RESULT": "1",
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["not_found"] + ["unreadable"] * 4 + ["not_found", "busy_and_done"]),
+                "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+                "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+                "GEMINI_APP_RUN_CONV_LOST_SEC": "0.35",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.5", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertNotIn("app_state=lost", p.stderr)
+
     def test_in_progress_writes_alive_heartbeat_and_app_state_fields(self):
         """conv-status 返回 in_progress=true 时刷新任务目录 .alive 心跳并写入 app_state/continue_count/app_checked_at；完成后切为 done。"""
         env = self._base_env(
@@ -2236,6 +2258,35 @@ function run(argv) {
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual(st.get("dispatch_mode"), "followup")
         self.assertEqual(st.get("conv_id"), cid)
+
+    def test_followup_with_unreadable_window_is_left_to_continue_conv(self):
+        """息屏、锁屏或主窗口关闭时读不到侧边栏：追问须交给 continue-conv 判断，不得直接误报「会话未找到」退 18。"""
+        cid = "sidebar.conversation.c_fuasleep001"
+        cases = {
+            "唤醒后正常发送": ({"FAKE_CONTINUE_DONE_ON_CALL": "1"}, 0, ""),
+            "仍读不到窗口": ({"FAKE_CONTINUE_FAIL_JSON": json.dumps({"code": 11, "error": "未能读取主窗口，无法续跑"})}, 11, "未能读取主窗口，无法续跑，请解锁屏幕或打开 Gemini 主窗口后重试"),
+            "唤醒后真的没有": (
+                {"FAKE_CONTINUE_FAIL_JSON": json.dumps({"code": 13, "error": "防串话护栏拦截：未找到会话", "conv_found": False})},
+                18, f"原会话 {cid} 未找到",
+            ),
+        }
+        for name, (extra, want_code, want_err) in cases.items():
+            with self.subTest(name):
+                env = self._base_env(
+                    connected=[self.parent_a],
+                    extra={
+                        "FAKE_CONV_STATUS_SEQ": json.dumps(["unreadable"]),
+                        "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
+                        **extra,
+                    },
+                )
+                p = subprocess.run(
+                    [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--conv-id", cid, "--timeout", "1", "--poll", "0.2"],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(p.returncode, want_code, (p.stdout, p.stderr))
+                self.assertIn(want_err, p.stderr)
+        self.assertEqual([r["conv_id"] for r in self._read_logs() if r["cmd"] == "continue-conv"], [cid] * len(cases))
 
     def test_followup_unhealthy_conv_rejected(self):
         """目标会话处于需要注意 / 在跑 / 找不到时，conv-health 与 --conv-id 均拒绝并提示改用新派。"""

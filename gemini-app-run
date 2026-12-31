@@ -2700,6 +2700,10 @@ def cmd_run(args) -> int:
                     if waited_signature is not None:
                         health_timeout = min(health_timeout, max(MIN_HELPER_CALL_TIMEOUT_SEC, ready_deadline - time.monotonic()))
                     healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool, health_timeout)
+                    if h_data.get("ok") and not h_data.get("conv_found") and "未能读取" in str(h_data.get("message") or ""):
+                        # 锁屏、息屏、主窗口关闭时只是看不到侧边栏，不代表会话丢失（与派发预检同一句文案）：
+                        # 交给 continue-conv 判断，它在息屏或免密锁屏时会先唤醒屏幕；仍读不到时，由它按 11 报出真实原因
+                        healthy = True
                     entry = pool.get("conversations", {}).get(target_conv_id) or {}
                     lease_signature = (entry.get("last_used_ts"), entry.get("turns"))
                     if waited_signature is not None and lease_signature != waited_signature:
@@ -2781,6 +2785,10 @@ def cmd_run(args) -> int:
                                 elif c_resp.get("in_progress"):
                                     code = EXIT_CODE_CONV_UNHEALTHY
                                     err_f = f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派"
+                                elif c_code == 13 and c_resp.get("conv_found") is False:
+                                    # 唤醒后看得到侧边栏，但真的没有这个会话
+                                    code = EXIT_CODE_CONV_UNHEALTHY
+                                    err_f = f"原会话 {target_conv_id} 未找到或不可用，无法追问，请改用新派"
                                 else:
                                     code = c_code if c_code != 0 else EXIT_CODE_CONV_UNHEALTHY
                                     raw_err = str(c_resp.get("error") or c_resp.get("message") or "同一对话追问失败")
@@ -2790,7 +2798,8 @@ def cmd_run(args) -> int:
                                             entry["last_done"] = False
                                             entry["last_outcome"] = "mount_mismatch"
                                             save_pool(pool)
-                                    err_f = f"{raw_err}，请改用新派"
+                                    advice = "请解锁屏幕或打开 Gemini 主窗口后重试" if "未能读取" in raw_err else "请改用新派"
+                                    err_f = f"{raw_err}，{advice}"
                                 resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
                                 resp.update(extract_ax_lock_diagnostics(c_resp))
             if not retry_ready or time.time() >= dispatch_deadline_ts:
@@ -3360,9 +3369,12 @@ def cmd_run(args) -> int:
                     state.pop("needs_attention_since", None)
                     state["app_checked_at"] = checked_iso
                     state["continue_count"] = continue_count
-                    if conv_not_found_since is None:
+                    if "未能读取" in str(chk_data.get("message") or ""):
+                        # 锁屏、主窗口关闭时只是暂时看不到侧边栏，不代表会话丢失（与派发预检同一句文案），读得到之后重新计时
+                        conv_not_found_since = None
+                    elif conv_not_found_since is None:
                         conv_not_found_since = now
-                    no_found_sec = now - conv_not_found_since
+                    no_found_sec = now - (conv_not_found_since or now)
                     idle_dir_sec = now - latest_file_activity
                     if no_found_sec >= conv_lost_threshold_sec and idle_dir_sec >= conv_lost_threshold_sec:
                         state["app_state"] = "lost"
