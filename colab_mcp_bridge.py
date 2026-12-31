@@ -467,6 +467,8 @@ def _validate_env_map(env_map: Any) -> tuple[list[str], str | None]:
         ks = str(k).strip()
         if not ks or not _ENV_KEY_RE.match(ks):
             return [], f"非法环境变量名：{k!r}（仅允许字母、数字与下划线，且不能以数字开头）。"
+        if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+            return [], f"环境变量 {ks} 的值必须是字符串或数字。"
         vs = str(v)
         if "\x00" in vs:
             return [], f"环境变量 {ks} 的值包含非法空字节。"
@@ -1152,7 +1154,9 @@ class ColabMCPBridge:
                 if not isinstance(script_args, list):
                     return {"isError": True, "content": [{"type": "text", "text": "参数 script_args 必须是字符串数组。"}]}
                 for x in script_args:
-                    xs = str(x)
+                    if not isinstance(x, str):
+                        return {"isError": True, "content": [{"type": "text", "text": "参数 script_args 的每一项都必须是字符串。"}]}
+                    xs = x
                     if "\x00" in xs:
                         return {"isError": True, "content": [{"type": "text", "text": "参数 script_args 包含非法空字节。"}]}
                     subargs.append(xs)
@@ -1295,7 +1299,9 @@ class ColabMCPBridge:
                 return {"isError": True, "content": [{"type": "text", "text": "install 必须提供非空 packages 列表。"}]}
             clean_pkgs: list[str] = []
             for p in pkgs:
-                ps = str(p).strip()
+                if not isinstance(p, str):
+                    return {"isError": True, "content": [{"type": "text", "text": "参数 packages 的每一项都必须是字符串。"}]}
+                ps = p.strip()
                 if not ps:
                     continue
                 p_err = _validate_cli_value(ps, "packages")

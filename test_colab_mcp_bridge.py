@@ -631,10 +631,27 @@ class TestColabMCPBridge(unittest.TestCase):
                 ("colab_file_op", {"session": "gpu1", "action": "install", "packages": ["--index-url=http://127.0.0.1"]}),
                 ("colab_file_op", {"session": "gpu1", "action": "rm", "remote_path": "-rf"}),
                 ("colab_gpu_run", {"code": "print(1)", "env": {"BAD=KEY": "1"}}),
+                # 非字符串值不能被 str() 静默变成 "None"/"True" 传给远端
+                ("colab_gpu_run", {"code": "print(1)", "env": {"FOO": None}}),
+                ("colab_gpu_run", {"code": "print(1)", "env": {"FOO": True}}),
+                ("colab_gpu_run", {"code": "print(1)", "script_args": [None]}),
+                ("colab_file_op", {"session": "gpu1", "action": "install", "packages": [None]}),
+                ("colab_file_op", {"session": "gpu1", "action": "install", "packages": [123]}),
+                ("colab_session_exec", {"session": "gpu1", "code": "print(1)", "env": {"FOO": None}}),
             ]
             for idx, (tool_name, tool_args) in enumerate(bad_calls, start=4):
                 resp = client.rpc(idx, "tools/call", {"name": tool_name, "arguments": tool_args})
                 self.assertTrue(resp["result"]["isError"], (tool_name, tool_args, resp))
+
+            # env schema 只声明 object，数字值此前可用，继续接受
+            numeric_env = client.rpc(
+                99,
+                "tools/call",
+                {"name": "colab_gpu_run", "arguments": {"code": "print(1)", "env": {"OMP_NUM_THREADS": 4}}},
+            )
+            self.assertFalse(numeric_env["result"]["isError"], numeric_env)
+            numeric_inner = json.loads(json.loads(numeric_env["result"]["content"][0]["text"])["stdout"])
+            self.assertIn("OMP_NUM_THREADS=4", numeric_inner["args"])
         finally:
             client.close()
 
