@@ -38,6 +38,8 @@ let kMenuCloseWaitSec: Double = 3.0 // 依据: 显式建槽路径点选或取消
 let kMainWindowMinHeight: CGFloat = 200 // 依据: 过滤迷你对话/工具浮层窗口; 实测: 主窗口高度 882-893px; 未验证: 极小缩放窗口
 let kAppLaunchTimeoutSec: Double = 15.0 // 依据: 冷启动 Gemini.app 预留; 实测: 已运行时 0s; 未验证: 冷机首次启动耗时
 let kWindowAppearTimeoutSec: Double = 5.0 // 依据: 无主窗口时后台重建主窗口等待上限; 实测: 已有窗口 0s; 未验证: 关窗重建极限耗时
+let kLaunchTakesFrontWaitSec: Double = 3.0 // 依据: 冷启动后等 Gemini 自己跳到最前的上限，等到后立即还回; 实测: 启动后 0.3s 内; 未验证: 较慢的 Mac，因此多留余量
+let kNewWindowTakesFrontWaitSec: Double = 1.0 // 依据: 新开主窗口后等 Gemini 自己跳到最前的上限，等到后立即还回; 实测: 窗口出现后 0-0.7s; 未验证: 高负载上限
 let kModeSwitchTimeoutSec: Double = 4.0 // 依据: 新建对话与切任务模式等待 AX 树刷新; 实测: 0.25-0.35s 完成; 未验证: 慢网/高负载上限
 let kSendEnableTimeoutSec: Double = 3.0 // 依据: AXValue 写入后等待 send_button 启用; 实测: 0.2-0.3s 启用; 未验证: 超长提示词场景
 let kSubmitVerifyHalfTimeoutSec: Double = 2.5 // 依据: 首次按发送后确认已提交,超时后台重试一次(总 5s); 实测: 0.5-0.8s 出现 stop_button 且输入框清空; 未验证: 网络抖动场景
@@ -490,11 +492,27 @@ func ensureGeminiRunning() -> NSRunningApplication? {
         return app
     }
     guard FileManager.default.fileExists(atPath: kGeminiAppPath) else { return nil }
+    let previousApp = NSWorkspace.shared.frontmostApplication
     // -g 后台启动不激活，-j 隐藏启动不弹出窗口
     _ = runProcess("/usr/bin/open", ["-g", "-j", "-a", kGeminiAppPath])
     _ = waitUntil(timeoutSec: kAppLaunchTimeoutSec, intervalMs: 250) { getGeminiApp() != nil }
+    if let app = getGeminiApp() {
+        returnFrontIfGeminiTookIt(app, previousApp: previousApp, hideGemini: true, waitSec: kLaunchTakesFrontWaitSec)
+    }
     usleep(800_000) // 依据: 冷启动后等待 AX 树初始化; 未验证: 极慢冷启是否需更久
     return getGeminiApp()
+}
+
+/// Gemini 启动或新开主窗口时会自己跳到最前，`open -g -j` 拦不住；只最小化窗口的话，键盘焦点仍留在 Gemini。
+/// 等它跳出来后，把前台还给用户原来在用的应用；用户本来就在用 Gemini 时不动。
+func returnFrontIfGeminiTookIt(_ app: NSRunningApplication, previousApp: NSRunningApplication?, hideGemini: Bool, waitSec: Double) {
+    guard let prev = previousApp, prev.bundleIdentifier != kGeminiBundleID else { return }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    guard waitUntil(timeoutSec: waitSec, intervalMs: 50, { axBool(axApp, kAXFrontmostAttribute) == true }) else { return }
+    if hideGemini {
+        _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+    }
+    _ = restorePreviousNonGeminiApp(prev, geminiPID: app.processIdentifier)
 }
 
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
@@ -1157,6 +1175,11 @@ func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -
 
     // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
     let wasHidden = app.isHidden
+    let previousApp = NSWorkspace.shared.frontmostApplication
+    defer {
+        // 没建成窗口时 Gemini 也可能已经跳到最前，所以放在 defer
+        returnFrontIfGeminiTookIt(app, previousApp: previousApp, hideGemini: wasHidden, waitSec: kNewWindowTakesFrontWaitSec)
+    }
     var created = false
     if let mb = asAXUIElement(axAttr(axApp, kAXMenuBarAttribute)) {
         let openTitles = Set(["打开应用", "Open App", "Open Gemini"])

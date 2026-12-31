@@ -1293,6 +1293,31 @@ function run(argv) {
             self.assertEqual(entry["status"], "idle")
             self.assertEqual(entry["busy_pid"], 0)
 
+    def test_front_app_is_returned_after_launch_and_new_window(self):
+        """Gemini 冷启动或新开主窗口会自己跳到最前：两条路径都要先记下用户在用的应用，再把前台还回去。"""
+        code = "\n".join(re.sub(r"//.*", "", ln) for ln in HELPER_SRC.read_text(encoding="utf-8").splitlines())
+
+        def body_of(name: str) -> str:
+            m = re.search(rf"^func {name}\b.*?^\}}$", code, re.DOTALL | re.MULTILINE)
+            self.assertIsNotNone(m, f"缺少函数 {name}")
+            return m.group(0)
+
+        launch = body_of("ensureGeminiRunning")
+        self.assertIn("returnFrontIfGeminiTookIt(app, previousApp: previousApp, hideGemini: true", launch, "冷启动后要把前台还给用户")
+        saved = launch.index("NSWorkspace.shared.frontmostApplication")
+        opened = launch.index('["-g", "-j", "-a", kGeminiAppPath]')
+        self.assertTrue(saved < opened < launch.index("returnFrontIfGeminiTookIt("), "先记下用户在用的应用，打开 Gemini 之后再还")
+
+        window = body_of("ensureMainWindowDetailed")
+        m = re.search(r"let previousApp = NSWorkspace\.shared\.frontmostApplication\s*defer \{\s*returnFrontIfGeminiTookIt\([^\n]*hideGemini: wasHidden", window)
+        self.assertIsNotNone(m, "重开主窗口后（没建成也一样）要把前台还给用户")
+        self.assertLess(m.end(), window.index("axPress(openItem)"), "defer 要放在打开 Gemini 之前，后面每条返回路径才都会执行")
+
+        body = body_of("returnFrontIfGeminiTookIt")
+        self.assertIn("prev.bundleIdentifier != kGeminiBundleID", body, "用户本来就在用 Gemini 时不能动")
+        waited = body.index("kAXFrontmostAttribute")
+        self.assertLess(waited, body.index("restorePreviousNonGeminiApp("), "要等 Gemini 跳出来之后再还，还早了会被它再抢一次")
+
     def test_desktop_restore_plan_and_state_recording(self):
         """原生 gemini-ax-helper plan-desktop-restore 覆盖 4 种 Gemini 窗口原态与原非 Gemini 焦点恢复，且 CLI 任务状态文件完整记录。"""
         self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
