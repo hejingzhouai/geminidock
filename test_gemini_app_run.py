@@ -4329,6 +4329,29 @@ function run(argv) {
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertIn("原地运行", p.stdout)
 
+    def test_install_sh_add_path_ignores_commented_rc_line(self):
+        """--add-path：.zshrc 里只有被注释的 .local/bin（oh-my-zsh 默认模板）时仍要写入 PATH，重复运行不重复写。"""
+        kit, fake_app, fake_home = self.root / "kit", self.root / "Gemini.app", self.root / "home"
+        for d in (kit, fake_app, fake_home):
+            d.mkdir()
+        # CI 机器没有 Gemini.app，把检查路径换成临时目录；--no-compile 复用占位 helper，不真的编译
+        script = (WORK_DIR / "install.sh").read_text(encoding="utf-8").replace("/Applications/Gemini.app", str(fake_app))
+        (kit / "install.sh").write_text(script, encoding="utf-8")
+        for name in ("gemini-app-run", "gemini-ax-helper"):
+            (kit / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        rc = fake_home / ".zshrc"
+        rc.write_text("# export PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH\n", encoding="utf-8")
+        env = dict(os.environ, HOME=str(fake_home), SHELL="/bin/zsh", PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+        env.pop("GEMINIDOCK_DIR", None)
+        env.pop("GEMINI_APP_KIT_DIR", None)
+        for _ in range(2):
+            p = subprocess.run(
+                ["bash", str(kit / "install.sh"), "--add-path", "--skip-check", "--no-compile"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(rc.read_text(encoding="utf-8").count('\nexport PATH="$HOME/.local/bin:$PATH"\n'), 1)
+
     def test_native_helper_model_selection_exact_match_and_english_labels(self):
         """切模型：可解析英文「Choose model」；优先完全一致，不把 "Neon High" 当成 "Neon"；找不到时切回原模型；读不到或切不动时及时停止。"""
         self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")

@@ -303,7 +303,8 @@ else
     fi
     if [[ "$ADD_PATH" -eq 1 ]]; then
       mkdir -p "$(dirname "$SHELL_RC")"
-      if ! grep -Fq "$BIN_DIR" "$SHELL_RC" 2>/dev/null && ! grep -Fq '.local/bin' "$SHELL_RC" 2>/dev/null; then
+      # 只认没被注释的行：oh-my-zsh 默认 .zshrc 自带一行注释掉的 .local/bin 示例，并没有真正加入 PATH
+      if ! grep -Eq '^[[:space:]]*[^#[:space:]].*\.local/bin' "$SHELL_RC" 2>/dev/null; then
         printf '\n# GeminiDock\n%s\n' "$PATH_LINE" >> "$SHELL_RC"
         echo "✓ 已将 ~/.local/bin 写入 ${SHELL_RC}（重启终端或执行 source ${SHELL_RC} 生效）"
       fi
