@@ -4799,6 +4799,7 @@ if cmd == "rename-conv" {
         ))
     }
 
+    let windowsBefore = asAXUIElementArray(axAttr(axApp, kAXWindowsAttribute))
     let pressRenameErr = axPress(renameItem)
     if pressRenameErr != .success {
         _ = axCancel(menu)
@@ -4821,6 +4822,8 @@ if cmd == "rename-conv" {
             return sheet
         }
         for win in asAXUIElementArray(axAttr(axApp, kAXWindowsAttribute)) {
+            // 点「重命名」之前就开着的窗口不是改名弹窗；设置窗口也是 AXDialog，还带一个搜索框
+            if windowsBefore.contains(where: { CFEqual($0, win) }) { continue }
             let sub = axString(win, kAXSubroleAttribute)
             let role = axString(win, kAXRoleAttribute)
             if sub == "AXDialog" || sub == "AXSystemDialog" || role == "AXSheet" || role == "AXDialog" {

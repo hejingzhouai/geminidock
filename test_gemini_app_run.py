@@ -3423,6 +3423,18 @@ function run(argv) {
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout).get("tool_allowed"), "matched", btn_id)
 
+    def test_ax_helper_rename_ignores_windows_already_open(self):
+        """点「重命名」前就开着的窗口（如设置窗口）不能当成改名弹窗，否则标题会写进设置的搜索框，还误报改名成功。"""
+        code = "\n".join(re.sub(r"//.*", "", ln) for ln in HELPER_SRC.read_text(encoding="utf-8").splitlines())
+        block = code[code.index('if cmd == "rename-conv" {'):]
+        self.assertIn("let windowsBefore =", block)
+        self.assertLess(block.index("let windowsBefore ="), block.index("axPress(renameItem)"))
+        finder = block[block.index("func findRenameSheetOrDialog()"):block.index("func dismissRenameDialogIfPresent()")]
+        by_window = finder[finder.index("kAXWindowsAttribute"):]
+        skip = "if windowsBefore.contains(where: { CFEqual($0, win) }) { continue }"
+        self.assertIn(skip, by_window)
+        self.assertLess(by_window.index(skip), by_window.index("return win"))
+
     def test_ax_helper_rename_context_menu_real_fixture(self):
         """基于真机 AXCell/AXMenu 夹具：同格内同 conv_id 菜单（即使 frame=0）可命中，且拒绝误命中其他会话的隐藏菜单。"""
         helper_bin = HELPER_BIN
