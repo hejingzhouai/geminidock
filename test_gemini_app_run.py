@@ -3398,6 +3398,38 @@ function run(argv) {
                 f"常量 {name} 缺少「依据:」注释",
             )
 
+    def test_ax_helper_sidebar_state_ignores_words_in_title(self):
+        """侧栏标签是「标题, 状态」：标题里带 running / 进行中 / 需要注意 的空闲会话，不能当成在跑或待确认。"""
+        self.assertTrue(HELPER_BIN.is_file(), f"缺少编译后的 {HELPER_BIN}")
+        # 标签 -> (in_progress, needs_attention)
+        cases = {
+            "Fix long-running job": (False, False),
+            "Fix long-running job, Ready": (False, False),
+            "Fix login, running slow, Ready": (False, False),
+            "Find code that needs attention, Pinned": (False, False),
+            "整理正在运行的服务, Ready": (False, False),
+            "“修复登录，正在处理超时”，准备就绪": (False, False),
+            "“订单进行中状态修复”，准备就绪": (False, False),
+            "Fix long-running job, In progress": (True, False),
+            "Fix login bug, In progress, Pinned": (True, False),
+            "Fix login bug, Running": (True, False),
+            "任务，进行中": (True, False),
+            "“修复登录”，进行中，已固定": (True, False),
+            "任务，正在运行": (True, False),
+            "In progress": (True, False),
+            "Fix login bug, Needs attention": (False, True),
+            "“订单进行中状态修复”，需要注意": (False, True),
+            "需要注意": (False, True),
+        }
+        for desc, want in cases.items():
+            with self.subTest(desc=desc):
+                p = subprocess.run(
+                    [str(HELPER_BIN), "self-test-sidebar-state", desc], capture_output=True, text=True, timeout=5
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+                d = json.loads(p.stdout)
+                self.assertEqual((d.get("in_progress"), d.get("needs_attention")), want)
+
     def test_ax_helper_allow_button_shortcut_suffix(self):
         """ax_helper 允许按钮支持「允许/Allow」带快捷键后缀，且拒绝无关后缀。"""
         helper_bin = HELPER_BIN

@@ -1409,20 +1409,17 @@ func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
     return false
 }
 
+/// 侧栏条目的标签是「标题, 状态」，置顶时还会多一段「已固定」。状态是逗号隔开的完整一段，标题里出现同样字眼不算
+func sidebarItemHasState(_ desc: String, _ states: String) -> Bool {
+    return desc.range(of: "(?:^|[,，])\\s*(?:\(states))\\s*(?:[,，]|$)", options: [.regularExpression, .caseInsensitive]) != nil
+}
+
 func isSidebarItemNeedsAttention(_ desc: String) -> Bool {
-    let lower = desc.lowercased()
-    return desc.contains("需要注意") || lower.contains("needs attention")
+    return sidebarItemHasState(desc, "需要注意|needs attention")
 }
 
 func isSidebarItemBusy(_ desc: String) -> Bool {
-    let lower = desc.lowercased()
-    if desc.contains("进行中") || desc.contains("正在") {
-        return true
-    }
-    if lower.contains("in progress") || lower.contains("running") {
-        return true
-    }
-    return false
+    return sidebarItemHasState(desc, "进行中|正在运行|in progress|running")
 }
 
 func isSidebarItemBusyOrNeedsAttention(_ desc: String) -> Bool {
@@ -2816,6 +2813,16 @@ if cmd == "self-test-allow-button" {
         code: 0,
         message: matched ? "matched" : "not_matched",
         tool_allowed: matched ? "matched" : nil
+    ))
+}
+
+if cmd == "self-test-sidebar-state" {
+    let desc = args.count >= 2 ? args[1] : ""
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        in_progress: isSidebarItemBusy(desc),
+        needs_attention: isSidebarItemNeedsAttention(desc)
     ))
 }
 
