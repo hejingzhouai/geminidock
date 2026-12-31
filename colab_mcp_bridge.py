@@ -467,9 +467,9 @@ def _validate_env_map(env_map: Any) -> tuple[list[str], str | None]:
         ks = str(k).strip()
         if not ks or not _ENV_KEY_RE.match(ks):
             return [], f"非法环境变量名：{k!r}（仅允许字母、数字与下划线，且不能以数字开头）。"
-        if not isinstance(v, str):
-            return [], f"环境变量 {ks} 的值必须是字符串。"
-        vs = v
+        if isinstance(v, bool) or not isinstance(v, (str, int, float)):
+            return [], f"环境变量 {ks} 的值必须是字符串或数字。"
+        vs = str(v)
         if "\x00" in vs:
             return [], f"环境变量 {ks} 的值包含非法空字节。"
         out.extend(["--env", f"{ks}={vs}"])
