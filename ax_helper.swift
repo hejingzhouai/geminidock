@@ -1357,18 +1357,18 @@ func findContentContainer(_ mw: AXUIElement) -> AXUIElement? {
 func listSidebarConversations(_ mw: AXUIElement) -> [SidebarConvItem] {
     let root = findSidebarContainer(mw) ?? mw
     let depthLimit = (root === mw) ? 16 : 12
-    var buttons: [AXUIElement] = []
-    axFindAll(root, maxDepth: depthLimit, pred: { el in
-        axString(el, kAXRoleAttribute) == "AXButton" &&
-        axString(el, "AXIdentifier").hasPrefix("sidebar.conversation.")
-    }, out: &buttons)
-    return buttons.map { btn in
-        SidebarConvItem(
-            id: axString(btn, "AXIdentifier"),
-            desc: axString(btn, kAXDescriptionAttribute),
-            element: btn
-        )
-    }
+    var items: [SidebarConvItem] = []
+    // 没露出来的行只在遍历到它时才有内容，继续往下走就被回收，事后再读编号和标题都是空的，所以要当场读完。
+    // 回收后 element 也不能再用，要操作时按编号重新找。
+    _ = axFind(root, maxDepth: depthLimit, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let id = axString(el, "AXIdentifier")
+        if id.hasPrefix("sidebar.conversation.") {
+            items.append(SidebarConvItem(id: id, desc: axString(el, kAXDescriptionAttribute), element: el))
+        }
+        return false
+    })
+    return items
 }
 
 func findSidebarConversationById(_ mw: AXUIElement, convId: String) -> SidebarConvItem? {
@@ -1799,6 +1799,8 @@ func selectReusableMountedConversation(
         if excludedConvIds.contains(it.id) {
             continue
         }
+        // 未登记的只试露出来的行（没露出来的再读一次是空的），免得逐个点开用户的其他对话
+        if axString(it.element, "AXIdentifier") != it.id { continue }
         if isSidebarItemBusyOrNeedsAttention(it.desc) {
             skippedBusy += 1
             continue

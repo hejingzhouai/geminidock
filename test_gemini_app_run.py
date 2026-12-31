@@ -4806,6 +4806,26 @@ function run(argv) {
         self.assertIn("func asAXValue(", code_only)
         self.assertNotIn("as? [AXUIElement]", code_only, "禁止绕过 CFGetTypeID 的 [AXUIElement] 直接数组转型")
 
+    def test_sidebar_rows_are_read_while_walking(self):
+        """侧边栏里没露出来的行，遍历过去就被回收，之后再读编号和标题都是空的：必须在遍历到它时当场读完。"""
+        code = "\n".join(re.sub(r"//.*", "", ln) for ln in HELPER_SRC.read_text(encoding="utf-8").splitlines())
+
+        def func_body(name: str) -> str:
+            m = re.search(rf"^func {name}\b.*?^\}}$", code, re.DOTALL | re.MULTILINE)
+            self.assertIsNotNone(m, f"缺少函数 {name}")
+            return m.group(0)
+
+        body = func_body("listSidebarConversations")
+        walk = body[body.index("pred: {"):body.index("\n    })")]
+        for attr in ('"AXIdentifier"', "kAXDescriptionAttribute"):
+            self.assertIn(attr, walk, "编号和标题要在遍历的闭包里读")
+            self.assertEqual(body.count(attr), 1, "遍历完不能再读一次")
+        self.assertRegex(
+            func_body("selectReusableMountedConversation"),
+            r'if axString\(it\.element, "AXIdentifier"\) != it\.id \{ continue \}\s*if isSidebarItemBusyOrNeedsAttention',
+            "未登记的会话只能试露出来的行，不能逐个点开用户的其他对话",
+        )
+
     def test_ax_helper_dispatch_selects_model_before_send_in_both_branches(self):
         """源码静态护栏：dispatch 的复用与新建两个分支都必须先切到 --model 指定的模型，切不到就返回 14，不发送。"""
         src = HELPER_SRC.read_text(encoding="utf-8")
