@@ -631,6 +631,12 @@ class TestColabMCPBridge(unittest.TestCase):
                 ("colab_file_op", {"session": "gpu1", "action": "install", "packages": ["--index-url=http://127.0.0.1"]}),
                 ("colab_file_op", {"session": "gpu1", "action": "rm", "remote_path": "-rf"}),
                 ("colab_gpu_run", {"code": "print(1)", "env": {"BAD=KEY": "1"}}),
+                # 非字符串值不能被 str() 静默变成 "None"/"True" 传给远端
+                ("colab_gpu_run", {"code": "print(1)", "env": {"FOO": None}}),
+                ("colab_gpu_run", {"code": "print(1)", "env": {"FOO": True}}),
+                ("colab_gpu_run", {"code": "print(1)", "script_args": [None]}),
+                ("colab_file_op", {"session": "gpu1", "action": "install", "packages": [None]}),
+                ("colab_file_op", {"session": "gpu1", "action": "install", "packages": [123]}),
             ]
             for idx, (tool_name, tool_args) in enumerate(bad_calls, start=4):
                 resp = client.rpc(idx, "tools/call", {"name": tool_name, "arguments": tool_args})
