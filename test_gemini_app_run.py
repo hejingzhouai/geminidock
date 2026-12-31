@@ -3309,11 +3309,11 @@ function run(argv) {
         try:
             for dur in (25.0, 26.0, 24.0, 28.0, 25.0):
                 mod.record_helper_metric("conv-status", dur, ok=True, timeout=False, code=0)
-            (self.state_dir / "tasks" / "task-1.json").write_text(
-                json.dumps({"project_dir": str(self.child_a)}), encoding="utf-8"
+            (self.state_dir / "tasks" / f"task-1-{os.getpid()}.json").write_text(
+                json.dumps({"dir": str(self.child_a)}), encoding="utf-8"
             )
-            (self.state_dir / "tasks" / "task-2.json").write_text(
-                json.dumps({"project_dir": str(self.child_a)}), encoding="utf-8"
+            (self.state_dir / "tasks" / f"task-2-{os.getpid()}.json").write_text(
+                json.dumps({"dir": str(self.child_a)}), encoding="utf-8"
             )
             pool = {
                 "conversations": {
@@ -3334,6 +3334,10 @@ function run(argv) {
             self.assertEqual(info["resumed_count"], 2)
             self.assertEqual(info["total_busy"], 2)
             self.assertEqual(sorted(c[0] for c in resumed_calls), ["conv-b1", "conv-b2"])
+            # 任务在已连接父目录的子目录里：续跑提示必须指向子目录下真实的任务书，而不是父目录
+            rel_dir = os.path.relpath(self.child_a, self.parent_a)
+            for (_cid, _mdir, prompt), task_id in zip(sorted(resumed_calls), ("task-1", "task-2")):
+                self.assertIn(f"{rel_dir}/.gemini-task/{task_id}/brief.md", prompt)
         finally:
             if old_env is None:
                 os.environ.pop("GEMINI_APP_RUN_ENABLE_AUTO_RESTART", None)

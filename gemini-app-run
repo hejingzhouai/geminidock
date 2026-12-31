@@ -823,13 +823,13 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
     return True, f"重启后 {probe_name} {probe_sec:.1f}s（总重启耗时 {elapsed:.1f}s）", elapsed
 
 
-def _project_dir_for_task(task_id: str, fallback_mount: str) -> Path:
+def _project_dir_for_task(task_id: str, busy_pid: int, fallback_mount: str) -> Path:
     if task_id:
-        sf = TASKS_DIR / f"{task_id}.json"
+        sf = TASKS_DIR / f"{task_id}-{busy_pid}.json"  # 与 cmd_run 写入的文件名、字段一致
         if sf.exists():
             try:
                 st = json.loads(sf.read_text(encoding="utf-8"))
-                pdir = st.get("project_dir") or ""
+                pdir = st.get("dir") or ""
                 if pdir:
                     return Path(pdir)
             except Exception:
@@ -851,7 +851,7 @@ def resume_busy_conversations_locked(pool: dict) -> tuple[int, int]:
     for cid, entry in busy_items:
         mount_dir = str(entry.get("mount_dir") or "")
         task_id = str(entry.get("task_id") or "")
-        project_dir = _project_dir_for_task(task_id, mount_dir)
+        project_dir = _project_dir_for_task(task_id, int(entry.get("busy_pid") or 0), mount_dir)
         cont_prompt = build_continue_prompt(project_dir, mount_dir or str(project_dir), task_id)
         c_code, c_data = continue_conv_locked(cid, mount_dir or str(project_dir), cont_prompt)
         if c_code == 0 and c_data.get("ok") and (c_data.get("continued") or c_data.get("in_progress")):
