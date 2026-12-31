@@ -174,7 +174,8 @@ from pathlib import Path
 p = Path(sys.argv[1])
 target = p.resolve() if p.is_symlink() else p
 t = target.read_text(encoding="utf-8")
-nt = re.sub(r'(?ms)\n?\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)', "", t)
+# 块到下一个表头为止；表头上方的空行和注释属于用户自己的配置，要留下
+nt = re.sub(r'(?ms)^[ \t]*\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=(?:^[ \t]*(?:#[^\n]*)?(?:\n|\Z))*(?:^[ \t]*\[[^\n]*\][ \t]*(?:#[^\n]*)?$|\Z))', "", t)
 if nt != t:
     shutil.copy2(target, target.with_suffix(".toml.bak"))
     cleaned = re.sub(r"\n{3,}", "\n\n", nt).strip()
@@ -480,7 +481,8 @@ if target.is_file():
 else:
     text = ""
 
-pattern = re.compile(r'(?ms)^\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)')
+# 块到下一个表头为止；表头上方的空行和注释属于用户自己的配置，要留下
+pattern = re.compile(r'(?ms)^[ \t]*\[mcp_servers\.(?:"colab-mcp"|colab-mcp)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=(?:^[ \t]*(?:#[^\n]*)?(?:\n|\Z))*(?:^[ \t]*\[[^\n]*\][ \t]*(?:#[^\n]*)?$|\Z))')
 if pattern.search(text):
     replaced = [False]
 

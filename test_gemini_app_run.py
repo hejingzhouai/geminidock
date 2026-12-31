@@ -4092,6 +4092,50 @@ function run(argv) {
             self.assertEqual(p_mu_rm.returncode, 0, (p_mu_rm.stdout, p_mu_rm.stderr))
             self.assertNotIn("desktop-commander", json.loads(agy_cfg.read_text(encoding="utf-8"))["mcpServers"])
 
+    def test_codex_config_scripts_only_touch_their_own_block(self):
+        """写入或移除 Codex 配置时只动自己的块：后面用户的注释、缩进写法的表要留下，前后两行也不能粘在一起。"""
+        cfg = self.root / ".codex" / "config.toml"
+        cfg.parent.mkdir(parents=True)
+        stub_bin = self.root / "stub_bin"
+        stub_bin.mkdir()
+        for tool in ("launchctl", "claude"):
+            (stub_bin / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (stub_bin / tool).chmod(0o755)
+        env = dict(os.environ, HOME=str(self.root), PATH=f"{stub_bin}:{os.environ.get('PATH', '')}")
+        env["GEMINIDOCK_DIR"] = str(self.root / "geminidock")
+        # setup-colab.sh 的写入部分前面要联网安装，这里只取出写 config.toml 的那段 Python 来跑
+        colab = (WORK_DIR / "setup-colab.sh").read_text(encoding="utf-8")
+        m = re.search(r"<<'PY'\n(.*?)^PY$", colab[colab.index("setup_codex() {"):], re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(m, "setup-colab.sh 里找不到写 config.toml 的部分")
+        bash = lambda *a: ["bash", str(WORK_DIR / a[0]), *a[1:]]
+        commands = (  # 名称, 命令, 标准输入, 块名, 运行后剩几个块
+            ("setup-agent", bash("scripts/setup-agent.sh", "--agent", "codex", "--no-agents-md"), None, "gemini-app", 1),
+            ("uninstall gemini-app", bash("uninstall.sh", "--all"), None, "gemini-app", 0),
+            ("uninstall colab-mcp", bash("uninstall.sh", "--all"), None, "colab-mcp", 0),
+            ("setup-colab 写入", [sys.executable, "-", str(cfg), "py", "bridge", "path", "colab", "cli"], m.group(1), "colab-mcp", 1),
+            ("setup-colab 移除", bash("setup-colab.sh", "--uninstall"), None, "colab-mcp", 0),
+        )
+        layouts = (  # 块前的空行, 块后的空行（或块里其余的内容）, 块后用户自己的内容
+            ("\n", "\n", '# figma: run codex mcp login first\n[mcp_servers.figma]\nurl = "https://example.com/mcp"\n'),
+            ("\n", "\n", '# [mcp_servers.disabled]\n# command = "keep-me-too"\n'),
+            ("", "", '  [mcp_servers.indented]\n  command = "keep-me"\n'),
+            ("", "", '[mcp_servers.other]\ncommand = "keep-me"\n'),
+            ("", '\n  [mcp_servers.{block}.env]\n  PATH = "/old"\n\n', '[mcp_servers.other]\ncommand = "keep-me"\n'),
+            ("", 'args = ["-lc", """\n  [ -f /old ] && . /old\n"""]\n\n', '[mcp_servers.other]\ncommand = "keep-me"\n'),
+        )
+        for name, cmd, stdin, block, left in commands:
+            for before, after, text in layouts:
+                with self.subTest(script=name, text=text):
+                    cfg.write_text(f'model = "m"\n{before}[mcp_servers.{block}]\ncommand = "/old"\n{after.format(block=block)}{text}', encoding="utf-8")
+                    p = subprocess.run(cmd, input=stdin, env=env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    out = cfg.read_text(encoding="utf-8")
+                    self.assertTrue(out.startswith('model = "m"\n'), out)
+                    self.assertIn("\n" + text, out)
+                    self.assertEqual(out.count(f"[mcp_servers.{block}]"), left, out)
+                    self.assertNotIn("/old", out)
+                    self.assertNotIn(f"[mcp_servers.{block}.env]", out)
+
     def test_shell_scripts_safety_and_spaces_in_prefix(self):
         """离线校验 install.sh / uninstall.sh / setup-mcp.sh / setup-colab.sh / setup-agent.sh 的安全护栏、含空格路径与 JSON/TOML 边界。"""
         fake_home = self.root / "fake home with space"

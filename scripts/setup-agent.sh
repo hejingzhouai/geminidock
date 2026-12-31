@@ -191,7 +191,8 @@ if target.is_file():
 else:
     text = ""
 
-pattern = re.compile(r'(?ms)^\[mcp_servers\.(?:"gemini-app"|gemini-app)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=^\[|\Z)')
+# 块到下一个表头为止；表头上方的空行和注释属于用户自己的配置，要留下
+pattern = re.compile(r'(?ms)^[ \t]*\[mcp_servers\.(?:"gemini-app"|gemini-app)(?:\.[^\]]+)?\][^\n]*(?:\n.*?)?(?=(?:^[ \t]*(?:#[^\n]*)?(?:\n|\Z))*(?:^[ \t]*\[[^\n]*\][ \t]*(?:#[^\n]*)?$|\Z))')
 if pattern.search(text):
     replaced = [False]
 
