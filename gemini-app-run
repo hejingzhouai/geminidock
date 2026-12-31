@@ -150,6 +150,16 @@ def is_maybe_sent(resp):
     这种情况下换新对话重派或再次续跑，会把同一任务发进多个对话，所以上层不再重发。
     """
     return isinstance(resp, dict) and "MAYBE_SENT" in str(resp.get("error") or "")
+
+
+def is_model_unavailable(resp):
+    """切不到 --model 指定的模型（ax_helper 在发送前返回并附带 available_models）。
+
+    会话本身没问题，账号没有的模型换新对话也不会有，所以不标坏槽位、不改开新对话重派。
+    """
+    return isinstance(resp, dict) and bool(resp.get("available_models"))
+
+
 # 依据: 续跑达到上限仍未出现 DONE 的独立退出码,与原超时退出码 124 明确区分; 未验证: 上游调用方分流策略
 EXIT_CODE_CONTINUE_EXHAUSTED = 16
 # 依据: 紧接续跑耗尽退出码 16，独立标识对话停在「需要注意」(等人确认)超时的失败退出码
@@ -2967,7 +2977,7 @@ def cmd_run(args) -> int:
                             leased_conv_id = cid
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
-                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and not is_model_unavailable(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
                             local_excluded_convs.add(bad_cid)
@@ -3013,7 +3023,7 @@ def cmd_run(args) -> int:
                 if not resp.get("error"):
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 break
-            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and not is_model_unavailable(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                 redispatch_count += 1
                 force_new_conv = True
                 eprint(

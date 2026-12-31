@@ -4846,6 +4846,22 @@ function run(argv) {
         self.assertEqual(len(dispatches), 1, dispatches)
         self.assertEqual(st.get("status"), "failed")
 
+    def test_reuse_model_failure_keeps_slot_and_does_not_redispatch(self):
+        """复用已有对话时切不到指定模型：直接退 14，不弹文件夹菜单改开新对话，也不把健康槽位标成 failed。"""
+        cid = "sidebar.conversation.c_healthy_slot"
+        self._seed_pool_with_conv(cid)
+        proc, dispatches, st = self._run_with_model({
+            "FAKE_DISPATCH_FAIL_ON_CALLS": "[1, 2]",
+            "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps(
+                {"error": "无法切换到模型", "conv_id": cid, "available_models": ["Neon"]}, ensure_ascii=False
+            ),
+        })
+        self.assertEqual(proc.returncode, 14, (proc.stdout, proc.stderr))
+        self.assertEqual([e["allow_folder_menu"] for e in dispatches], [False], dispatches)
+        self.assertEqual(st.get("redispatch_count"), 0, st)
+        slot = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))["conversations"][cid]
+        self.assertEqual((slot["last_done"], slot["last_outcome"]), (True, "done"), slot)
+
     def test_redispatch_after_continue_failures_keeps_model(self):
         """续跑连续失败后改开新对话重派，也必须带上 --model。"""
         cid = "sidebar.conversation.c_stuck_model"
