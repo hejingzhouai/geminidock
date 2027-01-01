@@ -44,6 +44,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from run_status import read_json
+try:
+    import context_injector
+except ImportError:
+    context_injector = None
 HELPER_SRC = SCRIPT_DIR / "ax_helper.swift"
 HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_HELPER_BIN", str(SCRIPT_DIR / "gemini-ax-helper")))
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
@@ -1508,12 +1512,25 @@ def strip_trailing_done(result_path: Path) -> None:
         pass
 
 
-def build_quality_followup_prompt(project_dir: Path, mount_dir: str, task_id: str, issues: list[str], round_idx: int) -> str:
+def build_quality_followup_prompt(
+    project_dir: Path,
+    mount_dir: str,
+    task_id: str,
+    issues: list[str],
+    round_idx: int,
+    require_five_sections: bool = True,
+) -> str:
     """生成交回自检不合格时的同会话追问词。"""
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
     rel_result = f".gemini-task/{task_id}/result.md" if mount_canon == proj_canon else f"{os.path.relpath(proj_canon, mount_canon)}/.gemini-task/{task_id}/result.md"
     bullet_issues = "；".join(issues)
+    if not require_five_sections:
+        return (
+            f"【交回自检未过·第 {round_idx}/{MAX_QUALITY_FOLLOWUPS} 轮追问】"
+            f"请修复以下问题：{bullet_issues}。"
+            f"请更新 {rel_result} 说明修复项与验证结果，完成后最后一行单独写 DONE。"
+        )
     return (
         f"【交回自检未过·第 {round_idx}/{MAX_QUALITY_FOLLOWUPS} 轮追问】"
         f"请对照 brief.md 修复以下缺失项：{bullet_issues}。"
@@ -2539,19 +2556,41 @@ def cmd_run(args) -> int:
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
 
+    target_conv_id = (getattr(args, "conv_id", None) or "").strip()
+    ctx_meta = {
+        "injected": False,
+        "is_doc_task": False,
+        "kit_bundled": False,
+        "project_rules_count": 0,
+        "source_docs_count": 0,
+    }
+    doc_baseline = None
     try:
         task_id, task_dir = create_task_dir(project_dir)
         brief_dst = task_dir / "brief.md"
         result_path = task_dir / "result.md"
-        shutil.copy2(brief_src, brief_dst)
+        if context_injector is not None and not target_conv_id:
+            raw_brief_text = brief_src.read_text(encoding="utf-8", errors="replace")
+            enriched_text, ctx_meta = context_injector.enrich_brief(
+                raw_brief_text, project_dir, task_dir, project_dir
+            )
+            brief_dst.write_text(enriched_text, encoding="utf-8")
+            if ctx_meta.get("is_doc_task"):
+                eprint(
+                    f"[gemini-app-run] 任务 {task_id} 识别为文档任务"
+                    f"（kit_bundled={ctx_meta.get('kit_bundled')}，source_docs={ctx_meta.get('source_docs_count')}）。"
+                )
+                doc_gate_env = os.environ.get("GEMINI_APP_DOC_QUALITY_GATE", "1").strip().lower()
+                if doc_gate_env not in ("0", "false", "no", "off"):
+                    doc_baseline = context_injector.snapshot_doc_baseline(project_dir)
+        else:
+            shutil.copy2(brief_src, brief_dst)
     except OSError as exc:
         eprint(f"错误：创建任务目录或拷贝任务书失败：{exc}")
         return 2
-
-    target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
     effective_model = (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
-    requested_model_tier = effective_model or detect_brief_model_tier(brief_dst)
+    requested_model_tier = effective_model or detect_brief_model_tier(brief_src)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
         eprint(f"[gemini-app-run] 提示：任务书标记 [重]/[方案]（期望最强思考档），但 Gemini.app 模型档位 AX 不可读：{model_probe.get('message')}")
@@ -2580,6 +2619,9 @@ def cmd_run(args) -> int:
         "steered": 0,  # 依据: 中途插话次数初值为 0
         "extended": 0,  # 依据: 自动延时次数初值为 0
         "quality_followups": 0,  # 依据: 交回自检追问轮数初值为 0
+        "context_injected": bool(ctx_meta.get("injected", False)),
+        "is_doc_task": bool(ctx_meta.get("is_doc_task", False)),
+        "kit_bundled": bool(ctx_meta.get("kit_bundled", False)),
         "requested_model_tier": requested_model_tier,
         "model_readable": bool(model_probe.get("model_readable", False)),
         "model_tier": str(model_probe.get("model_tier") or ""),
@@ -3191,13 +3233,36 @@ def cmd_run(args) -> int:
                 time.sleep(DONE_RECHECK_DELAY_SEC)
                 done2, _ = check_result_done(result_path)
                 if done2:
-                    if quality_gate_enabled:
-                        q_ok, q_issues = check_result_quality(result_path, brief_dst, project_dir)
-                        if not q_ok:
+                    if quality_gate_enabled or doc_baseline is not None:
+                        q_issues = []
+                        if quality_gate_enabled:
+                            q_ok_res, res_issues = check_result_quality(result_path, brief_dst, project_dir)
+                            if not q_ok_res:
+                                q_issues.extend(res_issues)
+                        if doc_baseline is not None and context_injector is not None:
+                            try:
+                                _b_txt = brief_dst.read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                _b_txt = ""
+                            try:
+                                _r_txt = result_path.read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                _r_txt = ""
+                            q_issues.extend(
+                                context_injector.check_doc_deliverables(project_dir, doc_baseline, _b_txt, _r_txt)
+                            )
+                        if q_issues:
                             if quality_followup_count < MAX_QUALITY_FOLLOWUPS and active_conv_id:
                                 quality_followup_count += 1
                                 strip_trailing_done(result_path)
-                                q_prompt = build_quality_followup_prompt(project_dir, actual_mount, task_id, q_issues, quality_followup_count)
+                                q_prompt = build_quality_followup_prompt(
+                                    project_dir,
+                                    actual_mount,
+                                    task_id,
+                                    q_issues,
+                                    quality_followup_count,
+                                    require_five_sections=quality_gate_enabled,
+                                )
                                 q_code, q_data = continue_conv_locked(active_conv_id, actual_mount, q_prompt)
                                 state["quality_followups"] = quality_followup_count
                                 state["quality_issues"] = q_issues

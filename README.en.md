@@ -103,6 +103,26 @@ Installs isolated `uv` Python 3.13 runtimes for official [google-colab-cli](http
 
 ---
 
+## Automatic Context Injection & Document Fidelity Gate
+
+When starting a new task via `gemini-app-run run` (non-`--conv-id` runs), `context_injector.py` automatically enriches the task brief and guards document deliverables:
+
+- **Project Rules Inheritance**: Walks up from the project directory (stopping at `~/Documents`) to inject up to 2 nearest `GEMINI.md` / `AGENTS.md` files while skipping private directories.
+- **Document Kit Bundling**: For document/assignment tasks, copies available files from `GEMINI_APP_KIT_DIR` (default `~/.cache/geminidock-kit` — `profile.yaml`, `*.docx` templates, `*.png` signatures, matching `course_rules/*.md`) plus optional `GEMINI_APP_DOCX_BUILDER` into `.gemini-task/<task_id>/_kit/` and prepends document fidelity rules.
+- **Document Fidelity Gate**: Snapshots source Office file SHA-256 hashes and colored `w:shd` table shading before execution; on completion, verifies source files remain untouched, new `.docx` files are valid OOXML with preserved shading and no `TODO/TBD/FIXME/[insert` placeholders, and no temporary `.py` scripts are left behind. Failures automatically trigger in-session follow-up fixes.
+
+Key environment variables:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GEMINI_APP_NO_CONTEXT_INJECT` | `0` | Set to `1` to disable automatic context injection |
+| `GEMINI_APP_DOC_QUALITY_GATE` | `1` | Set to `0`/`false`/`no`/`off` to disable document fidelity checks |
+| `GEMINI_APP_KIT_DIR` | `~/.cache/geminidock-kit` | Optional local kit directory (`profile.yaml`, templates, signatures, rules) |
+| `GEMINI_APP_DOCX_BUILDER` | empty | Optional path to a `docx_builder.py` helper copied into `_kit/` for doc tasks |
+| `GEMINI_APP_PRIVATE_DIRS` | empty | Comma-separated private directory names to skip (in addition to `.ssh`, `.gnupg`, `.aws`) |
+
+An optional Antigravity offload hook example is also included under `examples/hooks/` (see [examples/hooks/README.md](examples/hooks/README.md)).
+
 ## Repository Structure
 
 ```text

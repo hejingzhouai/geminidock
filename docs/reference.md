@@ -101,6 +101,13 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINIDOCK_COLAB_AUTH` | `oauth2` | 无头 `google-colab-cli` 鉴权方式（`oauth2` 钥匙串默认，或 `adc`） |
 | `GEMINIDOCK_COLAB_MCP_BIN` | `~/.local/share/geminidock/colab-mcp/.venv/bin/colab-mcp` | 覆盖 `colab_mcp_bridge.py` 启动的浏览器版 `colab-mcp` 路径 |
 | `GEMINIDOCK_COLAB_STARTUP_TIMEOUT_SEC` | `20` | `colab_mcp_bridge.py` 等待上游 `colab-mcp` 初始化握手的最大秒数 |
+| `GEMINI_APP_NO_CONTEXT_INJECT` | `0` | 设为 `1` 关闭新任务的自动上下文与项目规则注入 |
+| `GEMINI_APP_DOC_QUALITY_GATE` | `1` | 设为 `0`/`false`/`no`/`off` 关闭文档任务交付保真质检（源文件哈希、`w:shd` 底纹、占位符与残留 `.py`） |
+| `GEMINI_APP_KIT_DIR` | `~/.cache/geminidock-kit` | 文档任务自动同步到 `_kit/` 的本地工具包目录（`profile.yaml`、`*.docx` 模板、`*.png` 签名、`course_rules/*.md`） |
+| `GEMINI_APP_DOCX_BUILDER` | 空 | 可选外部 `docx_builder.py` 路径，文档任务时自动拷贝进 `_kit/` |
+| `GEMINI_APP_PRIVATE_DIRS` | 空 | 逗号分隔的隐私目录名列表，扫描与规则继承时自动跳过（内置始终跳过 `.ssh`、`.gnupg`、`.aws`） |
+| `GEMINI_APP_OFFLOAD_DIRS` | 空 | 可选 `examples/hooks/guard_offload_heavy.py` 监控的逗号分隔目录列表 |
+| `GEMINI_APP_OFFLOAD_GUARD` | `1` | 可选 `examples/hooks/guard_offload_heavy.py` 总开关，设为 `0`/`false`/`off`/`no` 关闭 |
 
 ---
 

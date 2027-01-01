@@ -5136,5 +5136,41 @@ function run(argv) {
                     s.close()
 
 
+class TestBuildQualityFollowupPrompt(unittest.TestCase):
+    @classmethod
+    def _load_cli(cls):
+        spec = importlib.util.spec_from_loader(
+            "gemini_app_run_prompt_test",
+            importlib.machinery.SourceFileLoader("gemini_app_run_prompt_test", str(CLI_BIN)),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_build_quality_followup_prompt_require_five_sections_true(self):
+        mod = self._load_cli()
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            prompt = mod.build_quality_followup_prompt(
+                proj, str(proj), "20270101-000000", ["缺少验证输出"], 1, require_five_sections=True
+            )
+        self.assertIn("状态: ok|partial|blocked", prompt)
+        self.assertIn("结果 / 改动 / 验证 / 没做完 / 要我接手", prompt)
+        self.assertIn("缺少验证输出", prompt)
+        self.assertIn("DONE", prompt)
+
+    def test_build_quality_followup_prompt_require_five_sections_false(self):
+        mod = self._load_cli()
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            prompt = mod.build_quality_followup_prompt(
+                proj, str(proj), "20270101-000000", ["残留占位符 TODO"], 1, require_five_sections=False
+            )
+        self.assertNotIn("状态: ok|partial|blocked", prompt)
+        self.assertNotIn("结果 / 改动 / 验证 / 没做完 / 要我接手", prompt)
+        self.assertIn("残留占位符 TODO", prompt)
+        self.assertIn("DONE", prompt)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

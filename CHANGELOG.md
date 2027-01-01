@@ -2,6 +2,16 @@
 
 本项目所有重要变更均记录于此。
 
+## [Unreleased]
+
+### 新增
+- **自动上下文注入与文档保真质检（`context_injector.py`）**：
+  - 新任务派发时自动继承项目目录（及父目录，不越过 `~/Documents`）中最近的最多 2 份 `GEMINI.md` / `AGENTS.md`，并支持通过 `GEMINI_APP_NO_CONTEXT_INJECT=1` 关闭及幂等标记防重复注入。
+  - 自动识别文档/作业类任务，按需同步 `GEMINI_APP_KIT_DIR`（默认 `~/.cache/geminidock-kit`）下的 `profile.yaml`、`*.docx` 模板、`*.png` 签名、匹配的 `course_rules/*.md` 与可选 `GEMINI_APP_DOCX_BUILDER` 至 `.gemini-task/<task_id>/_kit/`，并前置文档保真红线。
+  - 新增文档交付保真门禁（`GEMINI_APP_DOC_QUALITY_GATE`，默认开启）：启动前记录源 Office 文件 SHA-256 与彩色表格底纹（`w:shd`）基线，完成后自动检测源文件篡改、底纹丢失、残留占位符与临时 `.py` 脚本，不通过时复用同会话自动追问修复（`build_quality_followup_prompt` 新增 `require_five_sections` 参数）。
+  - 新增隐私目录过滤配置 `GEMINI_APP_PRIVATE_DIRS`（内置跳过 `.ssh`、`.gnupg`、`.aws`）与离线单元测试 `test_context_injector.py`。
+- **可选 Antigravity 重活分流 hook 示例**：新增 `examples/hooks/guard_offload_heavy.py` 与 `examples/hooks/README.md`，支持通过 `GEMINI_APP_OFFLOAD_DIRS`、`GEMINI_APP_PRIVATE_DIRS` 与 `GEMINI_APP_OFFLOAD_GUARD` 配置按需分流。
+
 ## [1.4.0] - 2026-12-16
 
 ### 新增

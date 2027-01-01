@@ -163,6 +163,26 @@ geminidock check
 
 ---
 
+## 自动上下文注入与文档保真质检
+
+新任务通过 `gemini-app-run run` 启动时（非 `--conv-id` 追问），会自动执行上下文注入（`context_injector.py`）：
+
+- **项目规则继承**：向上查找项目目录及父目录（不越过 `~/Documents`）中最近的最多 2 份 `GEMINI.md` / `AGENTS.md` 并注入任务书，自动跳过隐私目录。
+- **文档任务识别与工具包同步**：检测到文档/作业类任务时，自动将 `GEMINI_APP_KIT_DIR`（默认 `~/.cache/geminidock-kit`）下的 `profile.yaml`、封面模板（`*.docx`）、签名图（`*.png`）、匹配的 `course_rules/*.md` 以及可选 `GEMINI_APP_DOCX_BUILDER` 同步到 `.gemini-task/<task_id>/_kit/`，并前置文档保真红线。
+- **交付保真门禁**：文档任务启动前记录源文件 SHA-256 与彩色表格底纹（`w:shd`）基线，完成后自动校验源文件未被修改、新 `.docx` 结构有效且未丢失底纹、无 `TODO/TBD/FIXME/[insert` 占位符、无残留临时 `.py` 脚本；不通过时复用同会话自动追问修复。
+
+常用环境变量：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `GEMINI_APP_NO_CONTEXT_INJECT` | `0` | 设为 `1` 关闭自动上下文注入 |
+| `GEMINI_APP_DOC_QUALITY_GATE` | `1` | 设为 `0`/`false`/`no`/`off` 关闭文档保真质检 |
+| `GEMINI_APP_KIT_DIR` | `~/.cache/geminidock-kit` | 可选本地文档工具包目录（存放 `profile.yaml`、模板、签名、规则） |
+| `GEMINI_APP_DOCX_BUILDER` | 空 | 可选外部 `docx_builder.py` 路径，文档任务时自动拷贝进 `_kit/` |
+| `GEMINI_APP_PRIVATE_DIRS` | 空 | 逗号分隔的隐私目录名（内置跳过 `.ssh`、`.gnupg`、`.aws`） |
+
+另在 `examples/hooks/` 提供了可选的 Antigravity 重活分流 hook 示例（`guard_offload_heavy.py`，详见 [examples/hooks/README.md](examples/hooks/README.md)）。
+
 ## 工作原理、风控边界与推荐分工
 
 - **零反代、零抓包、零注入** — 不劫持网络流量、不转发第三方 API 请求、不绕过官方限流；任务全程由本机 `/Applications/Gemini.app` 读写已授权目录并写入 `result.md`。
