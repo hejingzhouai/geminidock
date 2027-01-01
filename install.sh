@@ -56,6 +56,13 @@ echo "=== GeminiDock 安装 ==="
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
+SWIFTC_PREFIX=()
+SYSCTL_BIN="$(command -v sysctl || echo /usr/sbin/sysctl)"
+if [[ "$ARCH_NAME" == "x86_64" && "$("$SYSCTL_BIN" -n sysctl.proc_translated 2>/dev/null || true)" == "1" ]]; then
+  ARCH_NAME="arm64"
+  SWIFTC_PREFIX=(arch -arm64)
+  echo "检测到 Rosetta 翻译态（x86_64 shell），将按原生 arm64 编译辅助程序。"
+fi
 MACOS_VER="$(sw_vers -productVersion 2>/dev/null || echo 'unknown')"
 MACOS_MAJOR="${MACOS_VER%%.*}"
 
@@ -219,7 +226,7 @@ if [[ "$HAS_SWIFTC" -eq 1 && "$NO_COMPILE" -eq 0 ]]; then
     compile_helper() {
       local out="$1" sdk
       TMP_COMPILE_LOG="$(mktemp)"
-      if swiftc -O -framework Cocoa -framework ApplicationServices \
+      if ${SWIFTC_PREFIX[@]+"${SWIFTC_PREFIX[@]}"} swiftc -O -framework Cocoa -framework ApplicationServices \
         "$INSTALL_DIR/ax_helper.swift" -o "$out" 2>"$TMP_COMPILE_LOG"; then
         rm -f "$TMP_COMPILE_LOG"; TMP_COMPILE_LOG=""; return 0
       fi
@@ -227,7 +234,7 @@ if [[ "$HAS_SWIFTC" -eq 1 && "$NO_COMPILE" -eq 0 ]]; then
       while IFS= read -r sdk; do
         [[ -d "$sdk" ]] || continue
         rm -f "$out"
-        if swiftc -O -sdk "$sdk" -framework Cocoa -framework ApplicationServices \
+        if ${SWIFTC_PREFIX[@]+"${SWIFTC_PREFIX[@]}"} swiftc -O -sdk "$sdk" -framework Cocoa -framework ApplicationServices \
           "$INSTALL_DIR/ax_helper.swift" -o "$out" 2>/dev/null; then
           echo "提示：默认 SDK 与 swiftc 版本不匹配，已改用 ${sdk} 编译"
           rm -f "$TMP_COMPILE_LOG"; TMP_COMPILE_LOG=""; return 0

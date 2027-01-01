@@ -5136,5 +5136,91 @@ function run(argv) {
                     s.close()
 
 
+class TestRosettaArchFallback(unittest.TestCase):
+    """Rosetta 翻译态下原生架构判定。"""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_rosetta", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.mod)
+
+    def _native_arch(self, machine, proc_translated):
+        from unittest import mock
+
+        run = mock.Mock(return_value=mock.Mock(stdout=f"{proc_translated}\n", returncode=0))
+        with mock.patch.object(self.mod.platform, "machine", return_value=machine), mock.patch.object(
+            self.mod.subprocess, "run", run
+        ):
+            return self.mod._native_host_arch(), run
+
+    def test_rosetta_translated_falls_back_to_arm64(self):
+        arch, run = self._native_arch("x86_64", "1")
+        self.assertEqual(arch, "arm64")
+        run.assert_called_once()
+        self.assertIn("sysctl.proc_translated", run.call_args[0][0])
+
+    def test_true_intel_stays_x86_64(self):
+        arch, _ = self._native_arch("x86_64", "0")
+        self.assertEqual(arch, "x86_64")
+
+    def test_native_arm64_unchanged(self):
+        arch, run = self._native_arch("arm64", "1")
+        self.assertEqual(arch, "arm64")
+        run.assert_not_called()
+
+    def test_rosetta_lipo_runs_via_arch_arm64(self):
+        from unittest import mock
+
+        def fake_run(cmd, **_kwargs):
+            if "sysctl.proc_translated" in cmd:
+                return mock.Mock(stdout="1\n", stderr="", returncode=0)
+            return mock.Mock(stdout="arm64\n", stderr="", returncode=0)
+
+        run = mock.Mock(side_effect=fake_run)
+        with mock.patch.object(self.mod.platform, "machine", return_value="x86_64"), mock.patch.object(
+            self.mod.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+        ), mock.patch.object(self.mod.subprocess, "run", run):
+            self.assertTrue(self.mod._helper_matches_host_arch(self.mod.Path("/tmp/gemini-ax-helper")))
+        lipo_cmd = run.call_args_list[-1][0][0]
+        self.assertEqual(lipo_cmd[:3], ["/usr/bin/arch", "-arm64", "/usr/bin/lipo"])
+        self.assertEqual(lipo_cmd[3], "-archs")
+
+    def test_rosetta_compile_runs_via_arch_arm64_swiftc(self):
+        from unittest import mock
+
+        def fake_run(cmd, **_kwargs):
+            if "sysctl.proc_translated" in cmd:
+                return mock.Mock(stdout="1\n", stderr="", returncode=0)
+            return mock.Mock(stdout="", stderr="", returncode=0)
+
+        run = mock.Mock(side_effect=fake_run)
+        fake_bin = mock.Mock()
+        fake_bin.exists.return_value = False
+        tmp_bin = mock.Mock()
+        tmp_bin.exists.return_value = True
+        fake_bin.with_name.return_value = tmp_bin
+        fake_src = mock.Mock()
+        fake_src.exists.return_value = True
+        with mock.patch.dict(self.mod.os.environ, {}, clear=True), mock.patch.object(
+            self.mod, "HELPER_BIN", fake_bin
+        ), mock.patch.object(self.mod, "HELPER_SRC", fake_src), mock.patch.object(
+            self.mod.platform, "machine", return_value="x86_64"
+        ), mock.patch.object(
+            self.mod.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+        ), mock.patch.object(
+            self.mod.subprocess, "run", run
+        ), mock.patch.object(
+            self.mod.os, "chmod"
+        ), mock.patch.object(
+            self.mod.os, "replace"
+        ):
+            self.assertIs(self.mod.ensure_helper_binary(), fake_bin)
+        compile_cmd = run.call_args_list[-1][0][0]
+        self.assertEqual(compile_cmd[:3], ["/usr/bin/arch", "-arm64", "/usr/bin/swiftc"])
+        self.assertIn("-O", compile_cmd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
