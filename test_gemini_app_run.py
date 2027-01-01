@@ -96,6 +96,7 @@ if cmd == "dispatch":
     slow_marker = os.environ.get("FAKE_SLOW_DISPATCH_MARKER", "")
     if slow_marker and slow_marker in prompt:
         delay = float(os.environ.get("FAKE_SLOW_DISPATCH_DELAY", str(delay)))
+    log_file.with_suffix(".sending").touch()
     if delay > 0:
         time.sleep(delay)
     t1 = time.time()
@@ -375,6 +376,8 @@ if cmd == "conv-status":
     sys.exit(0)
 
 if cmd == "continue-conv":
+    log_file.with_suffix(".sending").touch()
+    time.sleep(float(os.environ.get("FAKE_CONTINUE_DELAY", "0")))
     cid = arg_val("--conv-id")
     mount = arg_val("--mount-dir")
     prompt = arg_val("--prompt")
@@ -2475,25 +2478,26 @@ function run(argv) {
 
     def test_sigterm_before_start_exits_13_and_releases_lock(self):
         """未开工（无 conv_id）时收到 SIGTERM ⇒ 退出 13 而非 130，且释放 dispatch.lock。"""
-        env = self._base_env(
-            connected=[self.parent_a],
-            extra={"FAKE_DISPATCH_DELAY": "5.0"},
-        )
-        proc = subprocess.Popen(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        try:
-            # 依据: 最多等 5 秒待进程进入 dispatching 状态后发送 SIGTERM。
-            deadline = time.time() + 5.0
-            while time.time() < deadline and not list((self.state_dir / "tasks").glob("*.json")):
-                time.sleep(0.05)
-            time.sleep(0.2)
-            proc.send_signal(signal.SIGTERM)
-            out, err = proc.communicate(timeout=10)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+        env = self._base_env(connected=[self.parent_a])
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.state_dir / "dispatch.lock", "w") as held:
+            # 占住派发锁，让任务停在排队阶段（还没有开始发送）
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            proc = subprocess.Popen(
+                [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.time() + 5.0
+                while time.time() < deadline and not list((self.state_dir / "tasks").glob("*.json")):
+                    time.sleep(0.05)
+                time.sleep(0.2)
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertEqual([r for r in self._read_logs() if r["cmd"] == "dispatch"], [])
         self.assertEqual(proc.returncode, 13, (proc.returncode, out, err))
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual(st.get("exit_code"), 13, st)
@@ -2503,6 +2507,72 @@ function run(argv) {
         with open(lock_file, "w") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def _signal_while_sending(self, extra, cli_args=(), signum=signal.SIGTERM, whole_group=False, times=1):
+        """在 helper 正在发送时发信号，返回 (退出码, 任务状态, 耗时)。"""
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_SKIP_INITIAL_RESULT": "1", **extra})
+        proc = subprocess.Popen(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2", *cli_args],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        sending = self.log_file.with_suffix(".sending")
+        try:
+            deadline = time.time() + 10.0
+            while time.time() < deadline and not sending.exists():
+                time.sleep(0.02)
+            self.assertTrue(sending.exists(), "没有等到开始发送")
+            t0 = time.time()
+            for _ in range(times):
+                os.killpg(proc.pid, signum) if whole_group else proc.send_signal(signum)
+                time.sleep(0.2)
+            proc.communicate(timeout=15)
+            elapsed = time.time() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        # 发送时持有派发锁，退出后必须已释放
+        with open(self.state_dir / "dispatch.lock", "w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        return proc.returncode, st, elapsed
+
+    def test_signal_while_sending_stops_the_conversation_it_reached(self):
+        """发送途中收到信号 ⇒ 等拿到 conv_id 后停掉该对话并退 130，而不是退 13 让上层重派、留下没人停的对话。"""
+        for name, signum, whole_group in (("SIGTERM", signal.SIGTERM, False), ("Ctrl+C", signal.SIGINT, True)):
+            with self.subTest(name):
+                cid = f"sidebar.conversation.c_{signum.name.lower()}"
+                code, st, _ = self._signal_while_sending(
+                    {"FAKE_CONV_ID": cid, "FAKE_DISPATCH_DELAY": "1.0"}, signum=signum, whole_group=whole_group)
+                self.assertEqual((code, st["status"], st["conv_id"], st["stop_verified"]), (130, "cancelled", cid, True), st)
+                self.assertEqual([r["conv_id"] for r in self._read_logs() if r["cmd"] == "click-stop"], [cid])
+                entry = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))["conversations"][cid]
+                self.assertEqual((entry["status"], entry["last_outcome"]), ("idle", "cancelled"), entry)
+            for f in [self.log_file, self.log_file.with_suffix(".sending"), *(self.state_dir / "tasks").glob("*.json")]:
+                f.unlink(missing_ok=True)
+
+    def test_sigterm_while_sending_followup_stops_the_conversation(self):
+        """追问发送途中收到 SIGTERM，同样停掉原会话并退 130。"""
+        cid = "sidebar.conversation.c_followup_sig"
+        code, st, _ = self._signal_while_sending({"FAKE_CONTINUE_DELAY": "1.0"}, ["--conv-id", cid])
+        self.assertEqual((code, st["status"], st["conv_id"], st["stop_verified"]), (130, "cancelled", cid, True), st)
+        self.assertEqual([r["conv_id"] for r in self._read_logs() if r["cmd"] == "click-stop"], [cid])
+
+    def test_sigterm_while_sending_that_fails(self):
+        """发送途中收到 SIGTERM、随后发送失败：确定没发出 ⇒ 仍退 13 且不再重派；可能已发出 ⇒ 退 14，不报成可重派。"""
+        for maybe_sent, expected in (("0", 13), ("1", 14)):
+            with self.subTest(maybe_sent=maybe_sent):
+                code, st, _ = self._signal_while_sending({
+                    "FAKE_DISPATCH_DELAY": "1.0", "FAKE_DISPATCH_FAIL_ON_CALLS": "[1]", "FAKE_DISPATCH_FAIL_MAYBE_SENT": maybe_sent})
+                self.assertEqual((code, st["exit_code"]), (expected, expected), st)
+                self.assertEqual(len([r for r in self._read_logs() if r["cmd"] == "dispatch"]), 1)
+            for f in [self.log_file, *self.log_file.parent.glob(self.log_file.stem + ".*"), *(self.state_dir / "tasks").glob("*.json")]:
+                f.unlink(missing_ok=True)
+
+    def test_second_sigterm_while_sending_exits_at_once_without_claiming_unsent(self):
+        """发送途中第二次收到信号 ⇒ 立即退出，但不报成「未开工」。"""
+        code, st, elapsed = self._signal_while_sending({"FAKE_DISPATCH_DELAY": "12"}, times=2)
+        self.assertEqual((code, st["status"], st["stop_verified"]), (130, "cancelled", False), st)
+        self.assertLess(elapsed, 6.0)
 
     def test_pool_prunes_excess_idle_convs_per_mount(self):
         """每个挂载目录空闲对话超过上限 K=3 时从 conv_pool.json 摘除多余条目，保留最近使用的 3 个空闲及全部活跃 busy 对话。"""

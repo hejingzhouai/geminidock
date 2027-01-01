@@ -1212,6 +1212,10 @@ def acquire_dispatch_lock(lf, deadline_ts: float) -> bool:
             time.sleep(min(LOCK_POLL_INTERVAL_SEC, remaining))
 
 
+# 正在让 helper 发送任务时为 active；期间收到的第一个信号记在 signum，等拿到 conv_id 再处理。
+_SENDING = {"active": False, "signum": 0}
+
+
 def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[int, dict]:
     helper = ensure_helper_binary()
     if timeout_sec is not None:
@@ -1230,6 +1234,8 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
             text=True,
             errors="replace",
             timeout=effective_timeout,
+            # 发送途中终端按 Ctrl+C 会发给整个进程组，避免 helper 先被打断而丢失 conv_id
+            start_new_session=_SENDING["active"],
         )
     except subprocess.TimeoutExpired:
         elapsed = max(0.0, time.monotonic() - t0)
@@ -1890,6 +1896,7 @@ def dispatch_new_conversation_locked(
         helper_args.append("--allow-folder-menu")
         if allow_open_panel:
             helper_args.append("--allow-open-panel")
+        _SENDING["active"] = True
         code, resp = run_helper_json(helper_args)
         if code == 0 and resp.get("ok"):
             new_cid = resp.get("conv_id") or ""
@@ -2621,9 +2628,13 @@ def cmd_run(args) -> int:
     leased_conv_id: str | None = None
     my_pid = os.getpid()
     def handle_signal(signum, _frame):
+        if _SENDING["active"] and not _SENDING["signum"]:
+            # 任务可能已经发出，但还没拿到 conv_id：现在退出会留下没人停的对话。再收到一次信号则立即退出。
+            _SENDING["signum"] = signum
+            return
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        not_started = not (leased_conv_id or state.get("conv_id"))
+        not_started = not (_SENDING["active"] or leased_conv_id or state.get("conv_id"))
         if signum == signal.SIGTERM and not_started:
             state["status"] = "failed"
             state["app_state"] = "failed"
@@ -2640,7 +2651,9 @@ def cmd_run(args) -> int:
             except OSError:
                 pass
             sys.exit(13)
-        state["stop_verified"] = stop_active_conversation(leased_conv_id or state.get("conv_id", ""))
+        if leased_conv_id:
+            state["conv_id"] = leased_conv_id
+        state["stop_verified"] = stop_active_conversation(state.get("conv_id", ""))
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="cancelled")
         state["status"] = "cancelled"
         state["error"] = f"收到信号 {signum} 中断"
@@ -2657,6 +2670,13 @@ def cmd_run(args) -> int:
         except OSError:
             pass
         sys.exit(130)
+
+    def finish_sending(send_resp: dict) -> None:
+        """发送结束：处理期间收到的信号。可能已发出但未确认（MAYBE_SENT）时，照常以发送失败交回，不报成可重派的 13。"""
+        _SENDING["active"] = False
+        signum, _SENDING["signum"] = _SENDING["signum"], 0
+        if signum and not is_maybe_sent(send_resp):
+            handle_signal(signum, None)
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
@@ -2732,6 +2752,7 @@ def cmd_run(args) -> int:
                             ]
                             if effective_model:
                                 continue_args += ["--model", effective_model]
+                            _SENDING["active"] = True
                             c_code, c_resp = run_helper_json(
                                 continue_args,
                                 timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
@@ -2793,6 +2814,7 @@ def cmd_run(args) -> int:
                                     err_f = f"{raw_err}，请改用新派"
                                 resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
                                 resp.update(extract_ax_lock_diagnostics(c_resp))
+            finish_sending(resp)
             if not retry_ready or time.time() >= dispatch_deadline_ts:
                 break
             # 不持有派发锁等待，status / 其他派发仍可运行。
@@ -2934,6 +2956,7 @@ def cmd_run(args) -> int:
                     if allow_open_panel:
                         helper_args.append("--allow-open-panel")
 
+                    _SENDING["active"] = True
                     code, resp = run_helper_json(
                         helper_args,
                         timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
@@ -2991,6 +3014,7 @@ def cmd_run(args) -> int:
                                 save_pool(pool)
                             eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
 
+            finish_sending(resp)
             if code == 0 and resp.get("ok"):
                 break
             if code == 13 and not is_maybe_sent(resp) and not resp.get("timeout"):
@@ -3541,11 +3565,12 @@ def cmd_run(args) -> int:
                                             app_tag=app_tag,
                                             model=effective_model,
                                         )
+                                        leased_conv_id = new_cid
+                                        finish_sending(r_resp)
                                         if r_code == 0 and r_resp.get("ok"):
                                             if r_resp.get("model_tier"):
                                                 state["model_tier"] = str(r_resp.get("model_tier"))
                                                 state["model_readable"] = bool(r_resp.get("model_readable", True))
-                                            leased_conv_id = new_cid
                                             active_conv_id = new_cid or r_resp.get("conv_id") or ""
                                             actual_mount = r_resp.get("mount_dir") or actual_mount
                                             continue_send_fail_count = 0
