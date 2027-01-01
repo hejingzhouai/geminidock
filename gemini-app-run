@@ -282,7 +282,7 @@ def _is_rosetta_translated() -> bool:
         return False
     try:
         res = subprocess.run(
-            ["sysctl", "-n", "sysctl.proc_translated"],
+            [shutil.which("sysctl") or "/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -299,16 +299,26 @@ def _native_host_arch() -> str:
     return platform.machine()
 
 
+def _native_cmd(cmd: list[str], translated: bool | None = None) -> list[str]:
+    """Prefix cmd with arch -arm64 under Rosetta so child tools run natively."""
+    if translated is None:
+        translated = _is_rosetta_translated()
+    if translated:
+        return [shutil.which("arch") or "/usr/bin/arch", "-arm64", *cmd]
+    return list(cmd)
+
+
 def _helper_matches_host_arch(binary: Path) -> bool:
     """Check whether a compiled Mach-O helper binary supports the current CPU arch."""
-    host_arch = _native_host_arch()
+    translated = _is_rosetta_translated()
+    host_arch = "arm64" if translated else platform.machine()
     if not host_arch:
         return True
     lipo = shutil.which("lipo")
     if not lipo:
         return True
     try:
-        res = subprocess.run([lipo, "-archs", str(binary)], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(_native_cmd([lipo, "-archs", str(binary)], translated), capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
             return False
         return host_arch in res.stdout.split()
@@ -350,21 +360,26 @@ def ensure_helper_binary() -> Path:
                 "请先安装 Xcode Command Line Tools：xcode-select --install"
             )
             sys.exit(15)
-        swiftc_cmd = ["arch", "-arm64", swiftc] if _is_rosetta_translated() else [swiftc]
-        eprint(f"正在为 {_native_host_arch()} 编译 macOS 辅助功能助手 gemini-ax-helper ...")
+        translated = _is_rosetta_translated()
+        native_arch = "arm64" if translated else platform.machine()
+        eprint(f"正在为 {native_arch} 编译 macOS 辅助功能助手 gemini-ax-helper ...")
         tmp_bin = HELPER_BIN.with_name(f".gemini-ax-helper.tmp.{os.getpid()}")
         try:
             res = subprocess.run(
-                swiftc_cmd + [
-                    "-O",
-                    "-framework",
-                    "Cocoa",
-                    "-framework",
-                    "ApplicationServices",
-                    str(HELPER_SRC),
-                    "-o",
-                    str(tmp_bin),
-                ],
+                _native_cmd(
+                    [
+                        swiftc,
+                        "-O",
+                        "-framework",
+                        "Cocoa",
+                        "-framework",
+                        "ApplicationServices",
+                        str(HELPER_SRC),
+                        "-o",
+                        str(tmp_bin),
+                    ],
+                    translated,
+                ),
                 capture_output=True,
                 text=True,
             )
