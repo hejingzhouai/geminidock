@@ -56,10 +56,9 @@ echo "=== GeminiDock 安装 ==="
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
-ROSETTA_TRANSLATED=0
 SWIFTC_PREFIX=()
-if [[ "$ARCH_NAME" == "x86_64" && "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" == "1" ]]; then
-  ROSETTA_TRANSLATED=1
+SYSCTL_BIN="$(command -v sysctl || echo /usr/sbin/sysctl)"
+if [[ "$ARCH_NAME" == "x86_64" && "$("$SYSCTL_BIN" -n sysctl.proc_translated 2>/dev/null || true)" == "1" ]]; then
   ARCH_NAME="arm64"
   SWIFTC_PREFIX=(arch -arm64)
   echo "检测到 Rosetta 翻译态（x86_64 shell），将按原生 arm64 编译辅助程序。"
