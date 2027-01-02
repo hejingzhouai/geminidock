@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import mcp_server
 
@@ -496,6 +497,48 @@ class McpServerTests(unittest.TestCase):
         )
         self.assertFalse(ok_resp["result"].get("isError"), ok_resp)
         self.assertEqual(json.loads(ok_resp["result"]["content"][0]["text"])["task_id"], "T-valid")
+
+    def test_pid_and_result_lookups_ignore_symlink_escape(self) -> None:
+        outside_result = str(self.tmp / "outside-result.md")
+        outside = self.state_dir / "secret.json"
+        outside.write_text(
+            json.dumps({
+                "task_id": "T-secret",
+                "pid": 424242,
+                "result_path": outside_result,
+                "conv_id": "conv.secret",
+            }),
+            encoding="utf-8",
+        )
+        (self.state_dir / "tasks" / "escape.json").symlink_to(outside)
+
+        self.assertEqual(mcp_server._find_task_by_pid(424242), {})
+        self.assertEqual(mcp_server._find_conv_id_for_result(outside_result), "")
+
+        inside_result = str(self.tmp / "inside-result.md")
+        (self.state_dir / "tasks" / "valid.json").write_text(
+            json.dumps({
+                "task_id": "T-inside",
+                "pid": 424243,
+                "result_path": inside_result,
+                "conv_id": "conv.inside",
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(mcp_server._find_task_by_pid(424243)["task_id"], "T-inside")
+        self.assertEqual(mcp_server._find_conv_id_for_result(inside_result), "conv.inside")
+
+    def test_bool_pid_is_not_treated_as_pid_one(self) -> None:
+        (self.state_dir / "tasks" / "bool-pid.json").write_text(
+            json.dumps({"task_id": "T-bool", "pid": True, "status": "running"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(mcp_server._find_task_by_pid(1), {})
+        self.assertEqual(mcp_server._find_task_by_pid(True), {})
+        with mock.patch.object(mcp_server, "_pid_alive") as mocked_alive:
+            res = mcp_server._run_status(task_id="T-bool")
+        self.assertFalse(res.get("isError"), res)
+        mocked_alive.assert_not_called()
 
     def test_missing_cli_binary_cleans_up_temp_files_and_returns_tool_error(self) -> None:
         mcp_server.CLI_BIN = self.tmp / "nonexistent-gemini-app-run"
