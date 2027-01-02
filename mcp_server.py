@@ -192,13 +192,29 @@ def _read_json_safe(path: Path) -> dict:
         return {}
 
 
+def _is_within_dir(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().parent == root
+    except OSError:
+        return False
+
+
 def _find_task_by_pid(pid: int) -> dict:
+    if isinstance(pid, bool) or pid <= 0:
+        return {}
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
         return {}
+    try:
+        tasks_root = tasks_dir.resolve()
+    except OSError:
+        return {}
     for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
+        if not _is_within_dir(path, tasks_root):
+            continue
         data = _read_json_safe(path)
-        if data.get("pid") == pid:
+        raw_pid = data.get("pid")
+        if not isinstance(raw_pid, bool) and raw_pid == pid:
             return data
     return {}
 
@@ -207,7 +223,13 @@ def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not result_path:
         return ""
+    try:
+        tasks_root = tasks_dir.resolve()
+    except OSError:
+        return ""
     for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
+        if not _is_within_dir(path, tasks_root):
+            continue
         data = _read_json_safe(path)
         if data.get("result_path") == result_path and data.get("conv_id"):
             return str(data["conv_id"])
@@ -456,13 +478,6 @@ def _run_dispatch(
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
 
-def _is_within_dir(path: Path, root: Path) -> bool:
-    try:
-        return path.resolve().parent == root
-    except OSError:
-        return False
-
-
 def _find_task_by_id(tid: str) -> dict:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir() or not tid:
@@ -482,8 +497,11 @@ def _find_task_by_id(tid: str) -> dict:
         if data:
             records.append(data)
     matches = [d for d in records if str(d.get("task_id") or "") == tid]
-    if not matches and tid.isdecimal():
-        matches = [d for d in records if str(d.get("pid") or "") == tid]
+    if not matches and tid.isascii() and tid.isdecimal():
+        matches = [
+            d for d in records
+            if not isinstance(d.get("pid"), bool) and str(d.get("pid") or "") == tid
+        ]
     if len(matches) > 1:
         raise ValueError(
             f"任务标识 {tid} 存在多个记录，无法安全选取；请核对 PID/目录："
@@ -505,7 +523,7 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         error_val = str(meta.get("error") or "")
         pid_raw = meta.get("pid")
         try:
-            pid_int = int(pid_raw) if pid_raw is not None else 0
+            pid_int = int(pid_raw) if pid_raw is not None and not isinstance(pid_raw, bool) else 0
         except (TypeError, ValueError):
             pid_int = 0
         if status_val in ("queued", "dispatching", "running") and pid_int > 0 and not _pid_alive(pid_int):
