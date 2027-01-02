@@ -2668,7 +2668,7 @@ guard let cmd = args.first else {
     emitAndExit(JSONResult(
         ok: false,
         code: 2,
-        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--model <模型>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
     ))
 }
 
@@ -3330,10 +3330,14 @@ if cmd == "connect-folder" {
 
 if cmd == "prepare-pool-slot" {
     var targetDir = ""
+    var targetModel = ""
     var i = 1
     while i < args.count {
         if args[i] == "--dir", i + 1 < args.count {
             targetDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--model", i + 1 < args.count {
+            targetModel = args[i + 1]
             i += 2
         } else {
             i += 1
@@ -3395,6 +3399,33 @@ if cmd == "prepare-pool-slot" {
     if !conn.ok {
         emitAndExit(JSONResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", target_dir: absDir, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
+    var slotModelTier: String? = nil
+    var slotModelReadable: Bool? = nil
+    var slotModelChanged: Bool? = nil
+    if !targetModel.isEmpty {
+        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+        if !mRes.ok {
+            emitAndExit(JSONResult(
+                ok: false,
+                code: 14,
+                error: mRes.error ?? "预建槽位切换模型失败",
+                mount_dir: bestRoot,
+                target_dir: absDir,
+                prev_app: snapshot.prevAppName,
+                desktop_restored: r.restored,
+                gemini_prev_state: snapshot.geminiPrevState,
+                restore_steps: r.steps,
+                restore_sec: r.elapsedSec,
+                model_tier: mRes.currentModel,
+                model_readable: !mRes.currentModel.isEmpty,
+                model_changed: false,
+                available_models: mRes.availableModels
+            ))
+        }
+        slotModelTier = mRes.currentModel
+        slotModelReadable = !mRes.currentModel.isEmpty
+        slotModelChanged = mRes.changed
+    }
     let initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
     let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
     if !sent.ok {
@@ -3449,6 +3480,9 @@ if cmd == "prepare-pool-slot" {
         gemini_prev_state: snapshot.geminiPrevState,
         restore_steps: r.steps,
         restore_sec: r.elapsedSec,
+        model_tier: slotModelTier,
+        model_readable: slotModelReadable,
+        model_changed: slotModelChanged,
         slot_idle_ready: slotIdleReady
     ))
 }

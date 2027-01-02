@@ -113,7 +113,7 @@ bash scripts/setup-agent.sh --agent cursor
 2. 预建 2 个后台复用槽位并运行体检：
 
 ```bash
-geminidock prepare-pool --dir ~/projects --count 2
+geminidock prepare-pool --dir ~/projects --count 2   # 可选 --model Neon 预建时直接切模型
 bash scripts/doctor.sh
 ```
 
@@ -141,22 +141,23 @@ bash scripts/doctor.sh
 
 | MCP 工具 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
+| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `effort`（`auto`/`fast`/`standard`/`deep`/`off`）, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
 | `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型与异步返回 |
 | `status` | `all`（默认 `false`）, `task_id`（任务 ID 或 PID） | 查全局状态或按 `task_id` 直接取结构化进度与最新 `result.md`；长任务等待期间同连接不阻塞 |
 
 ### 通过 CLI 直接调用
 
 ```bash
-# 派发新任务并等待结果（退出码 0 时 stdout 末行为 result.md 绝对路径）
-geminidock --dir ~/projects/my-app --brief examples/brief-template.md --model Neon --timeout 20
+# 派发新任务并等待结果（退出码 0 时 stdout 末行为 result.md 绝对路径，可选 --effort auto|fast|standard|deep|off）
+geminidock --dir ~/projects/my-app --brief examples/brief-template.md --model Neon --effort auto --timeout 20
 
 # 在同一对话里追问
 geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
 
-# 状态观测、复用池与环境检查
+# 状态观测、复用池维护与环境检查
 geminidock status --all
 geminidock pool-status
+geminidock pool-clean
 geminidock resolve-mount --dir ~/projects/my-app
 geminidock check
 ```

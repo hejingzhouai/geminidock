@@ -58,8 +58,8 @@
 
 ## Why GeminiDock
 
-- **Zero-Popup Background Pool & Model Switching** — Native Swift helper (`ax_helper.swift`) dispatches into pre-warmed conversations without `AXRaise`, `activate`, or `ConnectedFolderNSMenu` popups; supports `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` via `AXMenuBar` ("Next Model") silently in the background.
-- **Concurrent Non-Blocking stdio MCP** — Zero-dependency `mcp_server.py` supports `background=true`, `wait_seconds` (hands off as `running` before 3-minute client RPC timeouts without killing the task), `timeout_min`, and `status(task_id=...)`; worker-threaded dispatch keeps `status` and `ping` responsive on the same stdio connection.
+- **Zero-Popup Background Pool, Turn-Freshness Hygiene & Model Switching** — Native Swift helper (`ax_helper.swift`) dispatches into pre-warmed conversations without `AXRaise`, `activate`, or `ConnectedFolderNSMenu` popups; supports `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` (including `prepare-pool --model`) silently in the background, turn-limit eviction (`GEMINI_APP_POOL_MAX_TURNS`, `GEMINI_APP_POOL_HEAVY_MAX_TURNS`), and `pool-clean`.
+- **Concurrent Non-Blocking stdio MCP & Adaptive Effort Protocol** — Zero-dependency `mcp_server.py` supports `background=true`, `wait_seconds`, `timeout_min`, `effort` (`auto`/`fast`/`standard`/`deep`/`off`, matching CLI `--effort` / `GEMINI_APP_EFFORT`), and `status(task_id=...)`; worker-threaded dispatch keeps `status` and `ping` responsive on the same stdio connection.
 - **Anti-Cross-Talk Guardrails & Multi-Account Isolation** — Atomic `dispatch.lock` lease with live PID ownership, real-time busy/`stop_button` checks, canonical mount-path disambiguation with automatic dirty-slot disqualification, and active-account resolution via `account_config` (`user1`/`user2`/`user3`).
 - **Draft Safety, No Duplicate Sends & Graceful Stop** — Skips 20h proactive restarts when an unsent composer draft exists (backs up `0600` before forced slow-app restarts), tags unconfirmed submits with `MAYBE_SENT` to prevent duplicate dispatches, bounds `pool_all_busy` retries with backoff, and stops immediately if you manually quit `Gemini.app`.
 - **Zero-Dependency macOS Compatibility** — Runs on stock `/usr/bin/python3` (3.9+) or Homebrew Python while skipping stale Intel interpreters, compiles `gemini-ax-helper` locally with `swiftc` to avoid Gatekeeper prompts, supports English & Simplified Chinese Gemini UIs, and ships `setup-agent.sh` + `doctor.sh`.
@@ -86,7 +86,7 @@ bash scripts/setup-agent.sh --agent all
 
 # 4. Add your parent folder (e.g. ~/projects) in Gemini App Settings -> Tasks -> Connected Folders,
 #    then pre-warm 2 reusable slots and verify:
-geminidock prepare-pool --dir ~/projects --count 2
+geminidock prepare-pool --dir ~/projects --count 2   # optional: --model Neon; run `geminidock pool-clean` anytime to prune stale/failed idle slots
 bash scripts/doctor.sh
 ```
 

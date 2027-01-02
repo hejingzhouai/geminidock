@@ -272,16 +272,22 @@ if cmd == "prepare-pool-slot":
     cnt += 1
     cnt_f.write_text(str(cnt), encoding="utf-8")
     cid = f"sidebar.conversation.c_pool{cnt:03d}"
+    prep_model = arg_val("--model")
     with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"cmd": cmd, "dir": target, "conv_id": cid}, ensure_ascii=False) + "\n")
-    print(json.dumps({
+        f.write(json.dumps({"cmd": cmd, "dir": target, "conv_id": cid, "model": prep_model}, ensure_ascii=False) + "\n")
+    payload = {
         "ok": True,
         "code": 0,
         "mount_dir": target,
         "target_dir": target,
         "conv_id": cid,
         "dispatch_mode": "prepare_pool",
-    }, ensure_ascii=False))
+    }
+    if prep_model:
+        payload["model_tier"] = prep_model
+        payload["model_readable"] = True
+        payload["model_changed"] = True
+    print(json.dumps(payload, ensure_ascii=False))
     sys.exit(0)
 
 if cmd == "dismiss-backup-prompt":
@@ -1062,7 +1068,7 @@ function run(argv) {
                     "mount_dir": str(self.parent_a),
                     "status": "idle",
                     "busy_pid": 0,
-                    "turns": 5,
+                    "turns": 4,
                     "last_used_ts": 200.0,
                 },
                 "sidebar.conversation.c_other_root": {
@@ -5134,6 +5140,126 @@ function run(argv) {
             for s in (proc.stdout, proc.stderr):
                 if s is not None:
                     s.close()
+
+    def test_pool_candidates_evicts_stale_turns_and_prefers_fresh_slots(self):
+        """pool_candidates_for_mount 淘汰 turns>=max_turns 槽位，支持 prefer_fresh 与 max_turns=0 关闭。"""
+        mod = self._load_cli_module(self.state_dir)
+        pool = {
+            "conversations": {
+                "c_fresh_0": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 0, "last_used_ts": 300.0},
+                "c_fresh_2": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 2, "last_used_ts": 100.0},
+                "c_mid_3": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 3, "last_used_ts": 50.0},
+                "c_stale_5": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 5, "last_used_ts": 10.0},
+            }
+        }
+        old_max = os.environ.pop("GEMINI_APP_POOL_MAX_TURNS", None)
+        old_heavy = os.environ.pop("GEMINI_APP_POOL_HEAVY_MAX_TURNS", None)
+        try:
+            pref, excl = mod.pool_candidates_for_mount(pool, str(self.parent_a), prefer_fresh=True)
+            self.assertEqual(pref, ["c_fresh_0", "c_fresh_2", "c_mid_3"])
+            self.assertIn("c_stale_5", excl)
+
+            os.environ["GEMINI_APP_POOL_MAX_TURNS"] = "0"
+            pref_all, excl_all = mod.pool_candidates_for_mount(pool, str(self.parent_a), prefer_fresh=False)
+            self.assertEqual(pref_all, ["c_fresh_0", "c_fresh_2", "c_mid_3", "c_stale_5"])
+            self.assertNotIn("c_stale_5", excl_all)
+        finally:
+            if old_max is None:
+                os.environ.pop("GEMINI_APP_POOL_MAX_TURNS", None)
+            else:
+                os.environ["GEMINI_APP_POOL_MAX_TURNS"] = old_max
+            if old_heavy is None:
+                os.environ.pop("GEMINI_APP_POOL_HEAVY_MAX_TURNS", None)
+            else:
+                os.environ["GEMINI_APP_POOL_HEAVY_MAX_TURNS"] = old_heavy
+
+    def test_prune_idle_pool_entries_prefers_lower_turns_and_evicts_stale(self):
+        """prune_idle_pool_entries 将 turns>=max_turns 标为不健康优先淘汰，同时间健康槽位优先保留低轮数。"""
+        mod = self._load_cli_module(self.state_dir)
+        pool = {
+            "conversations": {
+                "c_stale": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 6, "last_used_ts": 999.0},
+                "c_high": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 4, "last_used_ts": 200.0},
+                "c_low_a": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 1, "last_used_ts": 200.0},
+                "c_low_b": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 2, "last_used_ts": 200.0},
+            }
+        }
+        pruned = mod.prune_idle_pool_entries(pool, max_idle_per_mount=2)
+        self.assertEqual(pruned, 2)
+        self.assertEqual(set(pool["conversations"].keys()), {"c_low_a", "c_low_b"})
+
+    def test_pool_clean_removes_bad_and_stale_slots_but_keeps_busy(self):
+        """pool-clean 清理失效与高轮数陈旧空闲槽位，绝不触碰活跃 busy 与健康空闲槽位。"""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        pool_file = self.state_dir / "conv_pool.json"
+        pool_file.write_text(json.dumps({
+            "conversations": {
+                "c_busy_live": {"mount_dir": str(self.parent_a), "status": "busy", "busy_pid": os.getpid(), "turns": 9, "last_used_ts": 100.0},
+                "c_healthy": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 1, "last_done": True, "last_outcome": "done", "last_used_ts": 200.0},
+                "c_bad_failed": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 1, "last_done": False, "last_outcome": "failed", "last_used_ts": 300.0},
+                "c_bad_attn": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 1, "last_outcome": "needs_attention", "last_used_ts": 350.0},
+                "c_stale_5": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "turns": 5, "last_done": True, "last_outcome": "done", "last_used_ts": 400.0},
+            }
+        }), encoding="utf-8")
+        env = self._base_env(connected=[self.parent_a])
+        p = subprocess.run([str(CLI_BIN), "pool-clean", "--json"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["removed_bad"], 2)
+        self.assertEqual(out["removed_stale"], 1)
+        self.assertEqual(out["remaining_total"], 2)
+        after = json.loads(pool_file.read_text(encoding="utf-8"))["conversations"]
+        self.assertEqual(set(after.keys()), {"c_busy_live", "c_healthy"})
+
+    def test_effort_tier_detection_and_idempotent_protocol_injection(self):
+        """detect_effort_tier 按优先级判定档位；apply_effort_protocol 幂等注入且 off 不改动原文。"""
+        mod = self._load_cli_module(self.state_dir)
+        old_env = os.environ.pop("GEMINI_APP_EFFORT", None)
+        try:
+            self.assertEqual(mod.detect_effort_tier("[重] 随便写", "fast"), "fast")
+            self.assertEqual(mod.detect_effort_tier("[重] 随便写", "off"), "off")
+            os.environ["GEMINI_APP_EFFORT"] = "deep"
+            self.assertEqual(mod.detect_effort_tier("[轻] 改一行", "auto"), "deep")
+            os.environ.pop("GEMINI_APP_EFFORT", None)
+
+            self.assertEqual(mod.detect_effort_tier("[轻] 修正拼写\n详情"), "fast")
+            self.assertEqual(mod.detect_effort_tier("[标准] 常规改动"), "standard")
+            self.assertEqual(mod.detect_effort_tier("[方案] 架构设计"), "deep")
+            self.assertEqual(mod.detect_effort_tier("请做一次完整重构并评估多方案"), "deep")
+            self.assertEqual(mod.detect_effort_tier("改一行拼写错误"), "fast")
+            self.assertEqual(mod.detect_effort_tier("给 parser 模块补充边界测试并修复返回值"), "standard")
+
+            base = "# 任务\n实现功能\n"
+            self.assertEqual(mod.apply_effort_protocol(base, "off"), base)
+            once = mod.apply_effort_protocol(base, "deep")
+            self.assertIn(mod.EFFORT_PROTOCOL_MARKER, once)
+            self.assertIn("对抗性自审", once)
+            self.assertEqual(mod.apply_effort_protocol(once, "deep"), once)
+        finally:
+            if old_env is None:
+                os.environ.pop("GEMINI_APP_EFFORT", None)
+            else:
+                os.environ["GEMINI_APP_EFFORT"] = old_env
+
+    def test_prepare_pool_forwards_model_flag_and_omits_when_empty(self):
+        """prepare-pool 仅在指定 --model 或 GEMINI_APP_DEFAULT_MODEL 时透传 --model 给 prepare-pool-slot。"""
+        env = self._base_env(connected=[self.parent_a])
+        env.pop("GEMINI_APP_DEFAULT_MODEL", None)
+        p1 = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1", "--model", "Neon"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        p2 = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        prep_logs = [e for e in self._read_logs() if e.get("cmd") == "prepare-pool-slot"]
+        self.assertEqual(len(prep_logs), 2)
+        self.assertEqual(prep_logs[0].get("model"), "Neon")
+        self.assertEqual(prep_logs[1].get("model"), "")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,13 @@
 
 本项目所有重要变更均记录于此。
 
+## [Unreleased]
+
+### 新增
+- **预建槽位支持指定模型（`prepare-pool --model`）**：`ax_helper.swift` 的 `prepare-pool-slot` 新增可选 `--model` 参数，挂载目录并恢复桌面后自动零弹窗切模型并在返回 JSON 中回传模型信息；`gemini-app-run prepare-pool` 支持 `--model` 与 `GEMINI_APP_DEFAULT_MODEL` 透传。
+- **会话池轮数上限淘汰与 `pool-clean` 清理命令**：新增 `GEMINI_APP_POOL_MAX_TURNS`（默认 `5`，设 `<=0` 关闭）与 `GEMINI_APP_POOL_HEAVY_MAX_TURNS`（默认 `2`）；高轮数槽位自动移出复用候选并在裁剪时优先淘汰；重型任务优先挑选低轮数清爽槽位；新增 `pool-clean [--json]` 一键清理失效与陈旧空闲槽位（绝不触碰活跃 `busy` 槽位）。
+- **自适应三档执行深度协议与对抗性自审（`--effort`）**：CLI 新增 `--effort auto|fast|standard|deep|off`（默认 `auto`，支持 `GEMINI_APP_EFFORT` 与任务书首部标记 `[轻]`/`[快]`/`[标准]`/`[重]`/`[方案]`/`[深度]`），仅对新任务副本幂等注入对应执行/自审协议；MCP `dispatch` 工具新增可选 `effort` 参数。
+
 ## [1.4.0] - 2026-12-16
 
 ### 新增

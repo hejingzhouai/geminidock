@@ -1406,6 +1406,97 @@ def detect_brief_model_tier(brief_path: Path) -> str:
     return "default"
 
 
+# 依据: 幂等标记确保同一份任务书不会重复注入执行深度协议。
+EFFORT_PROTOCOL_MARKER = "<!-- geminidock-effort-protocol -->"
+EFFORT_VALID_TIERS = ("fast", "standard", "deep", "off")
+EFFORT_FAST_MARKERS = ("[轻]", "[快]")
+EFFORT_STANDARD_MARKERS = ("[标准]",)
+EFFORT_DEEP_MARKERS = ("[重]", "[方案]", "[深度]")
+EFFORT_DEEP_KEYWORDS = (
+    "架构", "重构", "迁移", "设计方案", "多方案", "根因", "安全审计", "排查", "竞态", "死锁",
+    "architecture", "refactor", "migration", "root cause", "security audit", "tradeoff", "trade-off",
+)
+EFFORT_DEEP_STRONG_KEYWORDS = ("架构", "重构", "安全审计", "设计方案", "architecture", "security audit")
+EFFORT_FAST_KEYWORDS = (
+    "拼写", "错别字", "改一行", "改个名字", "查一下", "仅查询", "只读", "typo", "rename", "one-line",
+)
+# 依据: 超过 1200 字的任务书通常包含多步骤约束与验收项，自动归入 deep 档。
+EFFORT_DEEP_CHAR_THRESHOLD = 1200
+# 依据: 220 字且 6 行以内的轻改动/只读查询自动归入 fast 档。
+EFFORT_FAST_CHAR_THRESHOLD = 220
+EFFORT_FAST_LINE_THRESHOLD = 6
+
+
+def detect_effort_tier(brief_text: str, explicit_effort: str = "") -> str:
+    """判定任务执行深度档位：off / fast / standard / deep。"""
+    explicit = (explicit_effort or "").strip().lower()
+    if explicit in EFFORT_VALID_TIERS:
+        return explicit
+    if explicit in ("", "auto"):
+        env_effort = os.environ.get("GEMINI_APP_EFFORT", "").strip().lower()
+        if env_effort in EFFORT_VALID_TIERS:
+            return env_effort
+
+    non_empty_head = [ln.strip() for ln in brief_text.splitlines() if ln.strip()][:3]
+    head_joined = "\n".join(non_empty_head)
+    if any(m in head_joined for m in EFFORT_DEEP_MARKERS):
+        return "deep"
+    if any(m in head_joined for m in EFFORT_FAST_MARKERS):
+        return "fast"
+    if any(m in head_joined for m in EFFORT_STANDARD_MARKERS):
+        return "standard"
+
+    text = brief_text.strip()
+    lower = text.lower()
+    if (
+        len(text) >= EFFORT_DEEP_CHAR_THRESHOLD
+        or sum(1 for kw in EFFORT_DEEP_KEYWORDS if kw in lower) >= 2
+        or any(kw in lower for kw in EFFORT_DEEP_STRONG_KEYWORDS)
+    ):
+        return "deep"
+    if (
+        len(text) <= EFFORT_FAST_CHAR_THRESHOLD
+        and len(text.splitlines()) <= EFFORT_FAST_LINE_THRESHOLD
+        and any(kw in lower for kw in EFFORT_FAST_KEYWORDS)
+    ):
+        return "fast"
+    return "standard"
+
+
+def apply_effort_protocol(brief_text: str, effort_tier: str) -> str:
+    """按执行深度档位向任务书副本幂等追加执行与自审协议；off 返回原文不变。"""
+    tier = (effort_tier or "").strip().lower()
+    if tier == "off" or tier not in ("fast", "standard", "deep"):
+        return brief_text
+    if EFFORT_PROTOCOL_MARKER in brief_text:
+        return brief_text
+    if tier == "fast":
+        block = (
+            f"{EFFORT_PROTOCOL_MARKER}\n"
+            "[执行深度: fast] 直接完成目标并做最小必要验证，result.md 保持精简并在末行写 DONE。\n"
+        )
+    elif tier == "standard":
+        block = (
+            f"{EFFORT_PROTOCOL_MARKER}\n"
+            "## 执行深度协议（standard）\n"
+            "- 动手前先读目标文件与相邻上下文，确认真实接口、依赖与边界条件。\n"
+            "- 仅做与任务直接相关的最小精确改动，保持向后兼容，不顺手重构无关代码。\n"
+            "- 改动后运行既有验证与针对本次改动的新增检查，修复全部报错后再收尾。\n"
+            "- result.md 保持精简结构化（<=80 行），列出改动文件、实际验证命令与通过计数，全部完成后末行写 DONE。\n"
+        )
+    else:
+        block = (
+            f"{EFFORT_PROTOCOL_MARKER}\n"
+            "## 执行深度协议（deep）\n"
+            "1. **建立心智模型**：动手前先通读核心代码、调用链与测试基线，明确隐式不变量、跨模块耦合与失败模式。\n"
+            "2. **多方案权衡**：对关键设计或修复点至少比较 2 种可行路径的兼容性、维护成本与回滚风险，选定最稳妥方案再实施。\n"
+            "3. **对抗性自审**：实现后逐行审查 `git diff`，主动寻找边界条件、空值/异常路径、并发竞态、回归风险与遗留临时文件。\n"
+            "4. **端到端验证与精简汇报**：运行完整测试与静态检查确认全绿；result.md 控制在 <=80 行，写清改动、实跑命令与计数，全部完成后末行写 DONE。\n"
+        )
+    sep = "\n\n" if brief_text and not brief_text.endswith("\n\n") else ("\n" if brief_text and not brief_text.endswith("\n") else "")
+    return f"{brief_text}{sep}{block}"
+
+
 def probe_model_tier() -> dict:
     """只读探测 Gemini.app 当前模型/思考档位；若 AX 不可读则返回 model_readable=False，绝不猜测。"""
     code, data = run_helper_json(["read-model"], timeout_sec=min(10.0, get_helper_call_timeout_sec()))
@@ -1609,6 +1700,37 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     return False, err
 
 
+# 依据: 默认每会话复用上限 5 轮，超过后上下文膨胀易导致质量退化；设 <=0 可关闭上限。
+DEFAULT_POOL_MAX_TURNS = 5
+# 依据: 重型任务（--effort deep 或 [重]/[方案]）优先挑选历史轮数 <= 2 的低轮数清爽槽位。
+DEFAULT_POOL_HEAVY_MAX_TURNS = 2
+# 依据: pool-clean 仅清理明确失败/失效的空闲槽位，不误伤正常或未标记异常的槽位。
+POOL_CLEAN_BAD_OUTCOMES = ("failed", "mount_mismatch", "needs_attention", "lost", "continue_exhausted")
+
+
+def get_pool_max_turns() -> int:
+    raw = os.environ.get("GEMINI_APP_POOL_MAX_TURNS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val <= 0:
+                return 0
+            return max(2, val)
+        except ValueError:
+            pass
+    return DEFAULT_POOL_MAX_TURNS
+
+
+def get_pool_heavy_max_turns() -> int:
+    raw = os.environ.get("GEMINI_APP_POOL_HEAVY_MAX_TURNS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_POOL_HEAVY_MAX_TURNS
+
+
 def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
     """每个挂载目录最多保留 K 个空闲对话，多余条目从 conv_pool.json 摘除（只不复用、不碰侧边栏）；活跃 busy 与保留期内对话不动。"""
     limit = get_max_idle_convs_per_mount() if max_idle_per_mount is None else max(MIN_IDLE_CONVS_PER_MOUNT, int(max_idle_per_mount))
@@ -1616,6 +1738,7 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
     if not isinstance(convs, dict) or len(convs) <= limit:
         return 0
     now = time.time()
+    max_turns = get_pool_max_turns()
     by_mount: dict[str, list[tuple[int, float, int, str]]] = {}
     for cid, entry in list(convs.items()):
         if not isinstance(entry, dict):
@@ -1632,11 +1755,13 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
         mount_key = os.path.realpath(mount_raw) if mount_raw else ""
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
-        healthy = (last_done is not False) and (last_outcome in ("", "done"))
+        turns = int(entry.get("turns") or 0)
+        stale_turns = max_turns > 0 and turns >= max_turns
+        healthy = (last_done is not False) and (last_outcome in ("", "done")) and (not stale_turns)
         by_mount.setdefault(mount_key, []).append((
             0 if healthy else 1,
             -float(entry.get("last_used_ts") or 0.0),
-            int(entry.get("turns") or 0),
+            turns,
             cid,
         ))
     pruned = 0
@@ -1726,14 +1851,16 @@ def pool_availability(pool: dict, mount_dir: str) -> dict:
     return {**counts, "states": states}
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+def pool_candidates_for_mount(pool: dict, mount_dir: str, prefer_fresh: bool = False) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
-    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
+    - preferred: 属于 mount_dir、空闲、未在原主人保留期内、未超复用轮数上限且上一件已写 DONE 的会话，按新鲜度/历史轮数升序、最近使用时间升序排列。
+    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、超复用轮数上限、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
     """
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
+    max_turns = get_pool_max_turns()
+    heavy_max_turns = get_pool_heavy_max_turns()
     preferred = []
     excluded = []
     convs = pool.get("conversations", {})
@@ -1758,12 +1885,17 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
         if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
             excluded.append(cid)
             continue
+        turns = int(entry.get("turns") or 0)
+        if max_turns > 0 and turns >= max_turns:
+            excluded.append(cid)
+            continue
         if mount_canon and emount == mount_canon:
-            preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
+            fresh_rank = (0 if turns <= heavy_max_turns else 1) if prefer_fresh else 0
+            preferred.append((fresh_rank, turns, float(entry.get("last_used_ts") or 0.0), cid))
         elif emount and mount_canon and emount != mount_canon:
             excluded.append(cid)
-    preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    preferred.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    return [x[3] for x in preferred], sorted(set(excluded))
 
 
 def filter_preferred_convs_live(
@@ -2377,6 +2509,60 @@ def cmd_pool_free(args) -> int:
     return 0 if free_count > 0 else 1
 
 
+def cmd_pool_clean(args) -> int:
+    """清理 conv_pool.json 中已失效或超过轮数上限的空闲槽位，绝不触碰活跃 busy 槽位。"""
+    ensure_state_dirs()
+    max_turns = get_pool_max_turns()
+    removed_bad: list[str] = []
+    removed_stale: list[str] = []
+    with fair_lock("pool-clean", LOCK_PRIORITY_HIGH):
+        pool = load_pool()
+        changed = reap_dead_pool_leases(pool)
+        convs = pool.setdefault("conversations", {})
+        for cid, entry in list(convs.items()):
+            if not isinstance(entry, dict):
+                del convs[cid]
+                removed_bad.append(cid)
+                changed = True
+                continue
+            bpid = int(entry.get("busy_pid") or 0)
+            if entry.get("status") == "busy" and pid_alive(bpid):
+                continue
+            last_done = entry.get("last_done")
+            last_outcome = str(entry.get("last_outcome") or "")
+            turns = int(entry.get("turns") or 0)
+            is_bad = (last_done is False) or (last_outcome in POOL_CLEAN_BAD_OUTCOMES)
+            is_stale = max_turns > 0 and turns >= max_turns
+            if is_bad:
+                del convs[cid]
+                removed_bad.append(cid)
+                changed = True
+            elif is_stale:
+                del convs[cid]
+                removed_stale.append(cid)
+                changed = True
+        if changed:
+            save_pool(pool)
+        remaining = len(convs)
+    payload = {
+        "ok": True,
+        "removed_bad": len(removed_bad),
+        "removed_stale": len(removed_stale),
+        "removed_total": len(removed_bad) + len(removed_stale),
+        "remaining_total": remaining,
+        "max_turns": max_turns,
+        "removed_conv_ids": sorted(removed_bad + removed_stale),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"[gemini-app-run] pool-clean 完成：清理失效槽位 {payload['removed_bad']} 个、"
+            f"高轮数陈旧槽位 {payload['removed_stale']} 个（上限 {max_turns}），剩余 {remaining} 个。"
+        )
+    return 0
+
+
 def wait_prepared_slot_idle(cid: str, max_wait_sec: float = 15.0) -> bool:
     """当 prepare-pool-slot 未确认槽位已回复完 OK 时，补做短轮询等待其变为真正空闲。"""
     if not cid or max_wait_sec <= 0:
@@ -2403,11 +2589,15 @@ def cmd_prepare_pool(args) -> int:
         eprint(f"错误：目录不存在或不是文件夹：{target}")
         return 2
     count = max(1, int(args.count or 1))
+    prep_model = (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
     ensure_state_dirs()
     created = 0
     for idx in range(count):
         with fair_lock("prepare-pool", LOCK_PRIORITY_LOW):
-            code, data = run_helper_json(["prepare-pool-slot", "--dir", str(target)])
+            prep_cmd = ["prepare-pool-slot", "--dir", str(target)]
+            if prep_model:
+                prep_cmd.extend(["--model", prep_model])
+            code, data = run_helper_json(prep_cmd)
             if code == 0 and data.get("ok"):
                 cid = data.get("conv_id") or ""
                 mount_dir = data.get("mount_dir") or str(target)
@@ -2427,8 +2617,9 @@ def cmd_prepare_pool(args) -> int:
                     }
                     save_pool(pool)
                 created += 1
+                model_note = f" model={data['model_tier']}" if data.get("model_tier") else ""
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
-                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
+                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{model_note}{suffix}")
             else:
                 diag = extract_ax_lock_diagnostics(data)
                 diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
@@ -2550,8 +2741,16 @@ def cmd_run(args) -> int:
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+    brief_tier = detect_brief_model_tier(brief_src)
     effective_model = (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
-    requested_model_tier = effective_model or detect_brief_model_tier(brief_dst)
+    requested_model_tier = effective_model or brief_tier
+    orig_brief_text = brief_src.read_text(encoding="utf-8", errors="replace")
+    effort_tier = detect_effort_tier(orig_brief_text, getattr(args, "effort", "") or "")
+    if not target_conv_id:
+        enriched_brief = apply_effort_protocol(orig_brief_text, effort_tier)
+        if enriched_brief != orig_brief_text:
+            brief_dst.write_text(enriched_brief, encoding="utf-8")
+    prefer_fresh_slot = (effort_tier == "deep") or (brief_tier == "strongest")
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
         eprint(f"[gemini-app-run] 提示：任务书标记 [重]/[方案]（期望最强思考档），但 Gemini.app 模型档位 AX 不可读：{model_probe.get('message')}")
@@ -2580,6 +2779,7 @@ def cmd_run(args) -> int:
         "steered": 0,  # 依据: 中途插话次数初值为 0
         "extended": 0,  # 依据: 自动延时次数初值为 0
         "quality_followups": 0,  # 依据: 交回自检追问轮数初值为 0
+        "effort_tier": effort_tier,
         "requested_model_tier": requested_model_tier,
         "model_readable": bool(model_probe.get("model_readable", False)),
         "model_tier": str(model_probe.get("model_tier") or ""),
@@ -2830,7 +3030,7 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir), prefer_fresh=prefer_fresh_slot)
                 if force_new_conv:
                     pref_candidates = []
                     excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2903,7 +3103,7 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir), prefer_fresh=prefer_fresh_slot)
                 if force_new_conv:
                     preferred_convs = []
                     excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -3664,13 +3864,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "pool-clean", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / pool-clean / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--model", help="指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen），不传则读取 GEMINI_APP_DEFAULT_MODEL 或沿用界面当前模型")
+    p.add_argument("--effort", choices=["auto", "fast", "standard", "deep", "off"], default="auto", help="任务执行深度协议（auto / fast / standard / deep / off，默认 auto；off 关闭自动注入）")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
@@ -3684,7 +3885,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
-    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
+    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / pool-clean / conv-health / rename-conv / read-model 使用，输出原始 JSON")
     return p
 
 
@@ -3710,6 +3911,8 @@ def main() -> int:
         return cmd_pool_status(args)
     if args.command == "pool-free":
         return cmd_pool_free(args)
+    if args.command == "pool-clean":
+        return cmd_pool_clean(args)
     if args.command == "dismiss-backup-prompt":
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":

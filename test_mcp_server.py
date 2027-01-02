@@ -44,6 +44,7 @@ if "FAIL_FAST" in brief_text:
     sys.exit(13)
 
 model_val = arg_val("--model")
+effort_val = arg_val("--effort")
 timeout_val = arg_val("--timeout")
 
 task_id = f"T-{os.getpid()}"
@@ -56,6 +57,7 @@ meta = {
     "dir": os.environ["TEST_WORK_DIR"],
     "result_path": str(res_file),
     "model_tier": model_val,
+    "effort_tier": effort_val,
     "timeout": timeout_val,
     "brief_path": brief_path,
 }
@@ -67,7 +69,7 @@ if "SLOW" in brief_text:
 if "NOISY_STDERR" in brief_text:
     sys.stderr.write("[gemini-app-run] 模拟尾部 stderr 日志\\n")
 
-res_file.write_text(f"状态: ok\\nmodel={model_val}\\ntimeout={timeout_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
+res_file.write_text(f"状态: ok\\nmodel={model_val}\\neffort={effort_val}\\ntimeout={timeout_val}\\n\\n## 结果\\nMock OK\\n\\nDONE\\n", encoding="utf-8")
 meta["status"] = "done"
 task_path.write_text(json.dumps(meta), encoding="utf-8")
 print(str(res_file))
@@ -553,6 +555,37 @@ class McpServerTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(list((self.state_dir / "mcp-briefs").glob("brief-*")), [])
         self.assertEqual(list((self.state_dir / "mcp-logs").glob("out-*")), [])
+
+    def test_dispatch_schema_and_effort_forwarding(self) -> None:
+        listed = mcp_server.handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+        tools = listed["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["dispatch", "followup", "status"])
+        effort_prop = tools[0]["inputSchema"]["properties"]["effort"]
+        self.assertEqual(effort_prop["enum"], ["auto", "fast", "standard", "deep", "off"])
+
+        ok_resp = mcp_server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch",
+                "arguments": {"dir": str(self.tmp), "brief_text": "hello", "effort": "deep"},
+            },
+        })
+        payload = json.loads(ok_resp["result"]["content"][0]["text"])
+        self.assertEqual(payload["status"], "done")
+        self.assertIn("effort=deep", payload["result"])
+
+        bad_resp = mcp_server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "dispatch",
+                "arguments": {"dir": str(self.tmp), "brief_text": "hello", "effort": "invalid_tier"},
+            },
+        })
+        self.assertEqual(bad_resp["error"]["code"], -32602)
 
 
 if __name__ == "__main__":

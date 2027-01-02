@@ -102,6 +102,11 @@ TOOLS = [
                     "type": "string",
                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
                 },
+                "effort": {
+                    "type": "string",
+                    "enum": ["auto", "fast", "standard", "deep", "off"],
+                    "description": "可选：任务执行深度协议（auto / fast / standard / deep / off）；不传则由 CLI 按 auto 或 GEMINI_APP_EFFORT 决定",
+                },
                 "background": {
                     "type": "boolean",
                     "description": "是否异步后台派发（仅短检不阻塞），默认 false",
@@ -337,6 +342,7 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
+    effort: str = "",
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -356,6 +362,8 @@ def _run_dispatch(
         cmd.extend(["--conv-id", conv_id])
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
+    if (effort or "").strip():
+        cmd.extend(["--effort", effort.strip()])
 
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
@@ -617,6 +625,9 @@ def handle_request(req: dict) -> dict | None:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
         try:
             if name == "dispatch":
+                effort_arg = _optional_str_arg(args, "effort", forbid_leading_dash=True)
+                if effort_arg and effort_arg not in ("auto", "fast", "standard", "deep", "off"):
+                    raise ValueError("Invalid params: effort must be one of auto, fast, standard, deep, off")
                 res = _run_dispatch(
                     _require_str_arg(args, "dir", forbid_leading_dash=True),
                     _require_str_arg(args, "brief_text"),
@@ -624,6 +635,7 @@ def handle_request(req: dict) -> dict | None:
                     background=_parse_bool_arg(args, "background", False),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=_optional_str_arg(args, "model", forbid_leading_dash=True),
+                    effort=effort_arg,
                 )
             elif name == "followup":
                 res = _run_dispatch(

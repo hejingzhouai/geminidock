@@ -8,15 +8,16 @@
 
 ```bash
 # 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时）
-gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
+gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--effort auto|fast|standard|deep|off] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
 
 # 在已有 Gemini App 对话中追问续做
 gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--model <模型名>] [--timeout 15]
 
 # 会话复用池与目录挂载管理
-gemini-app-run prepare-pool --dir <父目录> [--count 2]
+gemini-app-run prepare-pool --dir <父目录> [--count 2] [--model <模型名>]
 gemini-app-run pool-status
 gemini-app-run pool-free --dir <项目目录> [--json]
+gemini-app-run pool-clean [--json]
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
@@ -68,7 +69,7 @@ bash uninstall.sh [--dry-run] [--all]
 
 1. **`dispatch`**
    - 必填：`dir`（目标项目绝对路径）、`brief_text`（任务书正文）
-   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
+   - 可选：`timeout` / `timeout_min`（后台总超时，分钟，默认 `15`；`timeout_min` 优先）、`model`（指定模型名称，如 `Neon` / `Hydrogen`）、`effort`（执行深度协议：`auto` / `fast` / `standard` / `deep` / `off`）、`background`（布尔值，设为 `true` 在 2.5s 快速健康探测后直接返回 `running`）、`wait_seconds`（同步等待上限，默认 `145` 秒、上限 `165` 秒；超时不杀进程，平滑转为 `running` 避免客户端 3 分钟 RPC 超时）
    - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
 2. **`followup`**
    - 必填：`conv_id`（已有对话 ID）、`dir`（项目绝对路径）、`text`（追问内容）
@@ -91,7 +92,10 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_PLIST` | `~/Library/Preferences/com.google.GeminiMacOS.plist` | 覆盖 Gemini App 配置 plist 路径（测试用） |
 | `GEMINI_APP_RUN_ACCOUNT_CONFIG` | `~/Library/Application Support/com.google.GeminiMacOS/account_config` | 覆盖 Gemini App 当前账号配置文件路径（多账号解析与测试用） |
 | `GEMINI_APP_RUN_USER_ALIAS` | 自动从 `account_config` 读取 | 强制指定 Gemini App 账号别名（如 `user2`、`user3`），覆盖自动检测 |
-| `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
+| `GEMINI_APP_DEFAULT_MODEL` | 空（沿用界面当前模型） | 派发/追问/预建槽位（`prepare-pool`）时的默认模型名（如 `Neon`）；未传 `--model` 时生效，零弹窗自动切换 |
+| `GEMINI_APP_EFFORT` | `auto` | 默认任务执行深度协议（`auto` / `fast` / `standard` / `deep` / `off`）；显式 `--effort` 优先，设 `off` 关闭自动注入 |
+| `GEMINI_APP_POOL_MAX_TURNS` | `5` | 复用池单会话最大轮数上限（`>=` 该轮数的槽位退出复用候选并可被 `pool-clean` 清理；设 `<=0` 关闭） |
+| `GEMINI_APP_POOL_HEAVY_MAX_TURNS` | `2` | 重型任务（`--effort deep` 或 `[重]`/`[方案]`）优先挑选低轮数清爽槽位的轮数阈值 |
 | `GEMINI_APP_RUN_PREPARE_IDLE_WAIT_SEC` | `25` | `prepare-pool` 建槽后等待初始化回复完成并进入空闲状态的最大秒数 |
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
